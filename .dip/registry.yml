@@ -1,0 +1,52 @@
+-
+  name: Boost
+  url: https://github.com/boostorg/boost/releases/download/boost-1.86.0/boost-1.86.0-cmake.zip
+  cmake-options-mac: -DBOOST_CONTEXT_ABI=sysv -DBOOST_CONTEXT_ARCHITECTURE=combined
+-
+  name: CsLibGuarded
+  git: https://github.com/colugomusic/cs_libguarded.git
+  track: master
+  commit: ca6e266caf2fdb62178a49a28801595a83817e04
+-
+  name: tga
+  git: https://github.com/colugomusic/tga.git
+  track: main
+  commit: 2e5cff683fd91f144abc686debd505a6cd52a02a
+-
+  name: edwin
+  git: https://github.com/colugomusic/edwin.git
+  track: master
+  commit: 86debc4416996b571bb92d4c06316969620f6a40
+-
+  name: fulog
+  git: https://github.com/colugomusic/fulog.git
+  track: master
+  commit: fe0daca14fe431ef2a315fd6b8a137503965f9a6
+-
+  name: ez
+  git: https://github.com/colugomusic/ez.git
+  track: master
+  commit: ef98dbb18d463618058e64171a07d9de6ef338af
+-
+  name: clap
+  url: https://github.com/free-audio/clap/archive/refs/tags/1.2.6.zip
+  md5: ce763ea24f57fbeda537eaf885527397
+-
+  name: Immer
+  git: https://github.com/arximboldi/immer.git
+  cmake-options: -Dimmer_BUILD_DOCS=OFF -Dimmer_BUILD_TESTS=OFF -Dimmer_BUILD_EXAMPLES=OFF -Dimmer_BUILD_EXTRAS=OFF
+  commit: v0.8.1
+-
+  name: readerwriterqueue
+  url: https://github.com/cameron314/readerwriterqueue/archive/refs/tags/v1.0.7.zip
+  md5: 68c298891d639ecaa9ece594728ec00e
+-
+  name: nlohmann_json
+  url: https://github.com/nlohmann/json/archive/refs/tags/v3.12.0.zip
+  md5: 4e5a2e5da47097d95f904391e7e74b1f
+  cmake-options: -DJSON_BuildTests=OFF
+-
+  name: flux
+  url: https://github.com/tcbrindle/flux/archive/refs/tags/v0.4.0.zip
+  md5: bbccf51fe3ae6a1c76806ee031892920
+  cmake-options: -DFLUX_BUILD_EXAMPLES=OFF -DFLUX_BUILD_TESTS=OFF
