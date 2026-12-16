@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include "clap-data.hpp"
 #include "common-message-send-rcv.hpp"
 #include "common-param-info.hpp"
@@ -93,7 +95,7 @@ struct app {
 	shm::sandbox                      shm_sbox;
 	signaling::sandboxside_group      group_signaler;
 	signaling::sandboxside_sandbox    sandbox_signaler;
-	std::jthread                      audio_thread;
+	scuff::jthread                    audio_thread;
 	msg::sender<msg::out::msg>        client_msg_sender;
 	msg::receiver<msg::in::msg>       client_msg_receiver;
 	lg::plain_guarded<msg::out::buf>  msgs_out;
@@ -105,8 +107,16 @@ struct app {
 	bool                              active = false;
 	double                            sample_rate = 44100.0;
 	heartbeat_time                    last_heartbeat;
+	uint64_t                          last_heartbeat_value = 0;
+	// Incremented when the audio thread starts a cycle, and again when it finishes it. So it's odd while a cycle is in progress.
+	std::atomic<uint64_t>             audio_cycle = 0;
 	msg::out::buf                     reusable_msg_out_buf;
 	sbox::icon                        window_icon;
 };
+
+[[nodiscard]] static
+auto get_audio_config(const sbox::app& app) -> const scuff::audio_config& {
+	return app.shm_group.data->config;
+}
 
 } // scuff::sbox

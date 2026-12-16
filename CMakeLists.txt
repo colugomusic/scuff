@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.30)
 project(scuff)
 
+enable_testing()
+
 set(SCUFF_BUILD_CLIENT  ON CACHE BOOL "Build the client library")
 set(SCUFF_BUILD_SBOX    ON CACHE BOOL "Build the sandbox exe")
 set(SCUFF_BUILD_SCANNER ON CACHE BOOL "Build the scanner exe")

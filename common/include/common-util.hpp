@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cctype>
 #include <filesystem>
+#include <string>
+#include <string_view>
 #include <flux.hpp>
 #include <vector>
 
@@ -9,7 +12,8 @@ namespace util {
 
 [[nodiscard]] static
 auto to_upper(std::string_view s) -> std::string {
-	const auto fn = [](char c) { return std::toupper(c); };
+	// toupper wants an unsigned char (or EOF.) Passing it a char which is negative is undefined.
+	const auto fn = [](char c) { return static_cast<char>(std::toupper(static_cast<unsigned char>(c))); };
 	return flux::ref(s).map(fn).to<std::string>();
 }
 

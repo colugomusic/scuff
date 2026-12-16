@@ -100,6 +100,8 @@ struct audio_port_info {
 struct audio_buffers_detail {
 	std::vector<std::vector<float*>> arrays;
 	std::vector<clap_audio_buffer_t> buffers;
+	std::vector<std::vector<float>> scratch;      // Private buffers, for ports that are wider than the shared memory buffers. Empty for all other ports.
+	std::vector<std::span<float>> shm_buffers;    // The shared memory buffer of each port.
 };
 
 struct audio_buffers {
@@ -156,7 +158,10 @@ struct device_log_collector {
 struct device_service_data {
 	device_atomic_flags atomic_flags;
 	device_host_data host_data;
-	device_msg::q msg_q;
+	// Plugins call into the host from any thread, and the queue only has one producer, so producers take turns.
+	// The queue is big enough that a producer never has to allocate. If it is full then the message is dropped.
+	device_msg::q msg_q{256};
+	std::atomic_flag msg_q_lock;
 	device_log_collector log_collector;
 	scuff::events::clap::event_buffer input_event_buffer;
 	scuff::events::clap::event_buffer output_event_buffer;
@@ -177,6 +182,7 @@ struct iface {
 struct device {
 	id::device id;
 	device_flags flags;
+	const clap_plugin_entry_t* entry = nullptr; // Initialized for this device. It is deinitialized when the device is destroyed.
 	immer::box<clap::iface> iface;
 	immer::box<std::string> name;
 	immer::vector<param> params;

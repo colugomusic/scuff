@@ -78,19 +78,43 @@ configure_package_config_file(
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/scuff-client-config.cmake" DESTINATION lib/cmake/scuff-client)
 # Tests ########################################################################
 if (SCUFF_BUILD_CLIENT_TESTS)
+	# A small CLAP plugin the tests can rely on being installed.
+	add_library(scuff-test-plugin MODULE test/plugin/test-plugin.cpp)
+	target_link_libraries(scuff-test-plugin PRIVATE clap)
+	target_compile_features(scuff-test-plugin PRIVATE cxx_std_20)
+	set_target_properties(scuff-test-plugin PROPERTIES
+		PREFIX ""
+		OUTPUT_NAME "scuff-test"
+		SUFFIX ".clap"
+		LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-plugins"
+	)
 	list (APPEND scuff-client-test-src
 		test/src/main.cpp
+		test/src/test-concurrency.cpp
+		test/src/test-lifecycle.cpp
+		test/src/test-signaling.cpp
+		test/src/test-utils.hpp
 	)
 	add_executable(scuff-client-test ${scuff-client-test-src})
 	add_executable(scuff::client::test ALIAS scuff-client-test)
 	add_dependencies(scuff-client-test scuff::sbox)
 	add_dependencies(scuff-client-test scuff::scan)
+	add_dependencies(scuff-client-test scuff-test-plugin)
 	target_include_directories(scuff-client-test PRIVATE
 		${CMAKE_CURRENT_LIST_DIR}/..
 	)
+	# The tests of the low-level pieces include the common headers, which have dependencies of their own.
+	find_package(CsLibGuarded REQUIRED CONFIG)
+	target_include_directories(scuff-client-test PRIVATE
+		${CMAKE_CURRENT_LIST_DIR}/../common/include
+	)
 	target_link_libraries(scuff-client-test
 		Boost::program_options
+		Boost::filesystem
+		clap
+		CsLibGuarded::CsLibGuarded
 		scuff::client
+		scuff::common::sources
 	)
 	if (APPLE)
 	target_link_libraries(scuff-client-test "-framework Foundation" "-framework CoreData")
@@ -102,8 +126,17 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 		CXX_STANDARD 20
 		EXPORT_NAME client
 	)
+	# The sandbox needs a display to start, even though no window ever shows. On a headless Linux machine
+	# that means a virtual one (xvfb-run, from the xvfb package.)
+	find_program(SCUFF_XVFB_RUN xvfb-run)
+	if (SCUFF_XVFB_RUN AND UNIX AND NOT APPLE)
+		set(scuff-test-launcher ${SCUFF_XVFB_RUN} -a)
+	endif()
+	add_test(NAME scuff-client-test COMMAND ${scuff-test-launcher} $<TARGET_FILE:scuff-client-test>)
+	add_test(NAME scuff-sbox-test COMMAND ${scuff-test-launcher} $<TARGET_FILE:scuff::sbox> --test)
 	target_compile_definitions(scuff-client-test PRIVATE
 		SBOX_EXE_PATH="${sbox_target_file}"
 		SCAN_EXE_PATH="${scan_target_file}"
+		TEST_PLUGIN_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-plugins"
 	)
 endif()

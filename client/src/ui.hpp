@@ -8,11 +8,13 @@ namespace scuff {
 namespace ui {
 
 static
-auto update_editor_window_handle(ez::ui_t, id::device dev_id, int64_t native_handle) -> void {
-	DATA_->model.update(ez::ui, [dev_id, native_handle](model&& m) {
-		auto dev = m.devices.at(dev_id);
-		dev.editor_window_native_handle = (void*)(native_handle);
-		m.devices = m.devices.insert(dev);
+auto update_editor_window_handle(ez::ui_t, id::device dev_id, bool visible, int64_t native_handle) -> void {
+	transact([dev_id, visible, native_handle](model&& m, effects&) {
+		// The device may have been erased since this was queued.
+		m.devices = m.devices.update_if_exists(dev_id, [visible, native_handle](device dev) {
+			dev.editor_window_native_handle = visible ? (void*)(native_handle) : nullptr;
+			return dev;
+		});
 		return m;
 	});
 }
@@ -28,8 +30,27 @@ auto pop_task(ui::q<Task>* ui_q) -> Task {
 	return task;
 }
 
+// The documentation of ui_update says that it's an error to not provide all of the callbacks.
+static
+auto check_complete(const general_ui& ui) -> void {
+	if (!ui.on_error || !ui.on_plugfile_broken || !ui.on_plugfile_scanned || !ui.on_plugin_broken || !ui.on_plugin_scanned ||
+	    !ui.on_scan_complete || !ui.on_scan_error || !ui.on_scan_started || !ui.on_scan_warning) {
+		throw std::runtime_error("ui_update: Not all of the callbacks were provided.");
+	}
+}
+
+static
+auto check_complete(const group_ui& ui) -> void {
+	if (!ui.on_device_editor_visible_changed || !ui.on_device_flags_changed || !ui.on_device_ports_changed || !ui.on_device_params_changed ||
+	    !ui.on_device_late_create || !ui.on_error || !ui.on_sbox_crashed || !ui.on_sbox_error || !ui.on_sbox_info ||
+	    !ui.on_sbox_started || !ui.on_sbox_warning) {
+		throw std::runtime_error("ui_update: Not all of the callbacks were provided.");
+	}
+}
+
 static
 auto process(ez::ui_t, const general_ui& ui) -> void {
+	check_complete(ui);
 	while (const auto task = pop_task(&DATA_->ui)) {
 		task(ui);
 	}
@@ -37,6 +58,7 @@ auto process(ez::ui_t, const general_ui& ui) -> void {
 
 static
 auto process(ez::ui_t, scuff::id::group group_id, const group_ui& ui) -> void {
+	check_complete(ui);
 	const auto m      = DATA_->model.read(ez::ui);
 	const auto& group = m.groups.at(group_id);
 	while (const auto task = pop_task(&group.service->ui)) {
@@ -76,10 +98,17 @@ auto error(ez::nort_t, std::string_view error) -> void {
 }
 
 static
-auto on_device_editor_visible_changed(ez::nort_t, const sandbox& sbox, id::device dev_id, int64_t native_handle) -> void {
-	enqueue(ez::nort, sbox, [dev_id, native_handle](const group_ui& ui) {
-		update_editor_window_handle(ez::ui, dev_id, native_handle);
-		invoke_if_not_null(ui, &group_ui::on_device_editor_visible_changed, dev_id, true, native_handle);
+auto on_device_editor_visible_changed(ez::nort_t, const sandbox& sbox, id::device dev_id, bool visible, int64_t native_handle) -> void {
+	enqueue(ez::nort, sbox, [dev_id, visible, native_handle](const group_ui& ui) {
+		update_editor_window_handle(ez::ui, dev_id, visible, native_handle);
+		invoke_if_not_null(ui, &group_ui::on_device_editor_visible_changed, dev_id, visible, native_handle);
+	});
+}
+
+static
+auto on_sbox_started(ez::nort_t, const sandbox& sbox) -> void {
+	enqueue(ez::nort, sbox, [id = sbox.id](const group_ui& ui) {
+		invoke_if_not_null(ui, &group_ui::on_sbox_started, id);
 	});
 }
 

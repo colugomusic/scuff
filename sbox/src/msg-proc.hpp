@@ -98,6 +98,8 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_lo
 		}
 		return;
 	}
+	// Not a kind of device we can load.
+	app->msgs_out.lock()->push_back(scuff::msg::out::device_load_fail{dev_id.value, msg.callback});
 }
 
 static
@@ -105,8 +107,10 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_re
 	fu::debug_log("INFO: msg::in::device_request_state");
 	auto state = op::save(ez::main, app, id::device{msg.dev_id});
 	if (state.empty()) {
+		// Whoever asked is waiting for an answer. An empty state is how they find out that there isn't one.
 		fu::debug_log("msg out -> report_error");
 		app->msgs_out.lock()->push_back(scuff::msg::out::report_error{"Failed to save device state"});
+		app->msgs_out.lock()->push_back(scuff::msg::out::return_requested_state{{}, msg.callback});
 		return;
 	}
 	fu::debug_log("msg out -> return_requested_state");
@@ -147,12 +151,13 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::get_param
 	const auto dev_id = id::device{msg.dev_id};
 	const auto type = op::get_device_type(*app, dev_id);
 	if (type == plugin_type::clap) {
-		if (const auto value = clap::get_param_value(ez::main, *app, dev_id, {msg.param_idx})) {
-			fu::debug_log("msg out -> return_param_value");
-			app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value{*value, msg.callback});
-		}
+		const auto value = clap::get_param_value(ez::main, *app, dev_id, {msg.param_idx});
+		fu::debug_log("msg out -> return_param_value");
+		// If there's no value then whoever asked gets NaN, they must not be left waiting.
+		app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value{value.value_or(std::numeric_limits<double>::quiet_NaN()), msg.callback});
 		return;
 	}
+	app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value{std::numeric_limits<double>::quiet_NaN(), msg.callback});
 }
 
 static
@@ -166,6 +171,7 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::get_param
 		app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_text{text, msg.callback});
 		return;
 	}
+	app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_text{{}, msg.callback});
 }
 
 static
@@ -226,30 +232,59 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::set_track
 	});
 }
 
+// If a request which has a callback fails then the client is still waiting for its reply.
+// These are what the client gets instead, so that it isn't left waiting.
+static auto reply_failure(ez::main_t, sbox::app* app, const scuff::msg::in::device_create& msg, std::string_view error) -> void { app->msgs_out.lock()->push_back(scuff::msg::out::device_create_fail{msg.dev_id, std::string{error}, msg.callback}); }
+static auto reply_failure(ez::main_t, sbox::app* app, const scuff::msg::in::device_load& msg, std::string_view) -> void           { app->msgs_out.lock()->push_back(scuff::msg::out::device_load_fail{msg.dev_id, msg.callback}); }
+static auto reply_failure(ez::main_t, sbox::app* app, const scuff::msg::in::device_request_state& msg, std::string_view) -> void { app->msgs_out.lock()->push_back(scuff::msg::out::return_requested_state{{}, msg.callback}); }
+static auto reply_failure(ez::main_t, sbox::app* app, const scuff::msg::in::get_param_value& msg, std::string_view) -> void       { app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value{std::numeric_limits<double>::quiet_NaN(), msg.callback}); }
+static auto reply_failure(ez::main_t, sbox::app* app, const scuff::msg::in::get_param_value_text& msg, std::string_view) -> void  { app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_text{{}, msg.callback}); }
+template <typename Msg>
+static auto reply_failure(ez::main_t, sbox::app*, const Msg&, std::string_view) -> void {}
+
 static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::msg& msg) -> void {
-	fast_visit([app](const auto& msg) { msg_from_client(ez::main, app, msg); }, msg);
+	// One message going wrong must not stop the rest of the messages in the batch from being handled.
+	// The receiver has already taken all of them off the queue so they'd be lost.
+	fast_visit([app](const auto& msg) {
+		try {
+			msg_from_client(ez::main, app, msg);
+		}
+		catch (const std::exception& err) {
+			fu::log(std::format("ERROR: {}", err.what()), std::source_location::current());
+			fu::debug_log("msg out -> report_error");
+			app->msgs_out.lock()->push_back(scuff::msg::out::report_error{err.what()});
+			reply_failure(ez::main, app, msg, err.what());
+		}
+	}, msg);
 }
 
 static
 auto process_client_messages(ez::main_t, sbox::app* app) -> void {
+	const auto receive = [app](std::byte* bytes, size_t count) -> size_t {
+		return shm::receive_bytes_from_client(app->shm_sbox, bytes, count);
+	};
+	const auto send = [app](const std::byte* bytes, size_t count) -> size_t {
+		return shm::send_bytes_to_client(app->shm_sbox, bytes, count);
+	};
 	try {
-		const auto receive = [app](std::byte* bytes, size_t count) -> size_t {
-			return shm::receive_bytes_from_client(app->shm_sbox, bytes, count);
-		};
-		const auto send = [app](const std::byte* bytes, size_t count) -> size_t {
-			return shm::send_bytes_to_client(app->shm_sbox, bytes, count);
-		};
 		const auto& input_msgs = app->client_msg_receiver.receive(receive);
 		for (const auto& msg : input_msgs) {
 			msg_from_client(ez::main, app, msg);
 		}
+	}
+	catch (const std::exception& err) {
+		// The stream of messages from the client is broken. We have no idea what the client wants.
+		fu::log(std::format("ERROR: {}", err.what()), std::source_location::current());
+		fu::debug_log("msg out -> report_error");
+		app->msgs_out.lock()->push_back(scuff::msg::out::report_error{err.what()});
+	}
+	// Whatever happened, the replies still go out.
+	try {
 		app->client_msg_sender.send(send);
 	}
 	catch (const std::exception& err) {
 		fu::log(std::format("ERROR: {}", err.what()), std::source_location::current());
-		fu::debug_log("msg out -> report_error");
-		app->msgs_out.lock()->push_back(scuff::msg::out::report_error{err.what()});
 	}
 }
 

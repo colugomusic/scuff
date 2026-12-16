@@ -129,6 +129,9 @@ auto has_null_within_allowed_size(const char* str, size_t sz) -> bool {
 auto get_features(const clap_plugin_descriptor& desc) -> std::vector<std::string> {
 	std::vector<std::string> out;
 	auto f = desc.features;
+	if (!f) {
+		return out;
+	}
 	while (*f) {
 		if (!has_null_within_allowed_size(*f, CLAP_NAME_SIZE)) {
 			break;
@@ -139,13 +142,19 @@ auto get_features(const clap_plugin_descriptor& desc) -> std::vector<std::string
 	return out;
 }
 
+[[nodiscard]] static
+// Every string in a descriptor is allowed to be null.
+auto str(const char* s) -> std::string {
+	return s ? std::string{s} : std::string{};
+}
+
 static
 auto add(nlohmann::json* j, const clap_plugin_descriptor& desc) -> void {
-	(*j)["name"]     = desc.name;
-	(*j)["id"]       = desc.id;
-	(*j)["url"]      = desc.url;
-	(*j)["vendor"]   = desc.vendor;
-	(*j)["version"]  = desc.version;
+	(*j)["name"]     = str(desc.name);
+	(*j)["id"]       = str(desc.id);
+	(*j)["url"]      = str(desc.url);
+	(*j)["vendor"]   = str(desc.vendor);
+	(*j)["version"]  = str(desc.version);
 	(*j)["features"] = get_features(desc);
 }
 
@@ -188,12 +197,10 @@ auto report_plugin(const plugfile& pf, const clap_plugin_descriptor& desc, bool 
 }
 
 static
+// Listing the plugin files does not load them. Loading runs the plugin's code, and anything which goes wrong there
+// (a crash, or a hang, or a plugin which prints to stdout and breaks the protocol) would take down the listing of
+// every file after it. Each file is loaded in a process of its own by the full scan.
 auto scan_clap_plugfile_safe(const plugfile& pf) -> void {
-	const auto entry = scuff::os::dso::find_fn<clap_plugin_entry_t>({pf.path}, {scuff::CLAP_SYMBOL_ENTRY});
-	if (!entry) {
-		report_broken_plugfile(pf, "Couldn't resolve clap_entry");
-		return;
-	}
 	report_plugfile(pf);
 }
 

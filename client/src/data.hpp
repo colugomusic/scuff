@@ -7,8 +7,11 @@
 #include "jthread.hpp"
 #include "ui-types.hpp"
 #include <atomic>
+#include <functional>
+#include <tuple>
 #include <boost/asio.hpp>
 #include <ez.hpp>
+#include <readerwriterqueue.h>
 #pragma warning(push, 0)
 #include <immer/box.hpp>
 #include <immer/map.hpp>
@@ -35,14 +38,29 @@ struct return_buffers {
 	return_string_fns               strings;
 };
 
+// Drop every pending callback.
+static
+auto discard_pending(scuff::return_buffers* buffers) -> void {
+	std::ignore = buffers->device_create_results.take_all();
+	std::ignore = buffers->device_load_results.take_all();
+	std::ignore = buffers->doubles.take_all();
+	std::ignore = buffers->states.take_all();
+	std::ignore = buffers->strings.take_all();
+}
+
+// Everything in a sandbox_service belongs to one launch of a sandbox process. If the sandbox is
+// restarted, a brand new service is made for it (new shared memory, new message queues, no pending
+// callbacks.) A service that is visible in a published model is never replaced in-place.
 struct sandbox_service {
 	bp::v1::child proc;
 	scuff::return_buffers return_buffers;
-	std::atomic_int ref_count = 0;
 	shm::sandbox shm;
-	sandbox_service(bp::v1::child&& proc, std::string_view shmid)
+	sandbox_service(shm::sandbox&& shm)
+		: shm{std::move(shm)}
+	{}
+	sandbox_service(bp::v1::child&& proc, shm::sandbox&& shm)
 		: proc{std::move(proc)}
-		, shm{shm::create_sandbox(shmid, true)}
+		, shm{std::move(shm)}
 	{}
 	auto enqueue(msg::in::msg msg) -> void {
 		msg_sender_.enqueue(std::move(msg));
@@ -80,9 +98,11 @@ struct group_flags {
 struct group_service {
 	ui::group_q ui;
 	shm::group shm;
-	signaling::group_local_data signaling;
 	signaling::clientside_group signaler;
-	std::atomic_int ref_count = 0;
+	std::vector<float> zeros; // A silent buffer, as big as an audio buffer of the group.
+	// Events for devices whose sandbox isn't running audio. The audio thread can't send messages (that allocates)
+	// so it leaves them here for the poll thread to send. Only the audio thread adds to this, and only the poll thread takes from it.
+	moodycamel::ReaderWriterQueue<scuff::input_event> deferred_events{1024};
 };
 
 struct client_device_flags {
@@ -95,11 +115,10 @@ struct client_device_flags {
 	int value = 0;
 };
 
+// A device_service is never modified after it has been published. When the shared memory of a
+// device is opened a new service is made for the device. (The contents of the shared memory are
+// the exception, that is the point of it.)
 struct device_service {
-	// Increment this any time a parameter change output
-	// event is received, to signal that the last saved
-	// state is now dirty.
-	std::atomic_int ref_count = 0;
 	shm::device shm;
 };
 
@@ -108,6 +127,7 @@ struct device {
 	id::plugin plugin;
 	id::sandbox sbox;
 	client_device_flags flags;
+	int ref_count = 0;
 	plugin_type type;
 	return_create_device_result creation_callback;
 	uint32_t latency = 0;
@@ -135,6 +155,8 @@ struct sandbox {
 	id::sandbox id;
 	id::group group;
 	sandbox_flags flags;
+	int ref_count = 0;
+	int generation = 0; // Incremented every time the sandbox is restarted.
 	immer::set<id::device> devices;
 	std::shared_ptr<sandbox_service> service;
 };
@@ -149,9 +171,10 @@ struct cross_sbox_connection {
 struct group {
 	id::group id;
 	group_flags flags;
+	int ref_count = 0;
 	double sample_rate = 0.0f;
+	scuff::audio_config config;
 	void* parent_window_handle = nullptr;
-	int total_active_sandboxes = 0;
 	scuff::render_mode render_mode = scuff::render_mode::realtime;
 	immer::set<id::sandbox> sandboxes;
 	immer::set<cross_sbox_connection> cross_sbox_conns;
@@ -188,8 +211,8 @@ struct model {
 
 struct data {
 	std::string            instance_id;
-	std::jthread           poll_thread;
-	std::jthread           scan_thread;
+	scuff::jthread           poll_thread;
+	scuff::jthread           scan_thread;
 	std::thread::id        ui_thread_id;
 	std::atomic_bool       scanning = false;
 	ui::general_q          ui;
@@ -199,6 +222,39 @@ struct data {
 static std::atomic_bool      initialized_ = false;
 static std::atomic_int       id_gen_      = 0;
 static std::unique_ptr<data> DATA_;
+
+// Side effects (sending messages to a sandbox, registering callbacks, calling back into the user's code)
+// which should happen only if a model transaction succeeds. They run after the new model is published,
+// in the order they were added.
+struct effects {
+	auto add(std::function<void()> fn) -> void { list_.push_back(std::move(fn)); }
+	auto run() -> void {
+		auto list = std::move(list_);
+		list_.clear();
+		for (auto& fn : list) { fn(); }
+	}
+private:
+	std::vector<std::function<void()>> list_;
+};
+
+// Applies a pure function to the model: `fn(model&&, effects&) -> model`.
+//
+// fn works on a private copy of the model, so if it throws then the model is left exactly as it was
+// (strong exception safety) and none of the effects it queued are run. fn can be called while the model
+// is locked so it must not do anything which has side effects, it should queue them with effects::add.
+// The read-modify-write happens under the model's lock so no concurrent change can ever be lost.
+template <typename Fn>
+auto transact(Fn fn) -> void {
+	effects fx;
+	DATA_->model.update(ez::nort, [&fn, &fx](model&& current) {
+		effects local;
+		auto working = fn(model{current}, local);
+		fx = std::move(local);
+		return working;
+	});
+	DATA_->model.publish(ez::nort);
+	fx.run();
+}
 
 [[nodiscard]] static
 auto operator==(const cross_sbox_connection& lhs, const cross_sbox_connection& rhs) -> bool {

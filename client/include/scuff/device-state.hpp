@@ -1,6 +1,7 @@
 #pragma once
 
 #include "client.hpp"
+#include <chrono>
 #include <compare>
 #include <condition_variable>
 #include <memory>
@@ -19,14 +20,17 @@ struct device_state {
 	// Will have to block if we are still waiting
 	// for the data to be returned from the sandbox.
 	// To avoid this, check is_ready() first.
+	// It is safe to call this from the UI thread. The state doesn't depend on ui_update.
+	// Throws if the sandbox doesn't answer in time.
 	auto get_bytes() const -> const scuff::bytes& {
+		static constexpr auto MAX_WAIT = std::chrono::seconds{30};
 		if (!body_) {
 			throw std::runtime_error("Device state is invalid.");
 		}
 		auto lock  = std::unique_lock{body_->mutex};
 		auto ready = [this] { return !body_->awaiting; };
-		if (!ready()) {
-			body_->cv.wait(lock, ready);
+		if (!ready() && !body_->cv.wait_for(lock, MAX_WAIT, ready)) {
+			throw std::runtime_error("Timed out waiting for the device state.");
 		}
 		return body_->bytes;
 	}
@@ -58,7 +62,7 @@ private:
 			body->cv.notify_all();
 		};
 		body_->awaiting = true;
-		scuff::save_async(id, fn);
+		scuff::save_async_direct(id, fn);
 	}
 	struct body {
 		std::mutex mutex;

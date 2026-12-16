@@ -21,7 +21,8 @@ struct ref_counted {
 		counter_.ref_();
 	}
 	~ref_counted() {
-		counter_.unref_();
+		// Destructors can't throw. Releasing a handle to something which is already gone is not an error.
+		try { counter_.unref_(); } catch (...) {}
 	}
 	ref_counted(const ref_counted& other) {
 		counter_ = other.counter_;

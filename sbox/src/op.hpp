@@ -2,6 +2,8 @@
 
 #include "clap.hpp"
 #include <format>
+#include <map>
+#include <set>
 #pragma warning(push, 0)
 #include <immer/vector_transient.hpp>
 #pragma warning(pop)
@@ -9,46 +11,56 @@
 namespace scuff::sbox::op {
 
 [[nodiscard]] static
-auto is_a_connected_to_input_of_b(const device& a, const device& b) -> bool {
-	for (const auto& conn : b.output_conns) {
-		if (conn.other_device == a.id) {
-			return true;
-		}
-	}
-	return false;
-}
-
-[[nodiscard]] static
-auto find_insertion_index(const std::vector<device>& order, const device& dev) -> size_t {
-	if (order.empty()) {
-		return 0;
-	}
-	for (size_t i = 0; i < order.size(); ++i) {
-		const auto& b = order[i];
-		if (is_a_connected_to_input_of_b(dev, b)) {
-			return i;
-		}
-	}
-	return order.size();
-}
-
-[[nodiscard]] static
 auto get_device_type(const sbox::app& app, id::device dev_id) -> plugin_type {
 	return app.model.read(ez::main).devices.at(dev_id).type;
 }
 
+// The order in which the devices have to be processed, so that the output of a device is available
+// to the devices which it is connected to in the same vector: a device always comes before the devices its outputs feed.
+// (Kahn's algorithm.) If devices are connected in a loop then one of them has to run before the device which feeds it,
+// and the signal which goes around the loop is delayed by one vector. Which one that is must not depend on anything
+// but the connections, so loops are always broken at the device with the lowest id.
 [[nodiscard]] static
 auto make_device_processing_order(immer::table<device> devices) -> immer::vector<id::device> {
-	std::vector<device> order;
+	// Ordered containers, so that the result is the same for the same connections, always.
+	std::map<id::device, std::set<id::device>> successors;
+	std::map<id::device, size_t> unprocessed_inputs;
 	for (const auto& dev : devices) {
-		const auto index = find_insertion_index(order, dev);
-		order.insert(order.begin() + index, dev);
+		successors[dev.id];
+		unprocessed_inputs[dev.id];
 	}
-	immer::vector_transient<id::device> t;
-	for (const auto& dev : order) {
-		t.push_back(dev.id);
+	for (const auto& dev : devices) {
+		for (const auto& conn : dev.output_conns) {
+			// Connections to devices which aren't there (any more) are not part of the graph.
+			// Two connections between the same pair of devices count once.
+			if (conn.other_device != dev.id && successors.contains(conn.other_device) && successors[dev.id].insert(conn.other_device).second) {
+				unprocessed_inputs[conn.other_device]++;
+			}
+		}
 	}
-	return t.persistent();
+	std::set<id::device> ready;
+	for (const auto& [id, count] : unprocessed_inputs) {
+		if (count == 0) { ready.insert(id); }
+	}
+	std::set<id::device> done;
+	immer::vector_transient<id::device> order;
+	while (done.size() < unprocessed_inputs.size()) {
+		if (ready.empty()) {
+			// Everything which is left is waiting for something else which is left. This is a loop.
+			for (const auto& [id, count] : unprocessed_inputs) {
+				if (!done.contains(id)) { ready.insert(id); break; }
+			}
+		}
+		const auto next = *ready.begin();
+		ready.erase(ready.begin());
+		done.insert(next);
+		order.push_back(next);
+		for (const auto succ : successors[next]) {
+			if (done.contains(succ)) { continue; }
+			if (--unprocessed_inputs[succ] == 0) { ready.insert(succ); }
+		}
+	}
+	return order.persistent();
 }
 
 [[nodiscard]] static
@@ -97,11 +109,13 @@ auto deactivate(ez::main_t, sbox::app* app, const sbox::device& dev) -> void {
 
 static
 auto deactivate(ez::main_t, sbox::app* app) -> void {
+	// The audio thread has to stop (and finish the cycle it's in) before any plugin is deactivated.
+	// A plugin must never be deactivated while it is processing.
+	stop_audio(ez::main, app);
 	const auto m = app->model.read(ez::main);
 	for (const auto& dev : m.devices) {
 		deactivate(ez::main, app, dev);
 	}
-	stop_audio(ez::main, app);
 	app->active = false;
 }
 
@@ -169,27 +183,44 @@ auto device_create(ez::main_t, sbox::app* app, plugin_type type, id::device dev_
 
 static
 auto device_erase(ez::main_t, sbox::app* app, id::device dev_id) -> void {
-	app->model.update_publish(ez::main, [app, dev_id](model&& m){
-		const auto devices = m.devices;
-		const auto dev = devices.at(dev_id);
-		switch (dev.type) {
-			case plugin_type::clap: { clap::destroy(ez::main, m, dev); break; }
-			default:                { throw std::runtime_error("Unsupported device type"); }
+	// Take the device out of the model first, so it's out of the processing order, and nothing refers to it.
+	std::optional<clap::device> clap_dev;
+	std::optional<sbox::device> dev;
+	app->model.update_publish(ez::main, [&](model&& m){
+		const auto found = m.devices.find(dev_id);
+		if (!found) {
+			throw std::runtime_error(std::format("Device {} doesn't exist in this sandbox!", dev_id.value));
+		}
+		dev = *found;
+		if (const auto found_clap = m.clap_devices.find(dev_id)) {
+			clap_dev = *found_clap;
 		}
 		// Remove any internal connections to this device
-		for (auto dev : devices) {
-			for (auto pos = dev.output_conns.begin(); pos != dev.output_conns.end(); ++pos) {
-				if (pos->other_device == dev_id) {
-					dev.output_conns = dev.output_conns.erase(pos.index());
+		const auto devices = m.devices;
+		for (auto other : devices) {
+			immer::vector<port_conn> kept;
+			for (const auto& conn : other.output_conns) {
+				if (conn.other_device != dev_id) {
+					kept = kept.push_back(conn);
 				}
 			}
-			m.devices = m.devices.insert(dev);
+			if (kept.size() != other.output_conns.size()) {
+				other.output_conns = kept;
+				m.devices          = m.devices.insert(other);
+			}
 		}
 		m.devices                 = m.devices.erase({dev_id});
 		m.clap_devices            = m.clap_devices.erase({dev_id});
 		m.device_processing_order = make_device_processing_order(m.devices);
 		return m;
 	});
+	// The audio thread may still be using the device. When it's done with the cycle it's in, it never will again.
+	if (!clap::wait_for_audio_cycle(ez::main, app)) {
+		throw std::runtime_error(std::format("Timed out waiting for the audio thread to let go of device {}.", dev_id.value));
+	}
+	if (clap_dev) {
+		clap::destroy(ez::main, *clap_dev);
+	}
 }
 
 auto panic(ez::main_t, sbox::app* app, id::device dev_id, double sr) -> void {

@@ -17,7 +17,8 @@ auto find_fn(void* lib, const dso::fn_name& fn_name) -> void* {
 }
 
 auto open_lib(const dso::path& path) -> void* {
-	return LoadLibrary(reinterpret_cast<LPCSTR>(path.value.generic_string().c_str()));
+	// The wide version, so that paths which aren't in the ANSI code page work.
+	return LoadLibraryW(path.value.c_str());
 }
 
 auto release_lib(void* lib) -> void {
@@ -89,23 +90,16 @@ auto is_vst3_file(const std::filesystem::path& path) -> bool {
 }
 
 auto process_is_running(int pid) -> bool {
-	DWORD pid_count;
-	if (!EnumProcesses(nullptr, 0, &pid_count)) {
-		return false;
+	const auto handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+	if (!handle) {
+		// Either there's no such process, or it's not ours to ask about. The second isn't a reason to say it's gone,
+		// but the callers of this only ever look at processes of the same kind as ourselves.
+		return GetLastError() == ERROR_ACCESS_DENIED;
 	}
-	if (pid_count == 0) {
-		return false;
-	}
-	auto pid_buf = std::vector<DWORD>(pid_count);
-	if (!EnumProcesses(pid_buf.data(), pid_count * sizeof(DWORD), &pid_count)) {
-		return false;
-	}
-	for (const auto p : pid_buf) {
-		if (p == pid) {
-			return true;
-		}
-	}
-	return false;
+	DWORD exit_code = 0;
+	const auto ok   = GetExitCodeProcess(handle, &exit_code);
+	CloseHandle(handle);
+	return ok && exit_code == STILL_ACTIVE;
 }
 
 auto redirect_stream(FILE* stream) -> int {
@@ -127,9 +121,10 @@ auto restore_stream(FILE* stream, int old) -> void {
 	}
 }
 
-auto set_realtime_priority(std::jthread* thread) -> void {
+auto set_realtime_priority(scuff::jthread* thread) -> void {
+	// Only the thread. Changing the priority class of the whole process (which is what SetPriorityClass does, and it
+	// wants a process handle, not a thread handle) would starve everything else on the machine.
 	const auto handle = thread->native_handle();
-	SetPriorityClass(handle, REALTIME_PRIORITY_CLASS);
 	SetThreadPriority(handle, THREAD_PRIORITY_TIME_CRITICAL);
 }
 

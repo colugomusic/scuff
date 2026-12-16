@@ -1,0 +1,534 @@
+// Tests which start real sandbox processes and run the test plugin (client/test/plugin) in them.
+
+#include "test-utils.hpp"
+#include <numeric>
+#include <random>
+#include <tuple>
+
+namespace {
+
+// A group, some sandboxes in it, and a handle to each so they're cleaned up at the end of the test.
+struct rig {
+	scuff::managed_group group;
+	std::vector<scuff::managed_sandbox> sboxes;
+	explicit rig(scuff::audio_config config = {}) {
+		test::ensure_scanned();
+		group = scuff::managed_group{scuff::create_group(nullptr, config)};
+	}
+	auto add_sandbox() -> scuff::id::sandbox {
+		sboxes.emplace_back(scuff::create_sandbox(group.id(), test::sbox_exe_path()));
+		return sboxes.back().id();
+	}
+};
+
+[[nodiscard]]
+auto make_device(scuff::id::sandbox sbox, const char* ext_id = test::GAIN_PLUGIN) -> scuff::id::device {
+	const auto result = scuff::create_device(sbox, scuff::plugin_type::clap, scuff::ext::id::plugin{ext_id});
+	REQUIRE(result.success);
+	return result.id;
+}
+
+auto set_gain(test::host* host, scuff::id::device dev, double gain) -> void {
+	host->events.push_back(test::make_param_event(dev, 0, gain));
+}
+
+// Wait for a group's sandboxes to be running audio and for the output of the device to be what we expect.
+[[nodiscard]]
+auto settles_at(test::host* host, scuff::id::device dev, float expected) -> bool {
+	return host->process_until([&] {
+		const auto& out = host->output(dev);
+		return !out.empty() && std::all_of(out.begin(), out.end(), [expected](float f) { return f == doctest::Approx(expected); });
+	});
+}
+
+} // namespace
+
+TEST_CASE("a device processes audio") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	set_gain(&host, dev.id(), 0.5);
+	REQUIRE(settles_at(&host, dev.id(), 0.5f));
+	CHECK(host.output(dev.id()).size() == scuff::floats_per_buffer(host.config));
+}
+
+namespace {
+
+auto check_audio_config(scuff::audio_config config) -> void {
+	CAPTURE(config.vector_size);
+	CAPTURE(config.channel_count);
+	rig rig{config};
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	test::host host{rig.group.id(), config};
+	host.add(dev.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	set_gain(&host, dev.id(), 0.25);
+	REQUIRE(host.process_until([&] {
+		const auto& out = host.output(dev.id());
+		return out.size() == scuff::floats_per_buffer(config) && out[0] == doctest::Approx(0.25f);
+	}));
+	const auto& out = host.output(dev.id());
+	REQUIRE(out.size() == size_t(config.vector_size) * config.channel_count);
+	// The test plugin has a stereo port. Channels which exist in both the plugin and the shared memory buffer get the audio.
+	// If the buffers are wider than the plugin's port, the extra channels are never written. If they are narrower, the
+	// channels which don't fit are lost.
+	const auto channels_with_audio = std::min<uint32_t>(2, config.channel_count);
+	for (uint32_t c = 0; c < channels_with_audio; c++) {
+		for (uint32_t i = 0; i < config.vector_size; i++) {
+			REQUIRE(out[c * config.vector_size + i] == doctest::Approx(0.25f));
+		}
+	}
+	for (uint32_t c = channels_with_audio; c < config.channel_count; c++) {
+		for (uint32_t i = 0; i < config.vector_size; i++) {
+			REQUIRE(out[c * config.vector_size + i] == 0.0f);
+		}
+	}
+}
+
+} // namespace
+
+TEST_CASE("the audio config is not fixed") {
+	SUBCASE("64 frames, 2 channels")  { check_audio_config({64, 2}); }
+	SUBCASE("512 frames, 2 channels") { check_audio_config({512, 2}); }
+	SUBCASE("256 frames, 4 channels") { check_audio_config({256, 4}); }
+	SUBCASE("128 frames, 1 channel")  { check_audio_config({128, 1}); }
+}
+
+TEST_CASE("an invalid audio config is refused") {
+	test::ensure_scanned();
+	CHECK_THROWS(scuff::create_group(nullptr, {0, 2}));
+	CHECK_THROWS(scuff::create_group(nullptr, {256, 0}));
+	CHECK_THROWS(scuff::create_group(nullptr, {scuff::MAX_VECTOR_SIZE + 1, 2}));
+}
+
+TEST_CASE("devices in a sandbox run in the order they are connected") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto a = scuff::managed_device{make_device(sbox)};
+	const auto b = scuff::managed_device{make_device(sbox)};
+	const auto c = scuff::managed_device{make_device(sbox)};
+	// Connect them in an order which is not the order they were made in.
+	REQUIRE_NOTHROW(scuff::connect(b.id(), 0, c.id(), 0));
+	REQUIRE_NOTHROW(scuff::connect(a.id(), 0, b.id(), 0));
+	test::host host{rig.group.id()};
+	host.add(a.id(), 1.0f);
+	host.add_output_only(b.id());
+	host.add_output_only(c.id());
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	for (const auto dev : {a.id(), b.id(), c.id()}) { set_gain(&host, dev, 0.5); }
+	REQUIRE(settles_at(&host, c.id(), 0.125f));
+	// If the devices ran in the wrong order, the input would reach the output one buffer late for each step.
+	host.set_input(a.id(), 2.0f);
+	host.process();
+	CHECK(host.first_output(c.id()) == doctest::Approx(0.25f));
+}
+
+TEST_CASE("devices in different sandboxes can be connected") {
+	rig rig;
+	const auto sbox1 = rig.add_sandbox();
+	const auto sbox2 = rig.add_sandbox();
+	const auto a = scuff::managed_device{make_device(sbox1)};
+	const auto b = scuff::managed_device{make_device(sbox2)};
+	REQUIRE_NOTHROW(scuff::connect(a.id(), 0, b.id(), 0));
+	test::host host{rig.group.id()};
+	host.add(a.id(), 1.0f);
+	host.add_output_only(b.id());
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	set_gain(&host, a.id(), 0.5);
+	set_gain(&host, b.id(), 0.5);
+	REQUIRE(settles_at(&host, b.id(), 0.25f));
+	CHECK_NOTHROW(scuff::disconnect(a.id(), 0, b.id(), 0));
+	REQUIRE(settles_at(&host, b.id(), 0.0f));
+}
+
+TEST_CASE("connections to ports which don't exist are refused") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto a = scuff::managed_device{make_device(sbox)};
+	const auto b = scuff::managed_device{make_device(sbox)};
+	// The test plugin has one input and one output.
+	CHECK_THROWS(scuff::connect(a.id(), 1, b.id(), 0));
+	CHECK_THROWS(scuff::connect(a.id(), 0, b.id(), 1));
+	CHECK_THROWS(scuff::connect(a.id(), 1000, b.id(), 0));
+	CHECK_NOTHROW(scuff::connect(a.id(), 0, b.id(), 0));
+}
+
+TEST_CASE("more events than fit in a buffer don't break the audio thread") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	for (int i = 0; i < 1000; i++) { set_gain(&host, dev.id(), 0.5); }
+	// And for a device which doesn't exist (any more.)
+	for (int i = 0; i < 10; i++) { host.events.push_back(test::make_param_event(scuff::id::device{123456}, 0, 0.5)); }
+	CHECK_NOTHROW(host.process());
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	REQUIRE(settles_at(&host, dev.id(), 0.5f));
+	// And with nobody to drain them (a sandbox that isn't running audio, because the group is not active.)
+	scuff::deactivate(rig.group.id());
+	for (int i = 0; i < 1000; i++) { set_gain(&host, dev.id(), 0.5); }
+	for (int i = 0; i < 5; i++) { CHECK_NOTHROW(host.process()); }
+}
+
+TEST_CASE("an event which makes no sense is dropped") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	// No type in the header, a parameter which doesn't exist, and a time far past the end of the vector.
+	scuff::events::param_value bad{};
+	host.events.push_back({dev.id(), bad});
+	auto bad_param = test::make_param_event(dev.id(), 999, 0.5);
+	host.events.push_back(bad_param);
+	auto late = test::make_param_event(dev.id(), 0, 0.5);
+	std::get<scuff::events::param_value>(late.event).header.time = 1'000'000;
+	host.events.push_back(late);
+	REQUIRE(settles_at(&host, dev.id(), 0.5f));
+	CHECK(scuff::is_running(sbox));
+}
+
+TEST_CASE("state round trip") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	set_gain(&host, dev.id(), 0.5);
+	REQUIRE(settles_at(&host, dev.id(), 0.5f));
+	const auto state = scuff::save(dev.id());
+	REQUIRE(!state.empty());
+	set_gain(&host, dev.id(), 1.0);
+	REQUIRE(settles_at(&host, dev.id(), 1.0f));
+	CHECK(scuff::load(dev.id(), state));
+	REQUIRE(settles_at(&host, dev.id(), 0.5f));
+}
+
+TEST_CASE("states much bigger than the message queue") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	// The test plugin keeps anything it doesn't recognise as a blob and writes it back out when it's saved.
+	std::vector<std::byte> blob(6 * 1024 * 1024);
+	std::mt19937 gen{1234};
+	for (auto& b : blob) { b = std::byte(gen()); }
+	// Start with a byte which makes sure this isn't mistaken for the plugin's own header.
+	blob[0] = std::byte{0};
+	const auto start = test::clock::now();
+	REQUIRE(scuff::load(dev.id(), blob));
+	const auto saved = scuff::save(dev.id());
+	// The sandbox survived all that, and the heartbeat didn't starve while the message was queued.
+	CHECK(scuff::is_running(sbox));
+	CHECK(test::clock::now() - start < std::chrono::seconds(30));
+	REQUIRE(saved.size() >= blob.size());
+	CHECK(std::equal(blob.begin(), blob.end(), saved.end() - blob.size()));
+}
+
+TEST_CASE("sandbox stays alive while a big state is loading") {
+	// Loading a big state takes the sandbox more than one frame. It must still be answering the heartbeat.
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	std::vector<std::byte> blob(8 * 1024 * 1024, std::byte{1});
+	blob[0] = std::byte{0};
+	bool done = false;
+	scuff::load_async(dev.id(), blob, [&done](scuff::load_device_result) { done = true; });
+	const auto deadline = test::clock::now() + std::chrono::seconds(30);
+	while (!done && test::clock::now() < deadline) {
+		scuff::ui_update(rig.group.id(), test::make_group_ui());
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	CHECK(done);
+	CHECK(scuff::is_running(sbox));
+}
+
+TEST_CASE("parameter text can be empty") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	// The test plugin's stall_ms parameter shows nothing at all when it is zero.
+	std::string text = "not empty";
+	const auto start = test::clock::now();
+	REQUIRE_NOTHROW(text = scuff::get_value_text(dev.id(), {1}, 0.0));
+	CHECK(text.empty());
+	CHECK(test::clock::now() - start < std::chrono::seconds(3));
+	CHECK(scuff::get_value_text(dev.id(), {1}, 5.0) == "5.000000");
+}
+
+TEST_CASE("parameter values") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	CHECK(scuff::get_param_count(dev.id()) == 2);
+	CHECK(scuff::get_value(dev.id(), {0}) == doctest::Approx(1.0));
+	CHECK(scuff::find(dev.id(), scuff::ext::id::param{0}).value == 0);
+}
+
+TEST_CASE("autosave") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	std::atomic<int> saves = 0;
+	std::thread::id callback_thread;
+	REQUIRE_NOTHROW(scuff::set_autosave_callback(dev.id(), [&](const scuff::bytes& bytes) { saves++; callback_thread = std::this_thread::get_id(); }));
+	REQUIRE_NOTHROW(scuff::set_autosave_interval(dev.id(), std::chrono::milliseconds(50)));
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	set_gain(&host, dev.id(), 0.5);
+	const auto ui = test::make_group_ui();
+	REQUIRE(host.process_until([&] {
+		scuff::ui_update(rig.group.id(), ui);
+		return saves > 0;
+	}));
+	// The callback is called by ui_update, in the calling thread.
+	CHECK(callback_thread == std::this_thread::get_id());
+}
+
+TEST_CASE("duplicate a device") {
+	rig rig;
+	const auto sbox1 = rig.add_sandbox();
+	const auto sbox2 = rig.add_sandbox();
+	const auto src = scuff::managed_device{make_device(sbox1)};
+	test::host host{rig.group.id()};
+	host.add(src.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	set_gain(&host, src.id(), 0.5);
+	REQUIRE(settles_at(&host, src.id(), 0.5f));
+	const auto result = scuff::duplicate(src.id(), sbox2);
+	REQUIRE(result.success);
+	const auto dst = scuff::managed_device{result.id};
+	// The copy has the same state. (The load which follows the creation has no callback of its own.)
+	REQUIRE(test::wait_until([&] { return std::abs(scuff::get_value(dst.id(), {0}) - 0.5) < 1e-9; }));
+}
+
+TEST_CASE("erasing a device removes it from its sandbox") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	auto a = scuff::create_device(sbox, scuff::plugin_type::clap, {test::GAIN_PLUGIN});
+	auto b = scuff::create_device(sbox, scuff::plugin_type::clap, {test::GAIN_PLUGIN});
+	REQUIRE(a.success);
+	REQUIRE(b.success);
+	CHECK(scuff::get_devices(sbox).size() == 2);
+	REQUIRE_NOTHROW(scuff::connect(a.id, 0, b.id, 0));
+	REQUIRE_NOTHROW(scuff::erase(a.id));
+	CHECK(scuff::get_devices(sbox).size() == 1);
+	CHECK_THROWS(scuff::get_port_info(a.id));
+	// The sandbox is fine, and the remaining device still works.
+	test::host host{rig.group.id()};
+	host.add(b.id, 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	set_gain(&host, b.id, 0.5);
+	REQUIRE(settles_at(&host, b.id, 0.5f));
+	CHECK(scuff::is_running(sbox));
+	REQUIRE_NOTHROW(scuff::erase(b.id));
+}
+
+TEST_CASE("managed handles don't throw when the thing they refer to is already gone") {
+	test::ensure_scanned();
+	const auto group = scuff::create_group(nullptr);
+	const auto sbox  = scuff::create_sandbox(group, test::sbox_exe_path());
+	const auto dev   = scuff::create_device(sbox, scuff::plugin_type::clap, {test::GAIN_PLUGIN});
+	REQUIRE(dev.success);
+	{
+		scuff::managed_group g{group};
+		scuff::managed_sandbox s{sbox};
+		scuff::managed_device d{dev.id};
+		// Erase them out from under the handles. If the destructors threw, they would terminate the program.
+		scuff::erase(dev.id);
+		scuff::erase(sbox);
+		scuff::erase(group);
+	}
+	CHECK(true);
+}
+
+TEST_CASE("using handles after the group is gone is an error, not a crash") {
+	test::ensure_scanned();
+	const auto group = scuff::create_group(nullptr);
+	scuff::erase(group);
+	CHECK_THROWS(scuff::create_sandbox(group, test::sbox_exe_path()));
+	CHECK_THROWS(scuff::activate(group, 44100.0));
+}
+
+TEST_CASE("a sandbox can be restarted with several devices") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	std::vector<scuff::managed_device> devices;
+	for (int i = 0; i < 3; i++) { devices.emplace_back(make_device(sbox)); }
+	test::host host{rig.group.id()};
+	for (const auto& d : devices) { host.add(d.id(), 1.0f); }
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	set_gain(&host, devices[0].id(), 0.5);
+	set_gain(&host, devices[1].id(), 0.25);
+	REQUIRE(settles_at(&host, devices[0].id(), 0.5f));
+	REQUIRE(settles_at(&host, devices[1].id(), 0.25f));
+	// Save the state of devices 0 and 1 (device 2 is never saved, so there is nothing to restore for it.)
+	std::ignore = scuff::save(devices[0].id());
+	std::ignore = scuff::save(devices[1].id());
+	int late_created = 0;
+	auto ui = test::make_group_ui();
+	ui.on_device_late_create = [&](scuff::create_device_result r) { if (r.success) { late_created++; } };
+	scuff::panic();
+	REQUIRE_NOTHROW(scuff::restart(sbox, test::sbox_exe_path()));
+	const auto deadline = test::clock::now() + std::chrono::seconds(20);
+	while (late_created < 3 && test::clock::now() < deadline) {
+		scuff::ui_update(rig.group.id(), ui);
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	CHECK(late_created == 3);
+	for (const auto& d : devices) { CHECK(scuff::was_created_successfully(d.id())); }
+	// The saved states are put back, once the load has gone through.
+	REQUIRE(settles_at(&host, devices[0].id(), 0.5f));
+	REQUIRE(settles_at(&host, devices[1].id(), 0.25f));
+	CHECK(scuff::is_running(sbox));
+}
+
+TEST_CASE("a sandbox which has crashed can be restarted") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	set_gain(&host, dev.id(), 0.5);
+	REQUIRE(settles_at(&host, dev.id(), 0.5f));
+	std::ignore = scuff::save(dev.id());
+	// Something goes wrong in the sandbox. Audio carries on (silently) while that's the case.
+	std::system("pkill -9 -f scuff-sbox >/dev/null 2>&1");
+	REQUIRE(test::wait_until([&] { return !scuff::is_running(sbox); }));
+	for (int i = 0; i < 5; i++) {
+		CHECK_NOTHROW(host.process());
+		CHECK(host.first_output(dev.id()) == 0.0f);
+	}
+	bool restored = false;
+	auto ui = test::make_group_ui();
+	ui.on_device_late_create = [&](scuff::create_device_result r) { restored = r.success; };
+	REQUIRE_NOTHROW(scuff::restart(sbox, test::sbox_exe_path()));
+	REQUIRE(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return restored; }, std::chrono::seconds(20)));
+	REQUIRE(settles_at(&host, dev.id(), 0.5f));
+}
+
+TEST_CASE("restarting a group which was never activated doesn't activate it at zero hertz") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	REQUIRE_NOTHROW(scuff::restart(sbox, test::sbox_exe_path()));
+	std::this_thread::sleep_for(std::chrono::milliseconds(500));
+	CHECK(scuff::is_running(sbox));
+	// Now the group is activated for real and it works.
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	REQUIRE(test::wait_until([&] { return scuff::was_created_successfully(dev.id()); }));
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	REQUIRE(settles_at(&host, dev.id(), 1.0f));
+}
+
+TEST_CASE("a plugin which isn't known yet") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev = scuff::create_device(sbox, scuff::plugin_type::clap, {"no.such.plugin"});
+	CHECK(!dev.success);
+	CHECK(!scuff::was_created_successfully(dev.id));
+	CHECK(std::string{scuff::get_error(dev.id)} == "Plugin not found.");
+	// Restarting a sandbox with a device like that can't restore it, but it doesn't make the restart fail.
+	CHECK_NOTHROW(scuff::restart(sbox, test::sbox_exe_path()));
+	CHECK(scuff::is_running(sbox));
+	scuff::erase(dev.id);
+}
+
+TEST_CASE("calls that don't have a device") {
+	test::ensure_scanned();
+	CHECK_THROWS(scuff::get_value({scuff::id::device{99999}}, {0}));
+	CHECK_THROWS(scuff::save(scuff::id::device{99999}));
+	CHECK_THROWS(scuff::load(scuff::id::device{99999}, {}));
+	CHECK_THROWS(scuff::set_autosave_callback(scuff::id::device{99999}, [](const scuff::bytes&) {}));
+	CHECK_THROWS(scuff::set_autosave_interval(scuff::id::device{99999}, std::chrono::seconds(1)));
+}
+
+TEST_CASE("device_state can be waited for on the ui thread") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	// This used to wait for a ui_update which couldn't happen because this thread was the one waiting.
+	const auto state = scuff::device_state::save_async(dev.id());
+	REQUIRE(state);
+	CHECK(!state.get_bytes().empty());
+	CHECK(state.is_ready());
+}
+
+TEST_CASE("the library can't be used before init, or after shutdown") {
+	scuff::shutdown();
+	CHECK_THROWS(scuff::create_group(nullptr));
+	CHECK_THROWS(scuff::get_working_plugins());
+	CHECK_THROWS(scuff::ui_update(test::make_general_ui()));
+	// This one is called from audio threads, which can be a moment behind. It isn't an error.
+	scuff::group_process gp;
+	gp.group = scuff::id::group{1};
+	CHECK_NOTHROW(scuff::audio_process(gp));
+	// Handles being let go of is not an error either, whatever the state of the library.
+	CHECK_NOTHROW(scuff::unref(scuff::id::group{1}));
+	scuff::init();
+	CHECK_NOTHROW(scuff::create_group(nullptr));
+}
+
+TEST_CASE("ui_update insists on every callback being there") {
+	test::ensure_scanned();
+	scuff::managed_group group{scuff::create_group(nullptr)};
+	auto general = test::make_general_ui();
+	general.on_scan_started = nullptr;
+	CHECK_THROWS(scuff::ui_update(general));
+	auto group_ui = test::make_group_ui();
+	group_ui.on_device_late_create = nullptr;
+	CHECK_THROWS(scuff::ui_update(group.id(), group_ui));
+	CHECK_NOTHROW(scuff::ui_update(group.id(), test::make_group_ui()));
+}
+
+TEST_CASE("scanning again doesn't make a second copy of everything") {
+	test::ensure_scanned();
+	const auto count_before = scuff::get_working_plugins().size();
+	const auto id_before    = scuff::find(scuff::ext::id::plugin{test::GAIN_PLUGIN});
+	REQUIRE(count_before > 0);
+	// Scan the same files again.
+	bool complete = false;
+	auto ui = test::make_general_ui();
+	ui.on_scan_complete = [&complete] { complete = true; };
+	REQUIRE_NOTHROW(scuff::scan(test::scan_exe_path(), {}));
+	REQUIRE(test::wait_until([&] { scuff::ui_update(ui); return complete; }, std::chrono::seconds(60)));
+	CHECK(scuff::get_working_plugins().size() == count_before);
+	// It's the same plugin. Anything which holds its ID is still holding the right one.
+	CHECK(scuff::find(scuff::ext::id::plugin{test::GAIN_PLUGIN}) == id_before);
+}
+
+TEST_CASE("a plugin which is found after a device asked for it is created late") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	// Ask for a plugin which exists but pretend we haven't scanned for it by using the id of a plugin which doesn't exist yet.
+	// (We can't hide the test plugin, so this only checks that nothing bad happens to a device whose plugin never turns up.)
+	const auto dev = scuff::create_device(sbox, scuff::plugin_type::clap, {"never.found"});
+	CHECK(!dev.success);
+	bool complete = false;
+	auto ui = test::make_general_ui();
+	ui.on_scan_complete = [&complete] { complete = true; };
+	REQUIRE_NOTHROW(scuff::scan(test::scan_exe_path(), {scuff::scan_flags::retry_failed_devices}));
+	REQUIRE(test::wait_until([&] { scuff::ui_update(ui); return complete; }, std::chrono::seconds(60)));
+	CHECK(!scuff::was_created_successfully(dev.id));
+	scuff::erase(dev.id);
+}
+
+TEST_CASE("the host is told when a sandbox has started") {
+	rig rig;
+	std::vector<scuff::id::sandbox> started;
+	auto ui = test::make_group_ui();
+	ui.on_sbox_started = [&](scuff::id::sandbox sbox) { started.push_back(sbox); };
+	const auto sbox = rig.add_sandbox();
+	scuff::ui_update(rig.group.id(), ui);
+	REQUIRE(started.size() == 1);
+	CHECK(started[0] == sbox);
+}

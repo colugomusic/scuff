@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+
 #include "common-events.hpp"
 #include <boost/container/static_vector.hpp>
 #include <clap/events.h>
@@ -120,10 +122,15 @@ auto from_scuff(const events::header& hdr, uint32_t size) -> clap_event_header_t
 
 template <scuff_to_clap_conversion Conv> [[nodiscard]] static
 auto from_scuff_(const midi_sysex& e, const Conv& fns) -> event {
+	if (e.size > MAX_SYSEX_SIZE) {
+		throw std::runtime_error("scuff::events::clap::from_scuff: sysex event is too big");
+	}
 	clap_event_midi_sysex_t out;
 	out.header     = from_scuff(e.header, sizeof(clap_event_midi_sysex_t));
 	out.port_index = e.port_index;
 	out.size       = e.size;
+	// This points into the event which was passed in. The caller has to make sure it lasts as long as the
+	// clap event does (see the sandbox's convert_input_events, which points it into the shared memory.)
 	out.buffer     = e.buffer;
 	return out;
 }
@@ -263,8 +270,11 @@ auto to_scuff(const clap_event_header_t& hdr) -> scuff::events::header {
 
 template <clap_to_scuff_conversion Conv> [[nodiscard]] static
 auto to_scuff_(const clap_event_midi_sysex_t& e, const Conv& fns) -> scuff::event {
-	scuff::events::midi_sysex out;
-	out.buffer     = e.buffer;
+	if (e.size > MAX_SYSEX_SIZE) {
+		throw std::runtime_error("scuff::events::clap::to_scuff: sysex event is too big");
+	}
+	scuff::events::midi_sysex out{};
+	std::copy_n(e.buffer, e.size, out.buffer);
 	out.header     = to_scuff(e.header);
 	out.port_index = e.port_index;
 	out.size       = e.size;

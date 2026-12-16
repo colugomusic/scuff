@@ -1,10 +1,18 @@
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <climits>
+#include <cstdint>
+#include <stdexcept>
 #include <string_view>
 
 // Cross-platform IPC signaling.
 // Assumes that at most one thread will be waiting on an event at any time.
 // Events are reset by the waiting thread after being signaled.
+// Waiting can spuriously succeed on some platforms (e.g. if an event was set
+// but the thing it was set for was already handled) so callers should always
+// re-check whatever condition the event is signaling.
 
 // scuff::ipc::shared_event can be created in shared memory, allowing other
 // processes to create a scuff::ipc::local_event from it.
@@ -135,8 +143,14 @@ auto set(const local_event_impl* impl) -> void {
 } 
 
 static
-auto wait(const local_event_impl* impl) -> void {
-	if (WaitForSingleObject(impl->event.h, INFINITE) != WAIT_OBJECT_0) {
+// Returns false if the wait timed out.
+auto wait(const local_event_impl* impl, std::chrono::milliseconds timeout) -> bool {
+	const auto ms     = timeout.count() < 0 ? INFINITE : static_cast<DWORD>(timeout.count());
+	const auto result = WaitForSingleObject(impl->event.h, ms);
+	if (result == WAIT_TIMEOUT) {
+		return false;
+	}
+	if (result != WAIT_OBJECT_0) {
 		auto msg = std::format("WaitForSingleObject failed");
 		throw std::runtime_error{msg};
 	}
@@ -144,6 +158,7 @@ auto wait(const local_event_impl* impl) -> void {
 		auto msg = std::format("ResetEvent failed: '{}'", win32_error_message(GetLastError()));
 		throw std::runtime_error{msg};
 	}
+	return true;
 } 
 
 static auto init(local_event_impl* impl, local_event_create create) -> void { impl->event = win32_local_event{create}; } 
@@ -153,8 +168,10 @@ static auto init(local_event_impl* impl, local_event_open open) -> void     { im
 
 #elif defined(__linux__) ///////////////////////////////////////////////////////////////
 
-#include <sys/syscall.h>
+#include <ctime>
 #include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 namespace scuff::ipc {
 
@@ -173,8 +190,10 @@ struct local_event_impl {
 };
 
 static
-auto futex_wait(std::atomic<uint32_t>* word, uint32_t expected_value) -> void {
-	syscall(SYS_futex, word, FUTEX_WAIT, expected_value, nullptr, nullptr, 0);
+// timeout is relative. If it is null then the wait is infinite.
+// May return spuriously (EINTR, or the value changing.) The caller must check.
+auto futex_wait(std::atomic<uint32_t>* word, uint32_t expected_value, const timespec* timeout) -> void {
+	syscall(SYS_futex, word, FUTEX_WAIT, expected_value, timeout, nullptr, 0);
 }
 
 static
@@ -189,9 +208,31 @@ auto set(const local_event_impl* impl) -> void {
 } 
 
 static
-auto wait(const local_event_impl* impl) -> void {
-	futex_wait(&impl->shared->word, 0);
-	impl->shared->word.store(0, std::memory_order_release);
+// Returns false if the wait timed out.
+auto wait(const local_event_impl* impl, std::chrono::milliseconds timeout) -> bool {
+	auto& word = impl->shared->word;
+	// Consume the signal atomically so that a set() which happens right
+	// after we wake up is never lost.
+	if (word.exchange(0, std::memory_order_acquire) != 0) {
+		return true;
+	}
+	const auto infinite = timeout.count() < 0;
+	const auto deadline = std::chrono::steady_clock::now() + timeout;
+	for (;;) {
+		timespec ts;
+		if (!infinite) {
+			const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - std::chrono::steady_clock::now());
+			if (remaining.count() <= 0) {
+				return false;
+			}
+			ts.tv_sec  = static_cast<time_t>(remaining.count() / 1'000'000'000);
+			ts.tv_nsec = static_cast<long>(remaining.count() % 1'000'000'000);
+		}
+		futex_wait(&word, 0, infinite ? nullptr : &ts);
+		if (word.exchange(0, std::memory_order_acquire) != 0) {
+			return true;
+		}
+	}
 } 
 
 static auto init(local_event_impl* impl, local_event_create create) -> void { impl->shared = create.shared; } 
@@ -203,8 +244,12 @@ static auto init(local_event_impl* impl, local_event_open open) -> void     { im
 
 #include <cerrno>
 #include <cstring>
+#include <fcntl.h>
 #include <format>
 #include <semaphore.h>
+#include <string>
+#include <sys/stat.h>
+#include <time.h>
 
 namespace scuff::ipc {
 
@@ -224,10 +269,15 @@ namespace scuff::ipc::detail {
 
 struct posix_local_event {
 	posix_local_event() = default;
-	posix_local_event(local_event_create c)
-		: sem{sem_open(c.shared->name, O_CREAT, S_IRUSR | S_IWUSR, 0)}
-	{
+	posix_local_event(local_event_create c) {
+		// The creator owns the name. Remove any stale semaphore left over from a previous
+		// run (it might have a leftover count) and unlink the name when we are done with it.
+		// The opener must not unlink it, otherwise a restarted sandbox couldn't open it again.
+		sem_unlink(c.shared->name);
+		sem        = sem_open(c.shared->name, O_CREAT | O_EXCL, S_IRUSR | S_IWUSR, 0);
+		owned_name = c.shared->name;
 		if (sem == SEM_FAILED) {
+			owned_name.clear();
 			throw std::runtime_error{std::format("sem_open('{}', O_CREAT) failed: '{}'", std::string_view{c.shared->name}, std::strerror(errno))};
 		}
 	}
@@ -237,23 +287,34 @@ struct posix_local_event {
 		if (sem == SEM_FAILED) {
 			throw std::runtime_error{std::format("sem_open('{}') failed: '{}'", std::string_view{o.shared->name}, std::strerror(errno))};
 		}
-		sem_unlink(o.shared->name);
 	}
 	posix_local_event(posix_local_event&& other) noexcept
 		: sem{other.sem}
+		, owned_name{std::move(other.owned_name)}
 	{
 		other.sem = nullptr;
+		other.owned_name.clear();
 	}
 	posix_local_event& operator=(posix_local_event&& other) noexcept {
-		if (sem) { sem_close(sem); }
-		sem = other.sem;
-		other.sem = nullptr;
+		release();
+		sem        = other.sem;
+		owned_name = std::move(other.owned_name);
+		other.sem  = nullptr;
+		other.owned_name.clear();
 		return *this;
 	}
 	~posix_local_event() {
-		if (sem) { sem_close(sem); }
+		release();
 	}
 	sem_t* sem = nullptr;
+	std::string owned_name;
+private:
+	auto release() -> void {
+		if (sem) { sem_close(sem); }
+		if (!owned_name.empty()) { sem_unlink(owned_name.c_str()); }
+		sem = nullptr;
+		owned_name.clear();
+	}
 };
 
 struct local_event_impl {
@@ -269,10 +330,32 @@ auto set(const local_event_impl* impl) -> void {
 } 
 
 static
-auto wait(const local_event_impl* impl) -> void {
-	if (sem_wait(impl->event.sem) != 0) {
-		auto msg = std::format("sem_wait failed: '{}'", std::strerror(errno));
-		throw std::runtime_error{msg};
+// Returns false if the wait timed out.
+// macOS has no sem_timedwait so a timed wait polls with a short sleep.
+auto wait(const local_event_impl* impl, std::chrono::milliseconds timeout) -> bool {
+	if (timeout.count() < 0) {
+		while (sem_wait(impl->event.sem) != 0) {
+			if (errno != EINTR) {
+				auto msg = std::format("sem_wait failed: '{}'", std::strerror(errno));
+				throw std::runtime_error{msg};
+			}
+		}
+		return true;
+	}
+	const auto deadline = std::chrono::steady_clock::now() + timeout;
+	for (;;) {
+		if (sem_trywait(impl->event.sem) == 0) {
+			return true;
+		}
+		if (errno != EAGAIN && errno != EINTR) {
+			auto msg = std::format("sem_trywait failed: '{}'", std::strerror(errno));
+			throw std::runtime_error{msg};
+		}
+		if (std::chrono::steady_clock::now() >= deadline) {
+			return false;
+		}
+		timespec ts{0, 100'000}; // 100us
+		nanosleep(&ts, nullptr);
 	}
 } 
 
@@ -290,7 +373,10 @@ struct local_event {
 	local_event(local_event_create create)  { ipc::detail::init(&impl, create); }
 	local_event(local_event_open open)      { ipc::detail::init(&impl, open); }
 	auto set() const -> void                { ipc::detail::set(&impl); }
-	auto wait() const -> void { ipc::detail::wait(&impl); }
+	// Wait forever for the event to be set.
+	auto wait() const -> void               { ipc::detail::wait(&impl, std::chrono::milliseconds{-1}); }
+	// Wait for the event to be set. Returns false if the timeout expired first.
+	auto wait_for(std::chrono::milliseconds timeout) const -> bool { return ipc::detail::wait(&impl, timeout); }
 private:
 	detail::local_event_impl impl;
 };

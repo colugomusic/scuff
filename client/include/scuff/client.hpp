@@ -47,6 +47,14 @@ namespace scuff {
 // https://en.wikipedia.org/wiki/Exception_safety
 // This library provides "strong exception safety" throughout, meaning if an exception is thrown then there will
 // be no side effects. If this is ever not the case, then I consider it a bug in the sandboxing system.
+//
+// How that's done: changes to the library's state are made in transactions, on a copy of the state, and
+// the copy only replaces the real thing if the transaction succeeds. Things which have effects outside the
+// library's state (sending messages to a sandbox, calling your callbacks) are held back until the transaction
+// has succeeded. Things which have to be done first (creating the shared memory of a sandbox, launching the
+// process) are done before the transaction starts, and are undone if it fails.
+// The exceptions: a blocking call which times out has still asked the sandbox to do its work, and the sandbox
+// may still do it.
 
 // WHICH EXCEPTION TYPES ARE THROWN?
 // ---------------------------------
@@ -181,7 +189,20 @@ struct group_ui {
 // Audio thread
 /////////////////////////////////////////////////////////////////////////////////////////
 
-// Process the sandbox group. This is safe to call in a realtime thread.
+// Process the sandbox group.
+//
+// This is meant for a realtime thread, and it takes care to not wait for longer than it can help:
+// - It never waits for a sandbox for more than a few vectors' worth of time (offline render mode excepted.)
+//   If a sandbox doesn't finish in time then the cycle is dropped and every output is silent. The
+//   sandbox which was late isn't given more work until it has caught up.
+// - It doesn't throw. (It does nothing at all if the library isn't initialized.)
+// - Events which can't be delivered immediately (because the sandbox isn't processing audio yet) are queued
+//   and sent in the background. If there are too many they are dropped.
+//
+// This may not be "strictly" realtime-safe depending on the OS (see README.md)
+//
+// The buffers it reads and writes are floats_per_buffer(audio_config) floats, which is vector_size frames
+// of channel_count channels laid out one channel after another. (See create_group.)
 auto audio_process(const group_process& process) -> void;
 
 /////////////////////////////////////////////////////////////////////////////////////////
@@ -254,6 +275,11 @@ auto create_device_async(id::sandbox sbox, plugin_type type, ext::id::plugin plu
 // - This is what allows data to travel between sandboxes.
 [[nodiscard]]
 auto create_group(void* parent_window_handle) -> id::group;
+// Create a group with the given audio configuration. The vector size is the number of frames, and the
+// channel count the number of channels, of every audio buffer which is exchanged with the devices of the group.
+// The buffers passed to audio_process (see audio_input and audio_output) are floats_per_buffer(config) long.
+[[nodiscard]]
+auto create_group(void* parent_window_handle, const audio_config& config) -> id::group;
 
 // Create a new sandbox.
 // - Every sandbox has to belong to a group.
@@ -487,11 +513,18 @@ auto save(id::device dev) -> scuff::bytes;
 //    on the next call to ui_update(group).
 auto save_async(id::device dev, return_bytes fn) -> void;
 
+// Like save_async, except that the function is not held back until the next call to ui_update.
+// It is called as soon as the state is returned, by a thread which is internal to this library.
+// The function must be safe to call from any thread, and it must not call into this library.
+// The bytes are empty if the device couldn't be saved.
+auto save_async_direct(id::device dev, return_bytes fn) -> void;
+
 // Scan the system for plugins. If the scanner process is already
 // running, it is restarted.
 auto scan(std::string_view scan_exe_path, scan_flags flags) -> void;
 
 // Set a function to call each time the device is autosaved.
+// The function is called on the next call to ui_update(group).
 // This can be set to nullptr.
 auto set_autosave_callback(id::device dev, return_bytes bytes) -> void;
 

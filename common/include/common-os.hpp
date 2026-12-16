@@ -19,6 +19,6 @@ namespace scuff::os {
 [[nodiscard]] auto process_is_running(int pid) -> bool;
 [[nodiscard]] auto redirect_stream(FILE* stream) -> int;
 auto restore_stream(FILE* stream, int old) -> void;
-auto set_realtime_priority(std::jthread* thread) -> void;
+auto set_realtime_priority(scuff::jthread* thread) -> void;
 
 } // scuff::os

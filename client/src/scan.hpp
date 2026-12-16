@@ -6,6 +6,8 @@
 #include "ui.hpp"
 #include <boost/process/v1/async_pipe.hpp>
 #include <boost/process/v1/io.hpp>
+#include <cctype>
+#include <chrono>
 #include <deque>
 #include <format>
 #include <nlohmann/json.hpp>
@@ -19,13 +21,27 @@ namespace bsys = boost::system;
 namespace scuff {
 namespace scan_ {
 
+// Scanning a plugin file runs the plugin's code, which can do anything, including never coming back.
+// So a scan of one file is limited in how long it can take, and only a few of them are done at once.
+static constexpr auto MAX_CONCURRENT_SCANS  = 4;
+static constexpr auto SCAN_TIMEOUT          = std::chrono::seconds{60};
+
+struct running_scan {
+	size_t proc_index;
+	std::string path;
+	std::chrono::steady_clock::time_point deadline;
+};
+
 struct scanner {
 	basio::io_context context;
-	std::string_view exe_path;
+	std::string exe_path;
 	std::deque<basio::streambuf> buffers;
 	std::deque<bp::v1::async_pipe> pipes;
 	std::deque<bp::v1::child> procs;
 	scan_flags flags;
+	std::deque<std::string> pending_files;   // Plugin files we know about and haven't scanned yet.
+	std::vector<running_scan> running_scans;
+	std::optional<size_t> listing_proc;      // The process which is listing the plugin files.
 };
 
 struct reader {
@@ -57,7 +73,7 @@ auto add_pipe(scan_::scanner* scanner) -> bp::v1::async_pipe* {
 
 static
 auto start_scanner_process(scan_::scanner* scanner, const std::vector<std::string>& args, bp::v1::async_pipe* pipe_out, bp::v1::async_pipe* pipe_err) -> void {
-	scanner->procs.emplace_back(os::start_child_process(scanner->exe_path.data(), args, bp::v1::std_out > *pipe_out, bp::v1::std_err > *pipe_err, scanner->context));
+	scanner->procs.emplace_back(os::start_child_process(scanner->exe_path, args, bp::v1::std_out > *pipe_out, bp::v1::std_err > *pipe_err, scanner->context));
 }
 
 [[nodiscard]] static
@@ -98,11 +114,16 @@ auto read_broken_plugfile(const nlohmann::json& j) -> void {
 	const std::string path          = j["path"];
 	const std::string error         = j["error"];
 	scuff::plugfile pf;
-	pf.id    = id::plugfile{id_gen_++};
 	pf.path  = path;
 	pf.error = error;
 	pf.type  = scuff::plugin_type_from_string(plugfile_type);
-	DATA_->model.update(ez::nort, [pf](model&& m){
+	// A file which is scanned again is the same file. It keeps its ID.
+	const auto candidate_id = id::plugfile{id_gen_++};
+	transact([&pf, candidate_id](model&& m, effects&){
+		pf.id = candidate_id;
+		for (const auto& existing : m.plugfiles) {
+			if (existing.path == pf.path) { pf.id = existing.id; break; }
+		}
 		m.plugfiles = m.plugfiles.insert(pf);
 		return m;
 	});
@@ -110,8 +131,7 @@ auto read_broken_plugfile(const nlohmann::json& j) -> void {
 }
 
 [[nodiscard]] static
-auto find_plugfile_from_path(std::string_view path) -> id::plugfile {
-	const auto m         = DATA_->model.read(ez::nort);
+auto find_plugfile_from_path(const model& m, std::string_view path) -> id::plugfile {
 	for (const auto& pf : m.plugfiles) {
 		if (pf.path == path) {
 			return pf.id;
@@ -140,8 +160,13 @@ auto read_broken_plugin(const nlohmann::json& j) -> void {
 		plugin.type     = type;
 		plugin.vendor   = vendor;
 		plugin.version  = version;
-		plugin.plugfile = find_plugfile_from_path(path);
-		DATA_->model.update(ez::nort, [plugin](model&& m){
+		plugin.error    = error;
+		transact([&plugin, &path](model&& m, effects&){
+			plugin.plugfile = find_plugfile_from_path(m, path);
+			// If the plugin was found before, it's the same plugin. It keeps its ID.
+			for (const auto& existing : m.plugins) {
+				if (existing.ext_id == plugin.ext_id && existing.plugfile == plugin.plugfile) { plugin.id = existing.id; break; }
+			}
 			m.plugins = m.plugins.insert(plugin);
 			return m;
 		});
@@ -150,11 +175,59 @@ auto read_broken_plugin(const nlohmann::json& j) -> void {
 }
 
 static
-auto async_scan_clap_file(scan_::scanner* scanner, const std::string& path) -> void {
+auto start_scanning_plugfile(scan_::scanner* scanner, const std::string& path) -> void {
 	const auto exe_args = make_exe_args_for_scanning_plugin(path);
 	const auto proc     = start_scanner_process(scanner, exe_args);
+	scanner->running_scans.push_back({scanner->procs.size() - 1, path, std::chrono::steady_clock::now() + SCAN_TIMEOUT});
 	async_read_lines(scanner, exe_args, proc.stderr_reader, read_stderr_lines);
 	async_read_lines(scanner, exe_args, proc.stdout_reader, read_stdout_lines);
+}
+
+static
+auto scan_timed_out(const std::string& path) -> void {
+	const auto error = std::string{"Timed out while scanning the plugin file."};
+	transact([&path, &error](model&& m, effects&) {
+		const auto id = find_plugfile_from_path(m, path);
+		m.plugfiles = m.plugfiles.update_if_exists(id, [&error](plugfile pf) { pf.error = error; return pf; });
+		return m;
+	});
+	ui::scan_error(ez::nort, std::format("Scanning '{}': {}", path, error));
+	if (const auto id = find_plugfile_from_path(DATA_->model.read(ez::nort), path)) {
+		ui::on_plugfile_broken(ez::nort, id);
+	}
+}
+
+// Starts scans of waiting files, up to the limit, and deals with the scans which have finished or taken too long.
+static
+auto update_scans(scan_::scanner* scanner) -> void {
+	const auto now = std::chrono::steady_clock::now();
+	for (auto pos = scanner->running_scans.begin(); pos != scanner->running_scans.end();) {
+		auto& proc = scanner->procs[pos->proc_index];
+		if (!proc.running()) {
+			pos = scanner->running_scans.erase(pos);
+		}
+		else if (now > pos->deadline) {
+			proc.terminate();
+			scan_timed_out(pos->path);
+			pos = scanner->running_scans.erase(pos);
+		}
+		else {
+			++pos;
+		}
+	}
+	while (!scanner->pending_files.empty() && scanner->running_scans.size() < MAX_CONCURRENT_SCANS) {
+		const auto path = scanner->pending_files.front();
+		scanner->pending_files.pop_front();
+		start_scanning_plugfile(scanner, path);
+	}
+}
+
+[[nodiscard]] static
+auto is_finished(scan_::scanner& scanner) -> bool {
+	if (!scanner.listing_proc) {
+		return false;
+	}
+	return !scanner.procs[*scanner.listing_proc].running() && scanner.pending_files.empty() && scanner.running_scans.empty();
 }
 
 static
@@ -162,15 +235,20 @@ auto read_plugfile(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 	const std::string plugfile_type = j["plugfile-type"];
 	const std::string path          = j["path"];
 	plugfile pf;
-	pf.id   = id::plugfile{id_gen_++};
 	pf.path = path;
 	pf.type = scuff::plugin_type_from_string(plugfile_type);
-	DATA_->model.update(ez::nort, [pf](model&& m){
+	const auto candidate_id = id::plugfile{id_gen_++};
+	transact([&pf, candidate_id](model&& m, effects&){
+		pf.id = candidate_id;
+		for (const auto& existing : m.plugfiles) {
+			// A file which is scanned again is the same file. It keeps its ID, and it starts again with no error.
+			if (existing.path == pf.path) { pf.id = existing.id; break; }
+		}
 		m.plugfiles = m.plugfiles.insert(pf);
 		return m;
 	});
 	ui::on_plugfile_scanned(ez::nort, pf.id);
-	basio::post(scanner->context, [scanner, path] { async_scan_clap_file(scanner, path); });
+	scanner->pending_files.push_back(path);
 }
 
 [[nodiscard]] static
@@ -182,39 +260,72 @@ auto to_immer(const std::vector<std::string>& strings) -> immer::vector<std::str
 	return t.persistent();
 }
 
+// Compares versions the way people expect: "1.10" is newer than "1.9".
+// Runs of digits are compared as numbers and everything else as text.
 [[nodiscard]] static
-auto find_existing_plugin(const scuff::model& m, std::string_view id) -> std::optional<scuff::plugin> {
-	for (const auto& plugin : m.plugins) {
-		if (plugin.ext_id.value == id) {
-			return plugin;
+auto compare_versions(std::string_view lhs, std::string_view rhs) -> int {
+	size_t i = 0, j = 0;
+	while (i < lhs.size() && j < rhs.size()) {
+		const auto l_digit = std::isdigit(static_cast<unsigned char>(lhs[i])) != 0;
+		const auto r_digit = std::isdigit(static_cast<unsigned char>(rhs[j])) != 0;
+		if (l_digit && r_digit) {
+			auto li = i, rj = j;
+			while (li < lhs.size() && std::isdigit(static_cast<unsigned char>(lhs[li]))) { li++; }
+			while (rj < rhs.size() && std::isdigit(static_cast<unsigned char>(rhs[rj]))) { rj++; }
+			auto l_num = lhs.substr(i, li - i);
+			auto r_num = rhs.substr(j, rj - j);
+			while (l_num.size() > 1 && l_num.front() == '0') { l_num.remove_prefix(1); }
+			while (r_num.size() > 1 && r_num.front() == '0') { r_num.remove_prefix(1); }
+			if (l_num.size() != r_num.size()) { return l_num.size() < r_num.size() ? -1 : 1; }
+			if (const auto c = l_num.compare(r_num); c != 0) { return c < 0 ? -1 : 1; }
+			i = li;
+			j = rj;
+			continue;
 		}
+		if (lhs[i] != rhs[j]) {
+			return lhs[i] < rhs[j] ? -1 : 1;
+		}
+		i++;
+		j++;
 	}
-	return std::nullopt;
+	if (i < lhs.size()) { return 1; }
+	if (j < rhs.size()) { return -1; }
+	return 0;
 }
 
+// Devices which were created before their plugin was known are given another go now that it's known.
 static
-auto retry_failed_devices(scuff::plugin plugin, scuff::scan_flags flags) -> void {
-	if (flags.value & scuff::scan_flags::retry_failed_devices) {
-		auto m = DATA_->model.read(ez::nort);
-		for (auto dev : m.devices) {
-			if (!dev.plugin && dev.plugin_ext_id == plugin.ext_id && dev.type == plugin.type) {
-				const auto sbox     = m.sandboxes.at(dev.sbox);
-				const auto plugfile = m.plugfiles.at(plugin.plugfile);
-				const auto fn = [group = m.groups.at(sbox.group), cb = dev.creation_callback](scuff::create_device_result result) {
-					if (cb) {
-						cb(result);
-					}
-					ui::on_device_late_create(ez::nort, group, result);
-				};
-				const auto callback = sbox.service->return_buffers.device_create_results.put(fn);
-				dev.plugin            = plugin.id;
-				dev.creation_callback = {};
-				m.devices = m.devices.insert(dev);
-				DATA_->model.set(ez::nort, m);
-				sbox.service->enqueue(msg::in::device_create{dev.id.value, dev.type, plugfile.path, plugin.ext_id.value, callback});
-			}
-		}
+auto retry_failed_devices(effects& fx, model&& m, const scuff::plugin& plugin, scuff::scan_flags flags) -> model {
+	if (!(flags.value & scuff::scan_flags::retry_failed_devices)) {
+		return std::move(m);
 	}
+	const auto plugfile = m.plugfiles.at(plugin.plugfile);
+	const auto devices  = m.devices;
+	for (auto dev : devices) {
+		if (dev.plugin || dev.plugin_ext_id != plugin.ext_id || dev.type != plugin.type) {
+			continue;
+		}
+		const auto sbox = m.sandboxes.find(dev.sbox);
+		if (!sbox) {
+			continue;
+		}
+		const auto group = m.groups.find(sbox->group);
+		const auto fn = [sbox = *sbox, cb = dev.creation_callback](scuff::create_device_result result) {
+			if (cb) {
+				cb(result);
+			}
+			ui::on_device_late_create(ez::nort, sbox, result);
+		};
+		dev.plugin            = plugin.id;
+		dev.error             = {};
+		dev.creation_callback = {};
+		m.devices = m.devices.insert(dev);
+		fx.add([service = sbox->service, dev_id = dev.id, type = dev.type, path = std::string{*plugfile.path}, ext_id = plugin.ext_id, fn] {
+			const auto callback = service->return_buffers.device_create_results.put(fn);
+			service->enqueue(msg::in::device_create{dev_id.value, type, path, ext_id.value, callback});
+		});
+	}
+	return std::move(m);
 }
 
 static
@@ -233,33 +344,47 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 			const std::vector<std::string> features = j["features"];
 			const bool has_gui                      = j["has-gui"];
 			const bool has_params                   = j["has-params"];
-			// Check if plugin id is already known.
-			// If it is, check if the version is higher.
-			// If it is, update the existing plugin entry.
-			// If it isn't ignore this plugin.
-			auto m = DATA_->model.read(ez::nort);
-			if (const auto existing_plugin = find_existing_plugin(m, id)) {
-				ui::scan_warning(ez::nort, std::format("The scanner found multiple plugins with the same id: '{}'", id));
-				if (version.compare(existing_plugin->version) <= 0) {
-					return;
-				}
-			}
 			scuff::plugin plugin;
-			plugin.id            = id::plugin{id_gen_++};
 			plugin.ext_id        = ext::id::plugin{id};
 			plugin.name          = name;
 			plugin.type          = type;
 			plugin.vendor        = vendor;
 			plugin.version       = version;
 			plugin.clap_features = to_immer(features);
-			plugin.plugfile      = find_plugfile_from_path(path);
 			plugin.has_gui       = has_gui;
-			m = DATA_->model.update(ez::nort, [plugin](model&& m) {
+			bool is_new     = true;
+			bool duplicate  = false;
+			const auto candidate_id = id::plugin{id_gen_++};
+			transact([&](model&& m, effects& fx) {
+				plugin.plugfile = find_plugfile_from_path(m, path);
+				plugin.id       = candidate_id;
+				is_new          = true;
+				duplicate       = false;
+				for (const auto& existing : m.plugins) {
+					if (existing.ext_id != plugin.ext_id || existing.type != plugin.type) {
+						continue;
+					}
+					if (existing.plugfile != plugin.plugfile) {
+						// The same plugin in a different file. The newer version wins.
+						// (And if they're the same, the one which was here first wins.)
+						if (compare_versions(version, *existing.version) <= 0) {
+							duplicate = true;
+							return m;
+						}
+					}
+					// Update the plugin that's already there instead of making a second one, so its ID stays the same.
+					plugin.id = existing.id;
+					is_new    = false;
+					break;
+				}
 				m.plugins = m.plugins.insert(plugin);
-				return m;
+				return retry_failed_devices(fx, std::move(m), plugin, scanner->flags);
 			});
+			if (duplicate) {
+				ui::scan_warning(ez::nort, std::format("The scanner found multiple plugins with the same id: '{}'", id));
+				return;
+			}
 			ui::on_plugin_scanned(ez::nort, plugin.id);
-			retry_failed_devices(plugin, scanner->flags);
 			return;
 		}
 		case scuff::plugin_type::vst3: {
@@ -335,12 +460,13 @@ auto scan_system_for_installed_plugins(scan_::scanner* scanner) -> void {
 	}
 	const auto exe_args = make_exe_args_for_plugin_listing();
 	const auto proc     = start_scanner_process(scanner, exe_args);
+	scanner->listing_proc = scanner->procs.size() - 1;
 	async_read_lines(scanner, exe_args, proc.stderr_reader, read_stderr_lines);
 	async_read_lines(scanner, exe_args, proc.stdout_reader, read_stdout_lines);
 }
 
 static
-auto thread(std::stop_token token, std::string scan_exe_path, scan_flags flags) -> void {
+auto thread(scuff::stop_token token, std::string scan_exe_path, scan_flags flags) -> void {
 	struct scope_exit_t { ~scope_exit_t() { DATA_->scanning = false; } } scope_exit;
 	scan_::scanner scanner;
 	scanner.exe_path = scan_exe_path;
@@ -348,8 +474,23 @@ auto thread(std::stop_token token, std::string scan_exe_path, scan_flags flags) 
 	ui::scan_started(ez::nort);
 	try {
 		basio::post(scanner.context, [&scanner] { scan_system_for_installed_plugins(&scanner); });
-		while (!(token.stop_requested() || scanner.context.stopped())) {
-			scanner.context.run_one();
+		while (!token.stop_requested()) {
+			// The context runs out of things to do whenever it's waiting for a plugin to be scanned, so
+			// it's restarted each time. This is also how scans are started, and how the ones taking too long are caught.
+			scanner.context.restart();
+			scanner.context.run_for(std::chrono::milliseconds{25});
+			update_scans(&scanner);
+			if (is_finished(scanner)) {
+				// Take in what's left in the pipes.
+				scanner.context.restart();
+				scanner.context.run_for(std::chrono::milliseconds{100});
+				scanner.context.restart();
+				scanner.context.poll();
+				break;
+			}
+		}
+		for (auto& proc : scanner.procs) {
+			if (proc.running()) { proc.terminate(); }
 		}
 	}
 	catch (const std::exception& err) {
@@ -364,7 +505,7 @@ auto thread(std::stop_token token, std::string scan_exe_path, scan_flags flags) 
 static
 auto start(std::string_view scan_exe_path, scan_flags flags) -> void {
 	DATA_->scanning    = true;
-	DATA_->scan_thread = std::jthread{scan_::thread, std::string{scan_exe_path}, flags};
+	DATA_->scan_thread = scuff::jthread{scan_::thread, std::string{scan_exe_path}, flags};
 }
 
 static

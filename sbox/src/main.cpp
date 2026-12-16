@@ -33,7 +33,11 @@ auto destroy_all_editor_windows(const sbox::app& app) -> void {
 
 static
 auto check_heartbeat(sbox::app* app) -> void {
-	const auto now  = std::chrono::steady_clock::now();
+	const auto now = std::chrono::steady_clock::now();
+	if (const auto heartbeat = app->shm_sbox.data->client_heartbeat.load(std::memory_order_acquire); heartbeat != app->last_heartbeat_value) {
+		app->last_heartbeat_value = heartbeat;
+		app->last_heartbeat       = now;
+	}
 	const auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(now - app->last_heartbeat).count();
 	if (diff > HEARTBEAT_TIMEOUT_MS) {
 		fu::log("ERROR: Heartbeat timeout");
@@ -195,11 +199,13 @@ auto make_window_icon() -> sbox::icon {
 	icon.size = edwin::size{header.width, header.height};
 	for (auto y = 0; y < header.height; ++y) {
 		for (auto x = 0; x < header.width; ++x) {
-			const auto index = (y * header.width + x) * 4;
+			// The image doesn't have to have 4 bytes per pixel. If it has no alpha channel then it's opaque.
+			const auto bpp   = image.bytesPerPixel;
+			const auto index = (y * header.width + x) * bpp;
 			const auto r = static_cast<std::byte>(image.pixels[index + 0]);
-			const auto g = static_cast<std::byte>(image.pixels[index + 1]);
-			const auto b = static_cast<std::byte>(image.pixels[index + 2]);
-			const auto a = static_cast<std::byte>(image.pixels[index + 3]);
+			const auto g = static_cast<std::byte>(bpp >= 3 ? image.pixels[index + 1] : image.pixels[index + 0]);
+			const auto b = static_cast<std::byte>(bpp >= 3 ? image.pixels[index + 2] : image.pixels[index + 0]);
+			const auto a = static_cast<std::byte>(bpp >= 4 ? image.pixels[index + 3] : 255);
 			icon.pixels.push_back(edwin::rgba{r, g, b, a});
 		}
 	}
@@ -230,8 +236,79 @@ auto go(int argc, char** argv) -> int {
 	return EXIT_FAILURE;
 }
 
-TEST_CASE("com.FabFilter.preset-discovery.Saturn.2") {
-	const auto plugfile_path = "C:\\Program Files\\Common Files\\CLAP\\FabFilter Saturn 2.clap";
+namespace {
+
+// Make devices, which are connected to each other in the ways described by the edges, and return the order they would be processed in.
+auto order_of(std::vector<int> ids, std::vector<std::pair<int, int>> edges) -> std::vector<int> {
+	immer::table<sbox::device> devices;
+	for (const auto id : ids) {
+		sbox::device dev;
+		dev.id = id::device{id};
+		for (const auto& [from, to] : edges) {
+			if (from == id) {
+				dev.output_conns = dev.output_conns.push_back(sbox::port_conn{id::device{to}, 0, 0});
+			}
+		}
+		devices = devices.insert(dev);
+	}
+	std::vector<int> out;
+	for (const auto dev_id : op::make_device_processing_order(devices)) {
+		out.push_back(static_cast<int>(dev_id.value));
+	}
+	return out;
+}
+
+[[nodiscard]] auto position(const std::vector<int>& order, int id) -> size_t { return std::distance(order.begin(), std::find(order.begin(), order.end(), id)); }
+
+} // namespace
+
+TEST_CASE("processing order: devices which feed other devices come first") {
+	// A chain, made in the opposite order to the order it's connected in.
+	CHECK(order_of({1, 2, 3, 4}, {{4, 3}, {3, 2}, {2, 1}}) == std::vector<int>{4, 3, 2, 1});
+	CHECK(order_of({1, 2, 3, 4}, {{1, 2}, {2, 3}, {3, 4}}) == std::vector<int>{1, 2, 3, 4});
+	// Devices which aren't connected to anything are still processed, in a stable order.
+	CHECK(order_of({3, 1, 2}, {}) == std::vector<int>{1, 2, 3});
+	CHECK(order_of({}, {}).empty());
+}
+
+TEST_CASE("processing order: fan out and fan in") {
+	// 5 feeds 1 and 2. 1 and 2 feed 3. 3 feeds 4.
+	const auto order = order_of({1, 2, 3, 4, 5}, {{5, 1}, {5, 2}, {1, 3}, {2, 3}, {3, 4}});
+	REQUIRE(order.size() == 5);
+	CHECK(position(order, 5) < position(order, 1));
+	CHECK(position(order, 5) < position(order, 2));
+	CHECK(position(order, 1) < position(order, 3));
+	CHECK(position(order, 2) < position(order, 3));
+	CHECK(position(order, 3) < position(order, 4));
+}
+
+TEST_CASE("processing order: longer chains than one insertion pass can sort") {
+	// This one is wrong if devices are only inserted once, in whatever order they happen to come.
+	const auto order = order_of({10, 20, 30, 40, 50, 60}, {{60, 10}, {10, 50}, {50, 20}, {20, 40}, {40, 30}});
+	CHECK(order == std::vector<int>{60, 10, 50, 20, 40, 30});
+}
+
+TEST_CASE("processing order: loops are broken in a stable way") {
+	const auto loop = order_of({1, 2, 3}, {{1, 2}, {2, 3}, {3, 1}});
+	REQUIRE(loop.size() == 3);
+	CHECK(loop == order_of({3, 2, 1}, {{3, 1}, {2, 3}, {1, 2}}));
+	// A device connected to itself, and to a device which doesn't exist, doesn't upset anything.
+	CHECK(order_of({1, 2}, {{1, 1}, {1, 99}, {1, 2}}) == std::vector<int>{1, 2});
+	// The same connection made twice is one connection.
+	CHECK(order_of({1, 2}, {{1, 2}, {1, 2}}) == std::vector<int>{1, 2});
+	// A loop with something going into it, and something coming out.
+	const auto mixed = order_of({1, 2, 3, 4, 5}, {{1, 2}, {2, 3}, {3, 2}, {3, 4}, {5, 1}});
+	REQUIRE(mixed.size() == 5);
+	CHECK(position(mixed, 5) < position(mixed, 1));
+	CHECK(position(mixed, 1) < position(mixed, 2));
+	CHECK(position(mixed, 3) < position(mixed, 4));
+}
+
+// This needs a specific commercial plugin to be installed in a specific place. It's skipped if it isn't there.
+static const auto SATURN_PATH = std::filesystem::path{"C:\\Program Files\\Common Files\\CLAP\\FabFilter Saturn 2.clap"};
+
+TEST_CASE("com.FabFilter.preset-discovery.Saturn.2" * doctest::skip(!std::filesystem::exists(SATURN_PATH))) {
+	const auto plugfile_path = SATURN_PATH.string();
 	op::device_create(ez::main, app_, plugin_type::clap, id::device{1}, plugfile_path, "com.FabFilter.preset-discovery.Saturn.2");
 }
 

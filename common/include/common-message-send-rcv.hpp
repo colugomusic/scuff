@@ -1,4 +1,12 @@
+#pragma once
+
+#include "common-constants.hpp"
 #include "common-serialize-messages.hpp"
+#include <cassert>
+#include <cstring>
+#include <deque>
+#include <stdexcept>
+#include <vector>
 #include <cs_plain_guarded.h>
 #include <iostream>
 
@@ -58,8 +66,12 @@ struct receiver {
 				if (msg_size_ == 0) {
 					// Just got the message size
 					assert (byte_buffer_.size() == sizeof(size_t));
-					msg_size_ = *reinterpret_cast<size_t*>(byte_buffer_.data());
-					assert (msg_size_ < 1'000'000); // sanity check
+					std::memcpy(&msg_size_, byte_buffer_.data(), sizeof(size_t));
+					if (msg_size_ == 0 || msg_size_ > MAX_MSG_SIZE) {
+						// The stream is corrupt. This can only happen if the other process has gone wrong.
+						reset();
+						throw std::runtime_error{"Invalid message size in message stream."};
+					}
 					bytes_remaining_ = msg_size_;
 					byte_buffer_.resize(bytes_remaining_);
 					continue;
@@ -76,6 +88,13 @@ struct receiver {
 			byte_buffer_.resize(sizeof(size_t));
 			bytes_remaining_ = sizeof(size_t);
 		}
+	}
+	// Throw away any partially received message.
+	auto reset() -> void {
+		msg_buffer_.clear();
+		byte_buffer_.clear();
+		bytes_remaining_ = 0;
+		msg_size_        = 0;
 	}
 private:
 	std::vector<MsgT> msg_buffer_;

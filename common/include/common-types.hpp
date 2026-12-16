@@ -1,8 +1,38 @@
 #pragma once
 
+#include "common-constants.hpp"
 #include <compare>
+#include <cstdint>
+#include <stdexcept>
 #include <limits>
 #include <string>
+
+namespace scuff {
+
+// The shape of the audio which flows between the client and the sandboxes of a group.
+// This is chosen when the group is created, because it determines how big the shared memory
+// of every device in the group has to be.
+struct audio_config {
+	// The number of frames in every audio buffer. This is also the maximum number of frames that the
+	// host can ask a plugin to process at once.
+	uint32_t vector_size   = DEFAULT_VECTOR_SIZE;
+	// The number of channels in every audio buffer. Ports of plugins with more channels than this
+	// only get the first `channel_count` channels. The rest is silent.
+	uint32_t channel_count = DEFAULT_CHANNEL_COUNT;
+	auto operator<=>(const audio_config& rhs) const = default;
+};
+
+[[nodiscard]] constexpr
+auto floats_per_buffer(const audio_config& config) -> size_t {
+	return size_t(config.vector_size) * config.channel_count;
+}
+
+[[nodiscard]] constexpr
+auto is_valid(const audio_config& config) -> bool {
+	return config.vector_size > 0 && config.vector_size <= MAX_VECTOR_SIZE && config.channel_count > 0 && config.channel_count <= MAX_CHANNEL_COUNT;
+}
+
+} // scuff
 
 namespace scuff::idx {
 

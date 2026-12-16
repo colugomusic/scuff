@@ -135,11 +135,16 @@ struct midi {
 	uint8_t  data[3];
 };
 
+// The longest system exclusive message that can be sent to a device. Longer ones are dropped.
+// The bytes are part of the event because events travel between processes, and a pointer to bytes in
+// one process is meaningless in another.
+static constexpr auto MAX_SYSEX_SIZE = 256;
+
 struct midi_sysex {
 	events::header header;
 	uint16_t       port_index;
-	const uint8_t *buffer;
 	uint32_t       size;
+	uint8_t        buffer[MAX_SYSEX_SIZE];
 };
 
 struct midi2 {

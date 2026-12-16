@@ -1,5 +1,6 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
+#include "test-utils.hpp"
 #include <boost/program_options.hpp>
 #include <filesystem>
 #include <scuff/client.hpp>
@@ -13,6 +14,16 @@ namespace po = boost::program_options;
 static auto sbox_exe_path_ = fs::path{SBOX_EXE_PATH};
 static auto scan_exe_path_ = fs::path{SCAN_EXE_PATH};
 
+namespace test {
+
+auto sbox_exe_path() -> std::string { return sbox_exe_path_.string(); }
+auto scan_exe_path() -> std::string { return scan_exe_path_.string(); }
+
+// The tests that rely on specific third-party plugins being installed on the machine are only run on request.
+auto external_plugins_enabled() -> bool { return std::getenv("SCUFF_TEST_EXTERNAL_PLUGINS") != nullptr; }
+
+} // test
+
 auto setup(int argc, const char* argv[]) -> void {
 	auto desc = po::options_description{"Allowed options"};
 	desc.add_options()
@@ -23,6 +34,12 @@ auto setup(int argc, const char* argv[]) -> void {
 	auto parsed_options = po::command_line_parser(argc, argv).options(desc).allow_unregistered().run();
 	po::store(parsed_options, vm);
 	po::notify(vm);
+	// Make the test plugin discoverable by the scanner.
+#ifdef _WIN32
+	_putenv_s("CLAP_PATH", TEST_PLUGIN_DIR);
+#else
+	setenv("CLAP_PATH", TEST_PLUGIN_DIR, 1);
+#endif
 	scuff::init();
 }
 
@@ -40,7 +57,7 @@ auto go(int argc, const char* argv[]) -> int {
 }
 
 auto main(int argc, const char* argv[]) -> int {
-	try                               { go(argc, argv); }
+	try                               { return go(argc, argv); }
 	catch (const std::exception& err) { return fatal(err.what()); }
 	catch (...)                       { return fatal("Unknown error"); }
 }
@@ -49,6 +66,8 @@ auto make_empty_group_reporter() -> scuff::group_ui {
 	scuff::group_ui ui;
 	ui.on_device_editor_visible_changed = [](scuff::id::device dev, bool visible, int64_t native_handle) {};
 	ui.on_device_late_create = [](scuff::create_device_result result) {};
+	ui.on_device_flags_changed = [](scuff::id::device dev) {};
+	ui.on_device_ports_changed = [](scuff::id::device dev) {};
 	ui.on_device_params_changed = [](scuff::id::device dev) {};
 	ui.on_error = [](std::string_view err) {};
 	ui.on_sbox_crashed = [](scuff::id::sandbox sbox, std::string_view error) {};
@@ -73,7 +92,7 @@ auto make_empty_ui_reporter() -> scuff::general_ui {
 	return ui;
 }
 
-TEST_CASE("reload failed device") {
+TEST_CASE("reload failed device" * doctest::skip(!test::external_plugins_enabled())) {
 	scuff::id::group group_id;
 	scuff::id::sandbox sbox_id;
 	scuff::create_device_result device;
@@ -106,7 +125,7 @@ TEST_CASE("reload failed device") {
 	CHECK_NOTHROW(scuff::erase(group_id));
 }
 
-TEST_CASE("synchronous device duplication") {
+TEST_CASE("synchronous device duplication" * doctest::skip(!test::external_plugins_enabled())) {
 	scuff::id::group group1_id, group2_id;
 	scuff::id::sandbox sbox1_id, sbox2_id;
 	scuff::create_device_result src_device, dst_device;
@@ -156,7 +175,7 @@ auto create_a_bunch_of_devices(scuff::id::sandbox sbox) -> std::vector<scuff::id
 	return devices;
 }
 
-TEST_CASE("studio.kx.distrho.MaGigaverb") {
+TEST_CASE("studio.kx.distrho.MaGigaverb" * doctest::skip(!test::external_plugins_enabled())) {
 	const auto group  = scuff::managed_group{scuff::create_group(nullptr)};
 	const auto sbox   = scuff::managed_sandbox{scuff::create_sandbox(group.id(), sbox_exe_path_.string())};
 	const auto ext_id = scuff::ext::id::plugin{"studio.kx.distrho.MaGigaverb"};
@@ -168,7 +187,7 @@ TEST_CASE("studio.kx.distrho.MaGigaverb") {
 	}
 }
 
-TEST_CASE("com.FabFilter.preset-discovery.Saturn.2") {
+TEST_CASE("com.FabFilter.preset-discovery.Saturn.2" * doctest::skip(!test::external_plugins_enabled())) {
 	// This plugin has a lot of parameters
 	const auto group  = scuff::managed_group{scuff::create_group(nullptr)};
 	const auto sbox   = scuff::managed_sandbox{scuff::create_sandbox(group.id(), sbox_exe_path_.string())};
@@ -178,7 +197,7 @@ TEST_CASE("com.FabFilter.preset-discovery.Saturn.2") {
 	REQUIRE(device.success);
 }
 
-TEST_CASE("lifetimes") {
+TEST_CASE("lifetimes (external plugins)" * doctest::skip(!test::external_plugins_enabled())) {
 	scuff::create_device_result device1, device2, device3, device4;
 	scuff::id::group group1;
 	scuff::id::sandbox sbox1, sbox2;
@@ -201,7 +220,7 @@ TEST_CASE("lifetimes") {
 	CHECK_THROWS (sbox1 = scuff::create_sandbox(group1, sbox_exe_path_.string()));
 }
 
-TEST_CASE("single-sandbox rack connections") {
+TEST_CASE("single-sandbox rack connections (external plugins)" * doctest::skip(!test::external_plugins_enabled())) {
 	scuff::create_device_result device1, device2, device3, device4;
 	scuff::id::group group1;
 	scuff::id::sandbox sbox1;
@@ -224,7 +243,7 @@ TEST_CASE("single-sandbox rack connections") {
 	scuff::audio_output out;
 	in.dev_id      = device1.id;
 	in.port_index  = 0;
-	in.write_to    = [](float* floats) { for (int i = 0; i < scuff::VECTOR_SIZE * scuff::CHANNEL_COUNT; i++) { floats[i] = 0.0f; } };
+	in.write_to    = [](float* floats) { for (int i = 0; i < scuff::DEFAULT_VECTOR_SIZE * scuff::DEFAULT_CHANNEL_COUNT; i++) { floats[i] = 0.0f; } };
 	out.dev_id     = device4.id;
 	out.port_index = 0;
 	out.read_from  = [](const float* floats) {};

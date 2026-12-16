@@ -52,7 +52,9 @@ auto get_env_search_paths(char path_delimiter) -> std::vector<std::filesystem::p
 auto get_system_search_paths() -> std::vector<std::filesystem::path> {
 	std::vector<std::filesystem::path> paths;
 	paths.push_back("/usr/lib/clap");
-	paths.push_back(std::filesystem::path(getenv("HOME")) / std::filesystem::path(".clap"));
+	if (const auto home = getenv("HOME")) {
+		paths.push_back(std::filesystem::path(home) / std::filesystem::path(".clap"));
+	}
 	auto env_paths = get_env_search_paths(':');
 	paths.insert(paths.end(), env_paths.begin(), env_paths.end());
 	return paths;
@@ -103,7 +105,7 @@ auto restore_stream(FILE* stream, int old) -> void {
 	}
 }
 
-auto set_realtime_priority(std::jthread* thread) -> void {
+auto set_realtime_priority(scuff::jthread* thread) -> void {
 	const auto handle = thread->native_handle();
 	struct sched_param param;
 	param.sched_priority = sched_get_priority_max(SCHED_FIFO);
