@@ -165,7 +165,8 @@ using event = std::variant<
 	events::param_gesture,
 	events::param_mod,
 	events::param_value,
-	events::transport
+	events::transport,
+	events::note // note_on, note_off, note_choke or note_end (see header.event_type.)
 >;
 
 } // scuff

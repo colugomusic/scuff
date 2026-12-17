@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common-colors.hpp"
+#include "common-events.hpp"
 #include "common-device-info.hpp"
 #include "common-param-info.hpp"
 #include "common-plugin-type.hpp"
@@ -35,6 +36,7 @@ struct get_param_value        { id::device::type dev_id; size_t param_idx; size_
 struct get_param_value_text   { id::device::type dev_id; size_t param_idx; double value; size_t callback; };
 struct heartbeat              {}; // Sandbox shuts itself down if this isn't received within a certain time.
 struct panic                  {}; // "Panic" all devices.
+struct quit                   {}; // Shut down cleanly (deactivate and destroy every plugin) and exit.
 struct set_autosave_interval  { id::device::type dev_id; double interval_in_ms; };
 struct set_render_mode        { render_mode mode; };
 struct set_track_color        { id::device::type dev_id; std::optional<rgba32> color; };
@@ -58,6 +60,7 @@ using msg = std::variant<
 	get_param_value_text,
 	heartbeat,
 	panic,
+	quit,
 	set_autosave_interval,
 	set_render_mode,
 	set_track_color,
@@ -75,6 +78,7 @@ struct device_autosave               { id::device::type dev_id; std::vector<std:
 struct device_create_fail            { id::device::type dev_id; std::string error; size_t callback; };
 struct device_create_success         { id::device::type dev_id; std::string ports_shmid; size_t callback; };
 struct device_editor_visible_changed { id::device::type dev_id; bool visible; int64_t native_handle; };
+struct device_events                 { id::device::type dev_id; std::vector<scuff::event> events; }; // Output by the plugin on the main thread.
 struct device_flags                  { id::device::type dev_id; int flags; };
 struct device_port_info              { id::device::type dev_id; scuff::device_port_info info; };
 struct device_latency                { id::device::type dev_id; uint32_t latency; };
@@ -97,6 +101,7 @@ using msg = std::variant<
 	device_create_fail,
 	device_create_success,
 	device_editor_visible_changed,
+	device_events,
 	device_flags,
 	device_port_info,
 	device_latency,

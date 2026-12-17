@@ -183,6 +183,7 @@ struct rig {
 [[nodiscard]] inline
 auto make_device(scuff::id::sandbox sbox, const char* ext_id = GAIN_PLUGIN) -> scuff::id::device {
 	const auto result = scuff::create_device(sbox, scuff::plugin_type::clap, scuff::ext::id::plugin{ext_id});
+	INFO("Device error: ", std::string{scuff::get_error(scuff::device_id(result))}, " (request error ", int(result ? -1 : int(result.error().error)), ")");
 	REQUIRE(result.has_value());
 	return scuff::device_id(result);
 }

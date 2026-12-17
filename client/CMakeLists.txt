@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.30)
 project(scuff-client)
 include(../common/util.cmake)
 option (SCUFF_BUILD_CLIENT_TESTS "Build the client tests" OFF)
@@ -93,6 +93,7 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 		test/src/test-concurrency.cpp
 		test/src/test-lifecycle.cpp
 		test/src/test-regressions.cpp
+		test/src/test-robustness.cpp
 		test/src/test-features.cpp
 		test/src/test-rescan.cpp
 		test/src/test-signaling.cpp

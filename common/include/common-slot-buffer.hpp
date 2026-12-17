@@ -1,96 +1,86 @@
 #pragma once
 
-#include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
-#include <numeric>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
-// A thread-safe table of pending callbacks, addressed by slot index.
-// Slots are cleared when they are taken, so a callback can only ever be invoked once.
+// A thread-safe table of pending callbacks, addressed by slot ID.
+// Every value which is put in gets an ID which is never used again, so an answer which arrives late (after its
+// value has been taken some other way, e.g. because it timed out) can never be mistaken for the answer to a newer
+// request. Slots are cleared when they are taken, so a callback can only ever be invoked once.
 template <typename T>
 struct slot_buffer {
-	// Can be passed as a callback index to indicate that no callback is wanted.
+	using clock     = std::chrono::steady_clock;
+	using time_point = clock::time_point;
+	// Can be passed as a callback ID to indicate that no callback is wanted.
 	static constexpr auto NO_SLOT = SIZE_MAX;
-	slot_buffer() {
-		reset_capacity(INITIAL_CAPACITY);
-	}
-	auto put(T value) -> size_t {
-		auto lock = std::unique_lock(mutex);
-		if (free_indices.empty()) {
-			add_capacity();
-		}
-		const auto index = pop_free_index();
-		buffer[index]    = std::move(value);
-		used[index]      = true;
-		return index;
+	// `deadline` is when the value is given up on (see take_expired.) By default, never.
+	auto put(T value, time_point deadline = time_point::max()) -> size_t {
+		auto lock = std::unique_lock(mutex_);
+		const auto id = next_id_++;
+		entries_.emplace(id, entry{std::move(value), deadline});
+		return id;
 	}
 	// Removes and returns the value in the slot.
 	// Returns a default-constructed (empty) value if the slot is not in use.
-	auto take(size_t index) -> T {
-		auto lock = std::unique_lock(mutex);
-		if (index >= buffer.size() || !used[index]) {
+	auto take(size_t id) -> T {
+		auto lock = std::unique_lock(mutex_);
+		const auto pos = entries_.find(id);
+		if (pos == entries_.end()) {
 			return T{};
 		}
-		auto value   = std::move(buffer[index]);
-		buffer[index] = T{};
-		used[index]   = false;
-		push_free_index(index);
+		auto value = std::move(pos->second.value);
+		entries_.erase(pos);
 		return value;
 	}
 	// Removes every pending value and returns them.
 	auto take_all() -> std::vector<T> {
-		auto lock = std::unique_lock(mutex);
+		auto lock = std::unique_lock(mutex_);
 		std::vector<T> out;
-		for (size_t i = 0; i < buffer.size(); ++i) {
-			if (used[i]) {
-				out.push_back(std::move(buffer[i]));
-				buffer[i] = T{};
-				used[i]   = false;
-				push_free_index(i);
+		out.reserve(entries_.size());
+		for (auto& [id, e] : entries_) {
+			out.push_back(std::move(e.value));
+		}
+		entries_.clear();
+		return out;
+	}
+	// Removes and returns the values whose deadline has passed.
+	auto take_expired(time_point now) -> std::vector<T> {
+		auto lock = std::unique_lock(mutex_);
+		std::vector<T> out;
+		for (auto pos = entries_.begin(); pos != entries_.end();) {
+			if (pos->second.deadline <= now) {
+				out.push_back(std::move(pos->second.value));
+				pos = entries_.erase(pos);
+			}
+			else {
+				++pos;
 			}
 		}
 		return out;
 	}
+	[[nodiscard]] auto size() const -> size_t {
+		auto lock = std::unique_lock(mutex_);
+		return entries_.size();
+	}
 private:
-	static constexpr size_t INITIAL_CAPACITY = 32;
-	auto reset_capacity(size_t capacity) -> void {
-		buffer.resize(capacity);
-		used.assign(capacity, false);
-		free_indices.resize(capacity);
-		std::iota(free_indices.rbegin(), free_indices.rend(), size_t{0});
-	}
-	auto add_capacity() -> void {
-		static constexpr auto STRANGE_CAPACITY = 1024;
-		assert (buffer.size() < STRANGE_CAPACITY && "slot_buffer capacity is really high");
-		const auto old_capacity = buffer.size();
-		const auto new_capacity = old_capacity * 2;
-		buffer.resize(new_capacity);
-		used.resize(new_capacity, false);
-		free_indices.resize(new_capacity - old_capacity);
-		std::iota(free_indices.rbegin(), free_indices.rend(), old_capacity);
-	}
-	auto pop_free_index() -> size_t {
-		assert (!free_indices.empty());
-		const auto index = free_indices.back();
-		free_indices.pop_back();
-		return index;
-	}
-	auto push_free_index(size_t index) -> void {
-		free_indices.push_back(index);
-	}
-	std::mutex mutex;
-	std::vector<T> buffer;
-	std::vector<bool> used;
-	std::vector<size_t> free_indices;
+	struct entry {
+		T value;
+		time_point deadline;
+	};
+	mutable std::mutex mutex_;
+	size_t next_id_ = 0;
+	std::unordered_map<size_t, entry> entries_;
 };
 
 // Removes the value in the slot and invokes it, if there is one.
-// Does nothing if the slot is not in use (e.g. NO_SLOT, or a stale or bogus index.)
+// Does nothing if the slot is not in use (e.g. NO_SLOT, or a stale or bogus ID.)
 template <typename T, typename... Args>
-auto call(slot_buffer<T>& buffer, size_t index, Args&&... args) -> bool {
-	auto fn = buffer.take(index);
+auto call(slot_buffer<T>& buffer, size_t id, Args&&... args) -> bool {
+	auto fn = buffer.take(id);
 	if (!fn) {
 		return false;
 	}

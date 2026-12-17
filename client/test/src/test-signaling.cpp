@@ -36,11 +36,26 @@ TEST_CASE("slot_buffer: a slot can only be taken once") {
 	CHECK(call(buffer, slot));
 	CHECK(!call(buffer, slot));
 	CHECK(count == 1);
-	// A slot which has been freed is reused, and only the new item is there.
+	// A slot which has been freed is never used again, so a late answer to the old one can't reach the new item.
 	const auto slot2 = buffer.put([&count] { count += 10; });
-	CHECK(slot2 == slot);
+	CHECK(slot2 != slot);
+	CHECK(!call(buffer, slot));
+	CHECK(count == 1);
 	CHECK(call(buffer, slot2));
 	CHECK(count == 11);
+}
+
+TEST_CASE("slot_buffer: items whose deadline has passed can be taken") {
+	slot_buffer<std::function<void()>> buffer;
+	const auto now = std::chrono::steady_clock::now();
+	const auto old_slot   = buffer.put([] {}, now - std::chrono::seconds(1));
+	const auto young_slot = buffer.put([] {}, now + std::chrono::hours(1));
+	const auto forever    = buffer.put([] {});
+	CHECK(buffer.take_expired(now).size() == 1);
+	CHECK(!call(buffer, old_slot));
+	CHECK(call(buffer, young_slot));
+	CHECK(call(buffer, forever));
+	CHECK(buffer.size() == 0);
 }
 
 TEST_CASE("slot_buffer: bogus slots are ignored") {

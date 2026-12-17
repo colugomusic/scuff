@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.30)
 project(scuff-sbox)
 include(../common/util.cmake)
 set(CMAKE_OSX_ARCHITECTURES arm64;x86_64)

@@ -20,7 +20,8 @@ using event = std::variant<
 	clap_event_param_gesture_t,
 	clap_event_param_mod_t,
 	clap_event_param_value_t,
-	clap_event_transport_t
+	clap_event_transport_t,
+	clap_event_note_t
 >;
 
 template <typename Fn> concept find_param_fn           = requires(Fn fn, clap_id param_id) { { fn(param_id) } -> std::same_as<idx::param>; };
@@ -55,21 +56,37 @@ auto to_header(const event& e) -> const clap_event_header_t& {
 	if (std::holds_alternative<clap_event_param_mod_t>(e))       { return std::get<clap_event_param_mod_t>(e).header; }
 	if (std::holds_alternative<clap_event_param_value_t>(e))     { return std::get<clap_event_param_value_t>(e).header; }
 	if (std::holds_alternative<clap_event_transport_t>(e))       { return std::get<clap_event_transport_t>(e).header; }
+	if (std::holds_alternative<clap_event_note_t>(e))            { return std::get<clap_event_note_t>(e).header; }
 	throw std::runtime_error("scuff::events::clap::convert(event): Invalid event");
+}
+
+// The header is the plugin's, so the size it claims has to be at least the size of the event it says it is.
+template <typename T> [[nodiscard]] static
+auto event_cast(const clap_event_header& e) -> const T& {
+	if (e.size < sizeof(T)) {
+		throw std::runtime_error("scuff::events::clap::convert(event): Event is smaller than its type");
+	}
+	return *reinterpret_cast<const T*>(&e);
 }
 
 [[nodiscard]] static
 auto to_event(const clap_event_header& e) -> clap::event {
-	if (e.type == CLAP_EVENT_MIDI_SYSEX)          { return *reinterpret_cast<const clap_event_midi_sysex_t*>(&e); }
-	if (e.type == CLAP_EVENT_MIDI)                { return *reinterpret_cast<const clap_event_midi_t*>(&e); }
-	if (e.type == CLAP_EVENT_MIDI2)               { return *reinterpret_cast<const clap_event_midi2_t*>(&e); }
-	if (e.type == CLAP_EVENT_NOTE_EXPRESSION)     { return *reinterpret_cast<const clap_event_note_expression_t*>(&e); }
-	if (e.type == CLAP_EVENT_PARAM_GESTURE_BEGIN) { return *reinterpret_cast<const clap_event_param_gesture_t*>(&e); }
-	if (e.type == CLAP_EVENT_PARAM_GESTURE_END)   { return *reinterpret_cast<const clap_event_param_gesture_t*>(&e); }
-	if (e.type == CLAP_EVENT_PARAM_MOD)           { return *reinterpret_cast<const clap_event_param_mod_t*>(&e); }
-	if (e.type == CLAP_EVENT_PARAM_VALUE)         { return *reinterpret_cast<const clap_event_param_value_t*>(&e); }
-	if (e.type == CLAP_EVENT_TRANSPORT)           { return *reinterpret_cast<const clap_event_transport_t*>(&e); }
-	throw std::runtime_error("scuff::events::clap::convert(event): Invalid event type");
+	switch (e.type) {
+		case CLAP_EVENT_MIDI_SYSEX:          return event_cast<clap_event_midi_sysex_t>(e);
+		case CLAP_EVENT_MIDI:                return event_cast<clap_event_midi_t>(e);
+		case CLAP_EVENT_MIDI2:               return event_cast<clap_event_midi2_t>(e);
+		case CLAP_EVENT_NOTE_EXPRESSION:     return event_cast<clap_event_note_expression_t>(e);
+		case CLAP_EVENT_PARAM_GESTURE_BEGIN: return event_cast<clap_event_param_gesture_t>(e);
+		case CLAP_EVENT_PARAM_GESTURE_END:   return event_cast<clap_event_param_gesture_t>(e);
+		case CLAP_EVENT_PARAM_MOD:           return event_cast<clap_event_param_mod_t>(e);
+		case CLAP_EVENT_PARAM_VALUE:         return event_cast<clap_event_param_value_t>(e);
+		case CLAP_EVENT_TRANSPORT:           return event_cast<clap_event_transport_t>(e);
+		case CLAP_EVENT_NOTE_ON:
+		case CLAP_EVENT_NOTE_OFF:
+		case CLAP_EVENT_NOTE_CHOKE:
+		case CLAP_EVENT_NOTE_END:            return event_cast<clap_event_note_t>(e);
+		default: throw std::runtime_error("scuff::events::clap::convert(event): Invalid event type");
+	}
 }
 
 [[nodiscard]] static
@@ -106,6 +123,10 @@ auto type_from_scuff(events::type type) -> uint16_t {
 		case events::type::param_mod:           return CLAP_EVENT_PARAM_MOD;
 		case events::type::param_value:         return CLAP_EVENT_PARAM_VALUE;
 		case events::type::transport:           return CLAP_EVENT_TRANSPORT;
+		case events::type::note_on:             return CLAP_EVENT_NOTE_ON;
+		case events::type::note_off:            return CLAP_EVENT_NOTE_OFF;
+		case events::type::note_choke:          return CLAP_EVENT_NOTE_CHOKE;
+		case events::type::note_end:            return CLAP_EVENT_NOTE_END;
 		default: throw std::runtime_error("scuff::events::clap::type_from_scuff: Invalid event type");
 	}
 }
@@ -133,6 +154,25 @@ auto from_scuff_(const midi_sysex& e, const Conv& fns) -> event {
 	// This points into the event which was passed in. The caller has to make sure it lasts as long as the
 	// clap event does (see the sandbox's convert_input_events, which points it into the shared memory.)
 	out.buffer     = e.buffer;
+	return out;
+}
+
+template <scuff_to_clap_conversion Conv> [[nodiscard]] static
+auto from_scuff_(const note& e, const Conv& fns) -> event {
+	switch (e.header.event_type) {
+		case events::type::note_on:
+		case events::type::note_off:
+		case events::type::note_choke:
+		case events::type::note_end: break;
+		default: throw std::runtime_error("scuff::events::clap::from_scuff: A note event has to be a note on, off, choke or end");
+	}
+	clap_event_note_t out{};
+	out.header     = from_scuff(e.header, sizeof(clap_event_note_t));
+	out.note_id    = e.note_id;
+	out.port_index = e.port_index;
+	out.channel    = e.channel;
+	out.key        = e.key;
+	out.velocity   = e.velocity;
 	return out;
 }
 
@@ -257,6 +297,10 @@ auto type_to_scuff(uint16_t type) -> scuff::events::type {
 		case CLAP_EVENT_PARAM_MOD:           return scuff::events::type::param_mod;
 		case CLAP_EVENT_PARAM_VALUE:         return scuff::events::type::param_value;
 		case CLAP_EVENT_TRANSPORT:           return scuff::events::type::transport;
+		case CLAP_EVENT_NOTE_ON:             return scuff::events::type::note_on;
+		case CLAP_EVENT_NOTE_OFF:            return scuff::events::type::note_off;
+		case CLAP_EVENT_NOTE_CHOKE:          return scuff::events::type::note_choke;
+		case CLAP_EVENT_NOTE_END:            return scuff::events::type::note_end;
 		default: throw std::runtime_error("scuff::events::clap::type_to_scuff: Invalid event type");
 	}
 }
@@ -280,6 +324,18 @@ auto to_scuff_(const clap_event_midi_sysex_t& e, const Conv& fns) -> scuff::even
 	out.header     = to_scuff(e.header);
 	out.port_index = e.port_index;
 	out.size       = e.size;
+	return out;
+}
+
+template <clap_to_scuff_conversion Conv> [[nodiscard]] static
+auto to_scuff_(const clap_event_note_t& e, const Conv& fns) -> scuff::event {
+	scuff::events::note out{};
+	out.header     = to_scuff(e.header);
+	out.note_id    = e.note_id;
+	out.port_index = e.port_index;
+	out.channel    = e.channel;
+	out.key        = e.key;
+	out.velocity   = e.velocity;
 	return out;
 }
 

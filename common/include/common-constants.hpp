@@ -22,9 +22,16 @@ static constexpr auto MIN_CYCLE_TIMEOUT_MS  = 20;
 static constexpr auto OFFLINE_CYCLE_TIMEOUT_MS = 10000;
 static constexpr auto MSG_BUFFER_SIZE       = 1 << 20;     // Size of each of the two message rings between the client and a sandbox.
 static constexpr auto MAX_MSG_SIZE          = 256 << 20;    // Messages larger than this are treated as a corrupt stream.
+static constexpr auto MAX_STATE_SIZE        = MAX_MSG_SIZE - (64 << 10); // The largest device state which fits in a message (with room for the rest of it.)
 static constexpr auto PARAM_ID_MAX          = 32;
 static constexpr auto POLL_INTERVAL_MS      = 10;
-static constexpr auto STACK_FN_CAPACITY     = 32;
+static constexpr auto SBOX_FRAME_INTERVAL_MS = 10;          // How often a sandbox's main loop looks for messages from the client.
+static constexpr auto SANDBOX_QUIT_TIMEOUT_MS = 2000;       // How long a sandbox has to shut down cleanly before it is killed.
+// How long the client waits for a sandbox to answer a request before it gives up on it. (A sandbox which is alive but
+// hung would otherwise never answer.) Requests are answered in order, so these allow for the ones ahead of them.
+static constexpr auto REQUEST_TIMEOUT_MS        = 30000;    // Parameter values and text.
+static constexpr auto CREATE_REQUEST_TIMEOUT_MS = 60000;    // Device creation (loading a plugin can be slow.)
+static constexpr auto STATE_REQUEST_TIMEOUT_MS  = 60000;    // Saving and loading, plus 1 ms per KiB of state.
 static constexpr auto VST3_EXT              = ".vst3";
 
 } // scuff

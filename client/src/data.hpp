@@ -28,25 +28,25 @@ namespace basio = boost::asio;
 namespace scuff {
 
 // Requests which are waiting for a reply from a sandbox. Every request gets an answer: if the reply never comes
-// (because the sandbox stopped, or wasn't running in the first place) then it fails. A function which takes a
-// request_result is called with request_error::sandbox_not_running. Otherwise on_fail is called, if there is one.
+// (because the sandbox stopped, or wasn't running in the first place, or took too long) then it fails. A function
+// which takes a request_result is called with the reason. Otherwise on_fail is called, if there is one.
 template <typename Fn>
 struct pending {
 	Fn fn;
-	std::function<void()> on_fail;
+	std::function<void(request_error)> on_fail;
 	pending() = default;
 	template <typename F> requires (std::constructible_from<Fn, F> && !std::same_as<std::remove_cvref_t<F>, pending>)
-	pending(F&& fn, std::function<void()> on_fail = {}) : fn{std::forward<F>(fn)}, on_fail{std::move(on_fail)} {}
+	pending(F&& fn, std::function<void(request_error)> on_fail = {}) : fn{std::forward<F>(fn)}, on_fail{std::move(on_fail)} {}
 	explicit operator bool() const { return bool(fn); }
 	template <typename... Args>
 	auto operator()(Args&&... args) const -> void { fn(std::forward<Args>(args)...); }
-	auto fail() const -> void {
+	auto fail(request_error error) const -> void {
 		if (on_fail) {
-			on_fail();
+			on_fail(error);
 			return;
 		}
 		if constexpr (std::is_invocable_v<const Fn&, std::unexpected<request_error>>) {
-			if (fn) { fn(std::unexpected{request_error::sandbox_not_running}); }
+			if (fn) { fn(std::unexpected{error}); }
 		}
 	}
 };
@@ -65,12 +65,23 @@ struct return_buffers {
 	return_string_fns               strings;
 };
 
+// When a request to a sandbox is given up on, if it hasn't been answered.
+[[nodiscard]] static
+auto request_deadline(int timeout_ms) -> std::chrono::steady_clock::time_point {
+	return std::chrono::steady_clock::now() + std::chrono::milliseconds{timeout_ms};
+}
+
+[[nodiscard]] static
+auto state_request_deadline(size_t state_size) -> std::chrono::steady_clock::time_point {
+	return request_deadline(STATE_REQUEST_TIMEOUT_MS + static_cast<int>(std::min<size_t>(state_size / 1024, INT32_MAX / 2)));
+}
+
 // Fail every request which is still waiting for a reply, because the reply is never going to come.
 static
 auto fail_pending(scuff::return_buffers* buffers) -> void {
 	auto fail_all = [](auto* buffer) {
 		for (const auto& pending : buffer->take_all()) {
-			if (pending) { pending.fail(); }
+			if (pending) { pending.fail(request_error::sandbox_not_running); }
 		}
 	};
 	fail_all(&buffers->device_create_results);
@@ -78,6 +89,21 @@ auto fail_pending(scuff::return_buffers* buffers) -> void {
 	fail_all(&buffers->doubles);
 	fail_all(&buffers->states);
 	fail_all(&buffers->strings);
+}
+
+// Fail the requests which have been waiting for too long. (The sandbox is alive but it isn't answering.)
+static
+auto fail_expired(scuff::return_buffers* buffers, std::chrono::steady_clock::time_point now) -> void {
+	auto fail_some = [now](auto* buffer) {
+		for (const auto& pending : buffer->take_expired(now)) {
+			if (pending) { pending.fail(request_error::timed_out); }
+		}
+	};
+	fail_some(&buffers->device_create_results);
+	fail_some(&buffers->device_load_results);
+	fail_some(&buffers->doubles);
+	fail_some(&buffers->states);
+	fail_some(&buffers->strings);
 }
 
 // Everything in a sandbox_service belongs to one launch of a sandbox process. If the sandbox is
@@ -109,6 +135,13 @@ struct sandbox_service {
 		alive_.store(alive, std::memory_order_release);
 		return alive;
 	}
+	// How the process ended (only meaningful once it has.) On POSIX a process which was killed by a signal gives the
+	// signal's number.
+	[[nodiscard]]
+	auto exit_code() -> int {
+		auto lock = std::lock_guard{proc_mutex_};
+		return proc_.valid() ? proc_.exit_code() : -1;
+	}
 	auto terminate() -> void {
 		auto lock = std::lock_guard{proc_mutex_};
 		if (proc_.valid() && proc_.running()) {
@@ -116,7 +149,12 @@ struct sandbox_service {
 		}
 		alive_.store(false, std::memory_order_release);
 	}
+	// A message for a process which has stopped is dropped. Nobody would ever take it. (Whoever is waiting for
+	// an answer to it gets told that the sandbox isn't running.)
 	auto enqueue(msg::in::msg msg) -> void {
+		if (!is_alive()) {
+			return;
+		}
 		msg_sender_.enqueue(std::move(msg));
 	}
 	[[nodiscard]]
@@ -140,6 +178,11 @@ struct sandbox_service {
 	[[nodiscard]]
 	auto take_receive_errors() -> std::vector<std::string> {
 		return msg_receiver_.take_errors();
+	}
+	// Messages to the sandbox which were too big to send (they were dropped.)
+	[[nodiscard]]
+	auto take_send_errors() -> std::vector<std::string> {
+		return msg_sender_.take_errors();
 	}
 private:
 	std::mutex proc_mutex_;
@@ -165,6 +208,10 @@ struct group_service {
 	// Events for devices whose sandbox isn't running audio. The audio thread can't send messages (that allocates)
 	// so it leaves them here for the poll thread to send. Only the audio thread adds to this, and only the poll thread takes from it.
 	moodycamel::ReaderWriterQueue<scuff::input_event> deferred_events{1024};
+	// Events which plugins output on their sandbox's main thread (they came in messages.) The audio thread gives them to
+	// the host. Only the poll thread adds to this, and only the audio thread takes from it. If nobody is taking them
+	// (the host isn't calling audio_process for the group) then once it's full, new ones are dropped.
+	moodycamel::ReaderWriterQueue<scuff::output_event> main_output_events{1024};
 };
 
 struct client_device_flags {
@@ -173,6 +220,9 @@ struct client_device_flags {
 		                     // 'remote' counterpart in a sandbox process.
 		has_gui    = 1 << 1,
 		has_params = 1 << 2,
+		// A device_create has been sent to the current sandbox process, and it hasn't answered yet. If the device is
+		// erased before then, the sandbox still has to be told to erase it (it will have been created by then.)
+		create_sent = 1 << 3,
 	};
 	int value = 0;
 };
@@ -281,18 +331,29 @@ struct model {
 	immer::table<sandbox> sandboxes;
 };
 
+// A sandbox process which is no longer part of the model (its sandbox was erased or restarted) and which has been
+// asked to shut down cleanly. It's killed if it doesn't do so in time.
+struct stopping_sandbox {
+	std::shared_ptr<sandbox_service> service;
+	std::vector<std::string> device_shmids; // Shared memory which the process may have made, removed once it has gone.
+	std::chrono::steady_clock::time_point deadline;
+};
+
 struct data {
 	std::string            instance_id;
 	scuff::jthread           poll_thread;
 	scuff::jthread           scan_thread;
-	std::thread::id        ui_thread_id;
+	std::mutex             scan_mutex;    // Starting and stopping the scan thread.
+	std::mutex             restart_mutex; // One restart at a time.
 	std::atomic_bool       scanning = false;
 	ui::general_q          ui;
 	ez::sync<scuff::model> model;
+	std::mutex                    stopping_mutex;
+	std::vector<stopping_sandbox> stopping;
 };
 
 static std::atomic_bool      initialized_ = false;
-static std::atomic_int       id_gen_      = 0;
+static std::atomic_int64_t   id_gen_      = 0;
 // How many threads are in audio_process right now. shutdown() waits for this to be zero before tearing anything down.
 static std::atomic_int       audio_users_ = 0;
 // Every activation of a sandbox gets its own number. (Never zero.)

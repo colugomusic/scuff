@@ -10,6 +10,7 @@ Here is the interface of the client library in its current state: [client/includ
 ## Requirements
 
 - C++23
+- CMake 3.30 or newer. (Boost 1.86's CMake package doesn't work with CMake 4.x, so use a 3.x release from 3.30 on.)
 - [Boost v1.86.0](https://www.boost.org/users/history/version_1_86_0.html) needs to be prebuilt and installed somewhere where find_package will find it.
 
 ## Current status

@@ -65,6 +65,10 @@ static
 // After this returns, the audio thread can't be using anything that was in a model which has been replaced.
 // Returns false if it took too long, which means the audio thread (or a plugin in it) is stuck.
 auto wait_for_audio_cycle(ez::main_t, sbox::app* app) -> bool {
+	// The model which the caller has just published has to be visible to the audio thread before we look at the
+	// counter (a store followed by a load of a different variable.) A release store doesn't promise that on its own.
+	// The audio thread does the opposite: it bumps the counter (a seq_cst read-modify-write) and then reads the model.
+	std::atomic_thread_fence(std::memory_order_seq_cst);
 	const auto cycle = app->audio_cycle.load(std::memory_order_seq_cst);
 	if (cycle % 2 == 0) {
 		return true;
@@ -340,8 +344,9 @@ auto convert_shm_input_events(ez::audio_t, const sbox::device& dev, const clap::
 	dev.service->shm.data->events_in.clear();
 }
 
-static
-auto convert_output_events(ez::safe_t, const sbox::device& dev, const clap::device& clap_dev) -> void {
+[[nodiscard]] static
+// Converts the events which the plugin output, and empties its buffer.
+auto take_output_events(ez::safe_t, const sbox::device& dev, const clap::device& clap_dev) -> scuff::event_buffer {
 	// The plugin can tell us about any parameter. We only know the ones it has told us about,
 	// and if it has just changed them (a rescan) then we might not have seen the new ones yet.
 	auto find_param = [dev](clap_id id) -> idx::param {
@@ -370,30 +375,52 @@ auto convert_output_events(ez::safe_t, const sbox::device& dev, const clap::devi
 		try                         { output_scuff_events.push_back(scuff::events::clap::to_scuff(event, fns)); }
 		catch (const std::exception&) { /* An event we can't represent. Drop it. */ }
 	}
-	dev.service->shm.data->events_out = std::move(output_scuff_events);
 	clap_dev.service.data->output_event_buffer.clear();
+	clap_dev.service.data->output_sysex_bytes_used = 0;
+	return output_scuff_events;
 }
 
 static
+// Audio thread only. The events are added to the ones in the shared memory, which the client takes (and empties)
+// between cycles. If the client hasn't taken the last ones yet (e.g. it gave up waiting for this sandbox) they are
+// kept. Events are only dropped if the buffer is full.
+auto convert_output_events(ez::audio_t, const sbox::device& dev, const clap::device& clap_dev) -> void {
+	auto& events_out = dev.service->shm.data->events_out;
+	if (events_out.size() > events_out.max_size()) {
+		// The client is not trusted, and nor is anything in the shared memory.
+		events_out.clear();
+	}
+	for (const auto& event : take_output_events(ez::safe, dev, clap_dev)) {
+		if (events_out.size() >= events_out.max_size()) {
+			break;
+		}
+		events_out.push_back(event);
+	}
+}
+
+[[nodiscard]] static
 // Could be called from main thread or audio thread, but never both simultaneously, for the same device.
 // (The audio thread, if the device is active. The main thread, if it isn't.)
-auto flush_device_events(ez::safe_t, const sbox::device& dev, const clap::device& clap_dev, std::span<const scuff::event> source) -> void {
+// Returns false if the plugin has nothing to flush.
+auto flush_device_events(ez::safe_t, const sbox::device& dev, const clap::device& clap_dev, std::span<const scuff::event> source) -> bool {
 	const auto& input_events  = clap_dev.service.audio->input_events;
 	const auto& output_events = clap_dev.service.audio->output_events;
 	const auto& iface         = clap_dev.iface->plugin;
 	unset_flags(&clap_dev.service.data->atomic_flags, device_atomic_flags::schedule_param_flush);
 	if (!iface.params) {
 		// May not actually be intialized
-		return;
+		return false;
 	}
 	convert_input_events(ez::safe, dev, clap_dev, source);
 	iface.params->flush(iface.plugin, &input_events, &output_events);
-	convert_output_events(ez::safe, dev, clap_dev);
+	return true;
 }
 
 static
 auto flush_shm_events(ez::audio_t, const sbox::device& dev, const clap::device& clap_dev) -> void {
-	flush_device_events(ez::safe, dev, clap_dev, shm_events_in(dev));
+	if (flush_device_events(ez::safe, dev, clap_dev, shm_events_in(dev))) {
+		convert_output_events(ez::audio, dev, clap_dev);
+	}
 	dev.service->shm.data->events_in.clear();
 }
 
@@ -705,15 +732,22 @@ auto retrieve_audio_port_info(ez::main_t, const iface_plugin& iface) -> audio_po
 	if (iface.audio_ports) {
 		const auto input_count  = iface.audio_ports->count(iface.plugin, true);
 		const auto output_count = iface.audio_ports->count(iface.plugin, false);
+		// A port whose info the plugin won't give us is kept (so the indices of the others don't change) but it has
+		// no channels.
+		const auto get = [&iface](uint32_t index, bool is_input) {
+			clap_audio_port_info_t info{};
+			if (!iface.audio_ports->get(iface.plugin, index, is_input, &info)) {
+				info               = {};
+				info.id            = CLAP_INVALID_ID;
+				info.in_place_pair = CLAP_INVALID_ID;
+			}
+			return info;
+		};
 		for (uint32_t i = 0; i < input_count; i++) {
-			clap_audio_port_info_t info;
-			iface.audio_ports->get(iface.plugin, i, true, &info);
-			out.inputs.push_back(info);
+			out.inputs.push_back(get(i, true));
 		}
 		for (uint32_t i = 0; i < output_count; i++) {
-			clap_audio_port_info_t info;
-			iface.audio_ports->get(iface.plugin, i, false, &info);
-			out.outputs.push_back(info);
+			out.outputs.push_back(get(i, false));
 		}
 	}
 	return out;
@@ -747,7 +781,19 @@ auto make_output_event_list(ez::main_t, const clap::device& dev) -> clap_output_
 			return false;
 		}
 		try {
-			buffer.push_back(scuff::events::clap::to_event(*hdr));
+			auto event = scuff::events::clap::to_event(*hdr);
+			if (const auto sysex = std::get_if<clap_event_midi_sysex_t>(&event)) {
+				// The plugin only has to keep the bytes until we return, so they are copied now.
+				auto& bytes = ctx->service_data->output_sysex_bytes;
+				auto& used  = ctx->service_data->output_sysex_bytes_used;
+				if (sysex->size > scuff::events::MAX_SYSEX_SIZE || sysex->size > bytes.size() - used || (sysex->size > 0 && !sysex->buffer)) {
+					return false;
+				}
+				std::copy_n(sysex->buffer, sysex->size, bytes.data() + used);
+				sysex->buffer = bytes.data() + used;
+				used += sysex->size;
+			}
+			buffer.push_back(event);
 			return true;
 		}
 		catch (...) {
@@ -855,8 +901,13 @@ auto rescan_audio_ports(ez::main_t, sbox::app* app, id::device dev_id, uint32_t 
 		is_flag_set(flags, CLAP_AUDIO_PORTS_RESCAN_PORT_TYPE) ||
 		is_flag_set(flags, CLAP_AUDIO_PORTS_RESCAN_IN_PLACE_PAIR) ||
 		is_flag_set(flags, CLAP_AUDIO_PORTS_RESCAN_LIST);
-	const auto m   = app->model.read(ez::main);
-	const auto dev = m.clap_devices.at(dev_id);
+	const auto m     = app->model.read(ez::main);
+	const auto found = m.clap_devices.find(dev_id);
+	if (!found) {
+		// The plugin is still being created (e.g. it asked from inside init().) Its ports are read once it has been.
+		return;
+	}
+	const auto dev = *found;
 	if (requires_not_active) {
 		if (is_active(ez::main, dev)) {
 			fu::debug_log("msg out -> report_warning");
@@ -1056,10 +1107,10 @@ static
 // - the audio thread (input_events_for_main), which takes them from the shared memory while it's running.
 // - messages from the client (input_events_from_main) and the shared memory itself, but only while the audio thread
 //   isn't running. While it is, it's the only thing which takes from those, and it passes them on (see pass_events_to_main.)
-auto flush_inactive_device_events(ez::main_t, const sbox::app& app, const sbox::device& dev, const clap::device& clap_dev) -> void {
+auto flush_inactive_device_events(ez::main_t, sbox::app* app, const sbox::device& dev, const clap::device& clap_dev) -> void {
 	scuff::event_buffer events;
 	scuff::event event;
-	const auto audio_running = app.audio_thread.joinable();
+	const auto audio_running = app->audio_thread.joinable();
 	if (!audio_running) {
 		// The client doesn't write to the shared memory of a sandbox which isn't processing audio.
 		auto& events_in = dev.service->shm.data->events_in;
@@ -1077,7 +1128,15 @@ auto flush_inactive_device_events(ez::main_t, const sbox::app& app, const sbox::
 	if (events.empty() && !is_flag_set(clap_dev.service.data->atomic_flags, device_atomic_flags::schedule_param_flush)) {
 		return;
 	}
-	flush_device_events(ez::safe, dev, clap_dev, {events.data(), events.size()});
+	if (!flush_device_events(ez::safe, dev, clap_dev, {events.data(), events.size()})) {
+		return;
+	}
+	// The client reads the output events in the shared memory between audio cycles, which may be happening right
+	// now, so the main thread never writes there. These go to the client as a message instead.
+	auto output = take_output_events(ez::safe, dev, clap_dev);
+	if (!output.empty()) {
+		app->msgs_out.lock()->push_back(scuff::msg::out::device_events{dev.id.value, std::vector<scuff::event>(output.begin(), output.end())});
+	}
 }
 
 static
@@ -1106,9 +1165,25 @@ auto update(ez::main_t, sbox::app* app) -> void {
 			}
 		}
 		if (!is_active(ez::main, dev)) {
-			flush_inactive_device_events(ez::main, *app, m.devices.at(dev.id), dev);
+			flush_inactive_device_events(ez::main, app, m.devices.at(dev.id), dev);
 		}
 	}
+}
+
+// The plugin calls into the host through C function pointers. A C++ exception must never unwind through the
+// plugin's frames, so every callback which does any real work goes through this. Anything which goes wrong is
+// logged, and the plugin gets the fallback answer.
+template <typename Fallback, typename Fn>
+auto guard_callback(const char* name, Fallback fallback, Fn&& fn) noexcept {
+	using result_t = std::invoke_result_t<Fn>;
+	const auto report = [name](const char* what) {
+		try { fu::log(std::format("ERROR: Host callback {} failed: {}", name, what)); } catch (...) {}
+	};
+	try                               { return fn(); }
+	catch (const std::exception& err) { report(err.what()); }
+	catch (...)                       { report("Unknown error"); }
+	if constexpr (std::is_void_v<result_t>) { return; }
+	else                                    { return result_t(fallback); }
 }
 
 static
@@ -1119,28 +1194,38 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	host_data->iface.host.vendor       = "Moron Enterprises";
 	host_data->iface.host.host_data    = host_data;
 	host_data->iface.host.get_extension = [](const clap_host_t* host, const char* extension_id) -> const void* {
-		const auto& hd = get_host_data(host);
-		return get_extension(ez::safe, hd.app, hd.iface, hd.dev_id, extension_id);
+		return guard_callback("host.get_extension", nullptr, [&]{
+			const auto& hd = get_host_data(host);
+			return get_extension(ez::safe, hd.app, hd.iface, hd.dev_id, extension_id);
+		});
 	};
 	host_data->iface.host.request_callback = [](const clap_host* host) {
-		const auto& hd = get_host_data(host);
-		cb_request_callback(ez::safe, hd.app, hd.dev_id);
+		return guard_callback("host.request_callback", []{}, [&]{
+			const auto& hd = get_host_data(host);
+			cb_request_callback(ez::safe, hd.app, hd.dev_id);
+		});
 	};
 	host_data->iface.host.request_process = [](const clap_host* host) {
-		const auto& hd = get_host_data(host);
-		cb_request_process(ez::safe, hd.app, hd.dev_id);
+		return guard_callback("host.request_process", []{}, [&]{
+			const auto& hd = get_host_data(host);
+			cb_request_process(ez::safe, hd.app, hd.dev_id);
+		});
 	};
 	host_data->iface.host.request_restart = [](const clap_host* host) {
-		const auto& hd = get_host_data(host);
-		cb_request_restart(ez::safe, hd.app, hd.dev_id);
+		return guard_callback("host.request_restart", []{}, [&]{
+			const auto& hd = get_host_data(host);
+			cb_request_restart(ez::safe, hd.app, hd.dev_id);
+		});
 	};
 	// AUDIO PORTS ______________________________________________________________
 	host_data->iface.audio_ports.is_rescan_flag_supported = [](const clap_host* host, uint32_t flag) -> bool {
 		return true;
 	};
 	host_data->iface.audio_ports.rescan = [](const clap_host* host, uint32_t flags) -> void {
-		const auto& hd = get_host_data(host);
-		rescan_audio_ports(ez::main, hd.app, hd.dev_id, flags);
+		return guard_callback("audio_ports.rescan", []{}, [&]{
+			const auto& hd = get_host_data(host);
+			rescan_audio_ports(ez::main, hd.app, hd.dev_id, flags);
+		});
 	};
 	// CONTEXT MENU _____________________________________________________________
 	host_data->iface.context_menu.can_popup = [](const clap_host* host) -> bool {
@@ -1161,27 +1246,37 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	};
 	// GUI ______________________________________________________________________
 	host_data->iface.gui.closed = [](const clap_host* host, bool was_destroyed) -> void {
-		const auto& hd = get_host_data(host);
-		cb_gui_closed(ez::safe, hd.app, hd.dev_id, was_destroyed);
+		return guard_callback("gui.closed", []{}, [&]{
+			const auto& hd = get_host_data(host);
+			cb_gui_closed(ez::safe, hd.app, hd.dev_id, was_destroyed);
+		});
 	};
 	host_data->iface.gui.request_hide = [](const clap_host* host) -> bool {
-		const auto& hd = get_host_data(host);
-		cb_gui_request_hide(ez::safe, hd.app, hd.dev_id);
-		return true;
+		return guard_callback("gui.request_hide", false, [&]{
+			const auto& hd = get_host_data(host);
+			cb_gui_request_hide(ez::safe, hd.app, hd.dev_id);
+			return true;
+		});
 	};
 	host_data->iface.gui.request_show = [](const clap_host* host) -> bool {
-		const auto& hd = get_host_data(host);
-		cb_gui_request_show(ez::safe, hd.app, hd.dev_id);
-		return true;
+		return guard_callback("gui.request_show", false, [&]{
+			const auto& hd = get_host_data(host);
+			cb_gui_request_show(ez::safe, hd.app, hd.dev_id);
+			return true;
+		});
 	};
 	host_data->iface.gui.request_resize = [](const clap_host* host, uint32_t width, uint32_t height) -> bool {
-		const auto& hd = get_host_data(host);
-		cb_gui_request_resize(ez::safe, hd.app, hd.dev_id, width, height);
-		return true;
+		return guard_callback("gui.request_resize", false, [&]{
+			const auto& hd = get_host_data(host);
+			cb_gui_request_resize(ez::safe, hd.app, hd.dev_id, width, height);
+			return true;
+		});
 	};
 	host_data->iface.gui.resize_hints_changed = [](const clap_host* host) -> void {
-		const auto& hd = get_host_data(host);
-		cb_gui_resize_hints_changed(ez::safe, hd.app, hd.dev_id);
+		return guard_callback("gui.resize_hints_changed", []{}, [&]{
+			const auto& hd = get_host_data(host);
+			cb_gui_resize_hints_changed(ez::safe, hd.app, hd.dev_id);
+		});
 	};
 	// LATENCY __________________________________________________________________
 	host_data->iface.latency.changed = [](const clap_host* host) -> void {
@@ -1189,20 +1284,26 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	};
 	// LOG ----------------------------------------------------------------------
 	host_data->iface.log.log = [](const clap_host* host, clap_log_severity severity, const char* msg) -> void {
-		const auto& hd = get_host_data(host);
-		clap::log(ez::safe, hd.app, hd.dev_id, severity, msg);
+		return guard_callback("log.log", []{}, [&]{
+			const auto& hd = get_host_data(host);
+			clap::log(ez::safe, hd.app, hd.dev_id, severity, msg);
+		});
 	};
 	// PARAMS ___________________________________________________________________
 	host_data->iface.params.clear = [](const clap_host* host, clap_id param_id, clap_param_clear_flags flags) -> void {
 		// I don't do anything with this yet
 	};
 	host_data->iface.params.request_flush = [](const clap_host* host) -> void {
-		const auto& hd = get_host_data(host);
-		cb_request_param_flush(ez::safe, hd.app, hd.dev_id);
+		return guard_callback("params.request_flush", []{}, [&]{
+			const auto& hd = get_host_data(host);
+			cb_request_param_flush(ez::safe, hd.app, hd.dev_id);
+		});
 	};
 	host_data->iface.params.rescan = [](const clap_host* host, clap_param_rescan_flags flags) -> void {
-		const auto& hd = get_host_data(host);
-		cb_params_rescan(ez::main, hd.app, hd.dev_id, flags);
+		return guard_callback("params.rescan", []{}, [&]{
+			const auto& hd = get_host_data(host);
+			cb_params_rescan(ez::main, hd.app, hd.dev_id, flags);
+		});
 	};
 	// PRESET LOAD ______________________________________________________________
 	host_data->iface.preset_load.loaded = [](const clap_host* host, uint32_t location_kind, const char* location, const char* load_key) -> void {
@@ -1213,8 +1314,10 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	};
 	// STATE ____________________________________________________________________
 	host_data->iface.state.mark_dirty = [](const clap_host* host) -> void {
-		const auto& hd = get_host_data(host);
-		cb_state_mark_dirty(ez::main, hd.app, hd.dev_id);
+		return guard_callback("state.mark_dirty", []{}, [&]{
+			const auto& hd = get_host_data(host);
+			cb_state_mark_dirty(ez::main, hd.app, hd.dev_id);
+		});
 	};
 	// THREAD CHECK _____________________________________________________________
 	host_data->iface.thread_check.is_audio_thread = [](const clap_host* host) -> bool {
@@ -1227,9 +1330,11 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	};
 	// TRACK INFO _______________________________________________________________
 	host_data->iface.track_info.get = [](const clap_host* host, clap_track_info_t* info) -> bool {
-		const auto& hd = get_host_data(host);
-		cb_get_track_info(ez::main, hd.app, hd.dev_id, info);
-		return true;
+		return guard_callback("track_info.get", false, [&]{
+			const auto& hd = get_host_data(host);
+			cb_get_track_info(ez::main, hd.app, hd.dev_id, info);
+			return true;
+		});
 	};
 }
 
@@ -1398,11 +1503,12 @@ auto get_param_value_text(ez::main_t, const sbox::app& app, id::device dev_id, i
 	const auto dev = app.model.read(ez::main).clap_devices.at(dev_id);
 	if (dev.iface->plugin.params && param_idx.value < dev.params.size()) {
 		const auto param = dev.params[param_idx.value];
-		char buffer[BUFFER_SIZE];
+		char buffer[BUFFER_SIZE] = {};
 		if (!dev.iface->plugin.params->value_to_text(dev.iface->plugin.plugin, param.info.id, value, buffer, BUFFER_SIZE)) {
 			return std::to_string(value);
 		}
-		return buffer;
+		// The plugin might not have terminated it.
+		return std::string(buffer, strnlen(buffer, BUFFER_SIZE));
 	}
 	return std::to_string(value);
 }
@@ -1428,24 +1534,45 @@ auto load(ez::main_t, sbox::app* app, id::device dev_id, const std::vector<std::
 }
 
 [[nodiscard]] static
-auto save(ez::main_t, sbox::app* app, id::device dev_id) -> std::vector<std::byte> {
+// Returns nothing if the plugin couldn't save its state. (An empty state is a perfectly good state.)
+auto save(ez::main_t, sbox::app* app, id::device dev_id) -> std::optional<std::vector<std::byte>> {
 	const auto dev = app->model.read(ez::main).clap_devices.at(dev_id);
-	if (dev.iface->plugin.state) {
-		std::vector<std::byte> bytes;
-		clap_ostream_t os;
-		os.ctx = &bytes;
-		os.write = [](const clap_ostream_t *stream, const void *buffer, uint64_t size) -> int64_t {
-			auto &bytes = *static_cast<std::vector<std::byte>*>(stream->ctx);
-			const auto clap_bytes = static_cast<const std::byte*>(buffer);
-			std::copy(clap_bytes, clap_bytes + size, std::back_inserter(bytes));
-			return size;
-		};
-		if (!dev.iface->plugin.state->save(dev.iface->plugin.plugin, &os)) {
-			return {};
-		}
-		return bytes;
+	if (!dev.iface->plugin.state) {
+		return std::nullopt;
 	}
-	return {};
+	struct context {
+		std::vector<std::byte> bytes;
+		bool too_big = false;
+	} ctx;
+	clap_ostream_t os;
+	os.ctx = &ctx;
+	os.write = [](const clap_ostream_t *stream, const void *buffer, uint64_t size) -> int64_t {
+		auto& ctx = *static_cast<context*>(stream->ctx);
+		if (size > 0 && !buffer) {
+			return -1;
+		}
+		// It has to fit in a message to the client.
+		if (size > MAX_STATE_SIZE - ctx.bytes.size()) {
+			ctx.too_big = true;
+			return -1;
+		}
+		try {
+			const auto clap_bytes = static_cast<const std::byte*>(buffer);
+			ctx.bytes.insert(ctx.bytes.end(), clap_bytes, clap_bytes + size);
+		}
+		catch (...) {
+			return -1;
+		}
+		return static_cast<int64_t>(size);
+	};
+	const auto ok = dev.iface->plugin.state->save(dev.iface->plugin.plugin, &os);
+	if (ctx.too_big) {
+		throw std::runtime_error(std::format("The state of device {} is too big. The limit is {} bytes.", dev_id.value, size_t(MAX_STATE_SIZE)));
+	}
+	if (!ok) {
+		return std::nullopt;
+	}
+	return std::move(ctx.bytes);
 }
 
 static

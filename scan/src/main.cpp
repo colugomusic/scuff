@@ -128,7 +128,7 @@ auto add(nlohmann::json* j, const plugfile& pf) -> void {
 
 [[nodiscard]] static
 auto has_null_within_allowed_size(const char* str, size_t sz) -> bool {
-	for (int i = 0; i < sz; ++i) {
+	for (size_t i = 0; i < sz; ++i) {
 		if (str[i] == 0) {
 			return true;
 		}

@@ -57,6 +57,7 @@ struct device_service {
 	std::chrono::steady_clock::time_point next_save = std::chrono::steady_clock::now();
 	std::atomic_int dirty_marker    = 0;
 	std::atomic_int autosave_marker = 0;
+	bool autosave_failure_reported = false; // Main thread only.
 };
 
 struct device {

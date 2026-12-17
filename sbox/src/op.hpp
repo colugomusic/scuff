@@ -327,7 +327,7 @@ auto make_device_port_info(ez::main_t, const sbox::app& app, const sbox::device&
 }
 
 [[nodiscard]] static
-auto save(ez::main_t, sbox::app* app, id::device dev_id) -> std::vector<std::byte> {
+auto save(ez::main_t, sbox::app* app, id::device dev_id) -> std::optional<std::vector<std::byte>> {
 	const auto type = get_device_type(*app, dev_id);
 	if (type == plugin_type::clap) {
 		return clap::save(ez::main, app, dev_id);

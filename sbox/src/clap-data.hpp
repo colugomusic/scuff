@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 #include "common-events-clap.hpp"
 #include "window-size.hpp"
 #include <boost/container/static_vector.hpp>
@@ -164,6 +166,10 @@ struct device_service_data {
 	device_log_collector log_collector;
 	scuff::events::clap::event_buffer input_event_buffer;
 	scuff::events::clap::event_buffer output_event_buffer;
+	// The bytes of the sysex events in output_event_buffer. A plugin only has to keep the bytes of an event it outputs
+	// until try_push returns, so they are copied here. (One sysex event per slot of the buffer, at most.)
+	std::array<uint8_t, EVENT_PORT_SIZE * scuff::events::MAX_SYSEX_SIZE> output_sysex_bytes;
+	size_t output_sysex_bytes_used = 0;
 	event_queue_context input_events_context;
 	event_queue_context output_events_context;
 };

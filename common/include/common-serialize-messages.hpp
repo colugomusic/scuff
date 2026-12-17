@@ -121,6 +121,20 @@ auto deserialize<scuff::msg::out::return_requested_state>(std::span<const std::b
 	deserialize(bytes, &msg->callback);
 }
 
+template <> inline
+auto deserialize<scuff::msg::out::device_events>(std::span<const std::byte>* bytes, scuff::msg::out::device_events* msg) -> void {
+	size_t count = 0;
+	deserialize(bytes, &msg->dev_id);
+	deserialize(bytes, &count);
+	if (count > scuff::EVENT_PORT_SIZE) {
+		throw std::runtime_error{"Too many events in message."};
+	}
+	msg->events.resize(count);
+	for (auto& event : msg->events) {
+		deserialize(bytes, &event);
+	}
+}
+
 static
 auto deserialize(const std::vector<std::byte>& bytes, scuff::msg::in::msg* out) -> void {
 	deserialize(bytes, out, "input message");
@@ -166,6 +180,15 @@ template <> inline
 auto serialize<scuff::msg::in::event>(const scuff::msg::in::event& msg, std::vector<std::byte>* bytes) -> void {
 	serialize(msg.dev_id, bytes);
 	serialize(msg.event, bytes);
+}
+
+template <> inline
+auto serialize<scuff::msg::out::device_events>(const scuff::msg::out::device_events& msg, std::vector<std::byte>* bytes) -> void {
+	serialize(msg.dev_id, bytes);
+	serialize(msg.events.size(), bytes);
+	for (const auto& event : msg.events) {
+		serialize(event, bytes);
+	}
 }
 
 template <> inline

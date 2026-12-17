@@ -58,8 +58,9 @@ auto find_fn(const dso::path& path, const dso::fn_name& fn_name) -> const FnT* {
 		if (!entry.fn_ptr) {
 			return nullptr;
 		}
+		const auto fn_ptr = entry.fn_ptr;
 		M_.entries.push_back(std::move(entry));
-		return reinterpret_cast<FnT*>(entry.fn_ptr);
+		return reinterpret_cast<FnT*>(fn_ptr);
 	}
 	return nullptr;
 }

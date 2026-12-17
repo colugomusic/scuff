@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstring>
 #include <deque>
+#include <format>
 #include <stdexcept>
 #include <vector>
 #include <cs_plain_guarded.h>
@@ -38,13 +39,26 @@ struct sender {
 				return;
 			}
 			auto data = serialize(local_queue->front());
+			local_queue->pop_front();
+			if (data.empty() || data.size() > MAX_MSG_SIZE) {
+				// The receiver would take this to mean that the stream is corrupt, and it could never find the start of
+				// the next message again. So it isn't sent at all. Whoever sends something this big has to be told
+				// some other way (see take_errors.)
+				errors_.push_back(std::format("A message of {} bytes is too big to send. The limit is {} bytes.", data.size(), size_t(MAX_MSG_SIZE)));
+				continue;
+			}
 			buffer_.clear();
 			serialize(data, &buffer_);
 			bytes_remaining_ = buffer_.size();
-			local_queue->pop_front();
 		}
 	}
+	// Messages which were too big to send, since the last call. They were dropped.
+	[[nodiscard]]
+	auto take_errors() -> std::vector<std::string> {
+		return std::exchange(errors_, {});
+	}
 private:
+	std::vector<std::string> errors_;
 	std::vector<std::byte> buffer_;
 	size_t bytes_remaining_ = 0;
 	lg::plain_guarded<std::deque<MsgT>> local_queue_;

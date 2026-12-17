@@ -24,8 +24,10 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::crash& ms
 static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_create& msg) -> void {
 	fu::debug_log("INFO: msg::in::device_create");
+	auto created = false;
 	try {
 		const auto dev = op::device_create(ez::main, app, msg.type, id::device{msg.dev_id}, msg.plugfile_path, msg.plugin_id);
+		created = true;
 		op::set_render_mode(ez::main, app, dev.id, app->render_mode);
 		fu::debug_log("msg out -> device_flags");
 		fu::debug_log("msg out -> device_port_info");
@@ -41,9 +43,21 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_cr
 		fu::debug_log(std::format("INFO: Passing flags to client: {}", dev.flags.value));
 	}
 	catch (const std::exception& err) {
+		if (created) {
+			// The client is told that the device couldn't be created, so it's never going to erase it.
+			try                               { op::device_erase(ez::main, app, id::device{msg.dev_id}); }
+			catch (const std::exception& err) { fu::log(std::format("ERROR: Failed to destroy device {}: {}", msg.dev_id, err.what())); }
+		}
 		fu::debug_log("msg out -> device_create_fail");
 		app->msgs_out.lock()->push_back(scuff::msg::out::device_create_fail{msg.dev_id, err.what(), msg.callback});
 	}
+}
+
+static
+auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::quit& msg) -> void {
+	fu::debug_log("INFO: msg::in::quit");
+	// The main loop ends at the end of this frame, and then everything is shut down in the right order.
+	app->schedule_terminate = true;
 }
 
 static
@@ -61,6 +75,11 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_di
 static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_erase& msg) -> void {
 	fu::debug_log("INFO: msg::in::device_erase");
+	if (!app->model.read(ez::main).devices.find({msg.dev_id})) {
+		// The client erases a device as soon as the host asks, which may be before it has heard whether the device
+		// was created here. If it wasn't, there is nothing to do.
+		return;
+	}
 	op::device_erase(ez::main, app, {msg.dev_id});
 }
 
@@ -101,7 +120,7 @@ static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_request_state& msg) -> void {
 	fu::debug_log("INFO: msg::in::device_request_state");
 	auto state = op::save(ez::main, app, id::device{msg.dev_id});
-	if (state.empty()) {
+	if (!state) {
 		// Whoever asked is waiting for an answer.
 		fu::debug_log("msg out -> report_error");
 		app->msgs_out.lock()->push_back(scuff::msg::out::report_error{"Failed to save device state"});
@@ -109,7 +128,7 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_re
 		return;
 	}
 	fu::debug_log("msg out -> return_requested_state");
-	app->msgs_out.lock()->push_back(scuff::msg::out::return_requested_state{std::move(state), msg.callback});
+	app->msgs_out.lock()->push_back(scuff::msg::out::return_requested_state{std::move(*state), msg.callback});
 }
 
 static

@@ -76,6 +76,21 @@ auto is_valid(const segment_raii& seg) -> bool {
 }
 
 [[nodiscard]] static
+// If making the segment fails part of the way through (e.g. there isn't enough room for it) then whatever was made is
+// removed, or nobody would ever remove it. A segment which was already there isn't ours, so it's left alone.
+auto create_segment(std::string_view id, size_t segment_size) -> bip::managed_shared_memory {
+	try {
+		return bip::managed_shared_memory{bip::create_only, id.data(), segment_size};
+	}
+	catch (const bip::interprocess_exception& err) {
+		if (err.get_error_code() != bip::already_exists_error) {
+			bip::shared_memory_object::remove(id.data());
+		}
+		throw;
+	}
+}
+
+[[nodiscard]] static
 auto open_or_create_segment(std::string_view id, size_t segment_size) -> open_or_create_segment_result {
 	open_or_create_segment_result result;
 	try {
@@ -83,7 +98,7 @@ auto open_or_create_segment(std::string_view id, size_t segment_size) -> open_or
 		result.was_created = false;
 	}
 	catch (const bip::interprocess_exception&) {
-		result.seg         = bip::managed_shared_memory{bip::create_only, id.data(), segment_size};
+		result.seg         = create_segment(id, segment_size);
 		result.was_created = true;
 	}
 	return result;
@@ -245,7 +260,7 @@ auto get_device_segment_size(const audio_config& config) -> size_t {
 [[nodiscard]] static
 auto create_group(std::string_view shmid, bool remove_when_done, const audio_config& config) -> group {
 	group shm;
-	shm.seg.seg              = bip::managed_shared_memory{bip::create_only, shmid.data(), GROUP_SEGMENT_SIZE};
+	shm.seg.seg              = create_segment(shmid, GROUP_SEGMENT_SIZE);
 	shm.seg.id               = shmid;
 	shm.seg.remove_when_done = remove_when_done;
 	shm.data                 = shm.seg.seg.construct<group_data>(OBJECT_DATA)();
@@ -272,7 +287,7 @@ auto make_group_id(std::string_view instance_id, id::group group_id) -> std::str
 [[nodiscard]] static
 auto create_sandbox(std::string_view shmid, bool remove_when_done) -> sandbox {
 	sandbox shm;
-	shm.seg.seg              = bip::managed_shared_memory{bip::create_only, shmid.data(), SANDBOX_SEGMENT_SIZE};
+	shm.seg.seg              = create_segment(shmid, SANDBOX_SEGMENT_SIZE);
 	shm.seg.id               = shmid;
 	shm.seg.remove_when_done = remove_when_done;
 	shm.data = shm.seg.seg.construct<sandbox_data>(OBJECT_DATA)();

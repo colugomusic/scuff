@@ -102,13 +102,26 @@ auto autosave(ez::main_t, sbox::app* app, const sbox::device& dev) -> void {
 	if (dirty_marker <= autosave_marker) {
 		return;
 	}
-	if (auto state = op::save(ez::main, app, dev.id); !state.empty()) {
-		dev.service->autosave_marker = dirty_marker;
-		fu::debug_log("msg out -> device_autosave");
-		app->msgs_out.lock()->push_back(scuff::msg::out::device_autosave{dev.id.value, std::move(state)});
+	std::optional<std::vector<std::byte>> state;
+	try {
+		state = op::save(ez::main, app, dev.id);
+	}
+	catch (const std::exception& err) {
+		app->msgs_out.lock()->push_back(scuff::msg::out::report_error{std::format("Autosave of device {} failed: {}", dev.id.value, err.what())});
 		return;
 	}
-	// FIXME: handle case where state fails to save?
+	if (state) {
+		dev.service->autosave_marker = dirty_marker;
+		fu::debug_log("msg out -> device_autosave");
+		app->msgs_out.lock()->push_back(scuff::msg::out::device_autosave{dev.id.value, std::move(*state)});
+		return;
+	}
+	// The plugin couldn't save. It's tried again at the next interval, since the state is still dirty. It is only
+	// reported once, so a plugin which can never save doesn't fill the log.
+	if (!dev.service->autosave_failure_reported) {
+		dev.service->autosave_failure_reported = true;
+		app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("Device {} failed to save its state for an autosave.", dev.id.value)});
+	}
 }
 
 static
@@ -145,7 +158,7 @@ auto sandbox(sbox::app* app) -> int {
 		}
 	};
 	fu::debug_log("INFO: Entering message loop...");
-	edwin::app_beg({frame}, {std::chrono::milliseconds{50}});
+	edwin::app_beg({frame}, {std::chrono::milliseconds{SBOX_FRAME_INTERVAL_MS}});
 	fu::debug_log("INFO: Cleanly exiting...");
 	shut_down(app);
 	return EXIT_SUCCESS;

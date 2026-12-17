@@ -9,6 +9,9 @@
 #include <cctype>
 #include <chrono>
 #include <deque>
+#include <list>
+#include <memory>
+#include <set>
 #include <format>
 #include <nlohmann/json.hpp>
 #pragma warning(push, 0)
@@ -26,66 +29,53 @@ namespace scan_ {
 static constexpr auto MAX_CONCURRENT_SCANS  = 4;
 static constexpr auto SCAN_TIMEOUT          = std::chrono::seconds{60};
 
-struct running_scan {
-	size_t proc_index;
-	std::string path;
-	std::chrono::steady_clock::time_point deadline;
+// One run of the scanner executable, either listing the plugin files or scanning one of them. Everything it uses
+// (its pipes most of all) is let go as soon as it has finished, so a scan of many files doesn't run out of them.
+struct scan_proc {
+	explicit scan_proc(basio::io_context& context) : out_pipe{context}, err_pipe{context} {}
+	std::vector<std::string> args;
+	std::string path; // The plugin file which is being scanned. Empty if this is the listing.
+	std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+	basio::streambuf out_buffer;
+	basio::streambuf err_buffer;
+	bp::v1::async_pipe out_pipe;
+	bp::v1::async_pipe err_pipe;
+	bp::v1::child proc;
+	int open_pipes = 2;     // The pipes which haven't reached the end yet. (Each has a read waiting on it until then.)
+	bool timed_out = false;
 };
 
 struct scanner {
 	basio::io_context context;
 	std::string exe_path;
-	std::deque<basio::streambuf> buffers;
-	std::deque<bp::v1::async_pipe> pipes;
-	std::deque<bp::v1::child> procs;
+	std::list<std::unique_ptr<scan_proc>> procs;
 	scan_flags flags;
 	std::deque<std::string> pending_files;   // Plugin files we know about and haven't scanned yet.
-	std::vector<running_scan> running_scans;
-	std::optional<size_t> listing_proc;      // The process which is listing the plugin files.
-	bool listing_failed = false;             // The listing process couldn't be started, so there is nothing to wait for.
-};
-
-struct reader {
-	basio::streambuf* buffer;
-	bp::v1::async_pipe* pipe;
-};
-
-struct scanner_process {
-	reader stderr_reader;
-	reader stdout_reader;
+	scan_proc* listing   = nullptr;          // The process which is listing the plugin files (while it's running.)
+	bool listing_started = false;
+	bool listing_ok      = false;            // The listing ran to the end, so every plugin file there is was reported.
+	std::set<std::string> seen_plugfiles;    // The plugin files which were reported in this scan.
+	std::set<id::plugin> seen_plugins;       // The plugins which were reported in this scan.
 };
 
 using respond_fn = auto(*)(scan_::scanner* scanner, const nlohmann::json& j) -> void;
 
-static auto read_stderr_lines(scan_::scanner* scanner, const std::vector<std::string>& args, scan_::reader reader, const bsys::error_code& ec, size_t bytes_transferred) -> void;
-static auto read_stdout_lines(scan_::scanner* scanner, const std::vector<std::string>& args, scan_::reader reader, const bsys::error_code& ec, size_t bytes_transferred) -> void;
+static auto start_reading(scan_::scanner* scanner, scan_proc* proc, bp::v1::async_pipe* pipe, basio::streambuf* buffer, respond_fn respond) -> void;
+static auto stderr_respond(scan_::scanner*, const nlohmann::json& j) -> void;
+static auto stdout_respond(scan_::scanner* scanner, const nlohmann::json& j) -> void;
 
-[[nodiscard]] static
-auto add_buffer(scan_::scanner* scanner) -> basio::streambuf* {
-	scanner->buffers.emplace_back();
-	return &scanner->buffers.back();
-}
-
-[[nodiscard]] static
-auto add_pipe(scan_::scanner* scanner) -> bp::v1::async_pipe* {
-	scanner->pipes.push_back(bp::v1::async_pipe{scanner->context});
-	return &scanner->pipes.back();
-}
-
+// Throws if the process couldn't be started.
 static
-auto start_scanner_process(scan_::scanner* scanner, const std::vector<std::string>& args, bp::v1::async_pipe* pipe_out, bp::v1::async_pipe* pipe_err) -> void {
-	scanner->procs.emplace_back(os::start_child_process(scanner->exe_path, args, bp::v1::std_out > *pipe_out, bp::v1::std_err > *pipe_err, scanner->context));
-}
-
-[[nodiscard]] static
-auto start_scanner_process(scan_::scanner* scanner, const std::vector<std::string>& args) -> scanner_process {
-	scanner_process proc;
-	proc.stderr_reader.buffer = add_buffer(scanner);
-	proc.stdout_reader.buffer = add_buffer(scanner);
-	proc.stderr_reader.pipe   = add_pipe(scanner);
-	proc.stdout_reader.pipe   = add_pipe(scanner);
-	start_scanner_process(scanner, args, proc.stdout_reader.pipe, proc.stderr_reader.pipe);
-	return proc;
+auto start_scanner_process(scan_::scanner* scanner, std::vector<std::string> args, std::string path) -> scan_proc* {
+	auto proc  = std::make_unique<scan_proc>(scanner->context);
+	proc->args = std::move(args);
+	proc->path = std::move(path);
+	proc->proc = os::start_child_process(scanner->exe_path, proc->args, bp::v1::std_out > proc->out_pipe, bp::v1::std_err > proc->err_pipe, scanner->context);
+	const auto ptr = proc.get();
+	scanner->procs.push_back(std::move(proc));
+	start_reading(scanner, ptr, &ptr->err_pipe, &ptr->err_buffer, stderr_respond);
+	start_reading(scanner, ptr, &ptr->out_pipe, &ptr->out_buffer, stdout_respond);
+	return ptr;
 }
 
 [[nodiscard]] static
@@ -101,16 +91,8 @@ auto make_exe_args_for_scanning_plugin(const std::string& path) -> std::vector<s
 	return args;
 }
 
-template <typename ReadFn> static
-auto async_read_lines(scan_::scanner* scanner, const std::vector<std::string>& args, scan_::reader reader, ReadFn&& read_fn) -> void {
-	auto wrapper_fn = [scanner, args, reader, read_fn = std::forward<ReadFn>(read_fn)](const bsys::error_code& ec, size_t bytes_transferred) {
-		read_fn(scanner, args, reader, ec, bytes_transferred);
-	};
-	basio::async_read_until(*reader.pipe, *reader.buffer, '\n', wrapper_fn);
-}
-
 static
-auto read_broken_plugfile(const nlohmann::json& j) -> void {
+auto read_broken_plugfile(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 	const std::string plugfile_type = j["plugfile-type"];
 	const std::string path          = j["path"];
 	const std::string error         = j["error"];
@@ -128,6 +110,7 @@ auto read_broken_plugfile(const nlohmann::json& j) -> void {
 		m.plugfiles = m.plugfiles.insert(pf);
 		return m;
 	});
+	scanner->seen_plugfiles.insert(path);
 	ui::on_plugfile_broken(ez::nort, pf.id);
 }
 
@@ -142,7 +125,7 @@ auto find_plugfile_from_path(const model& m, std::string_view path) -> id::plugf
 }
 
 static
-auto read_broken_plugin(const nlohmann::json& j) -> void {
+auto read_broken_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 	const std::string plugfile_type = j["plugfile-type"];
 	const std::string path          = j["path"];
 	const std::string error         = j["error"];
@@ -171,22 +154,13 @@ auto read_broken_plugin(const nlohmann::json& j) -> void {
 			m.plugins = m.plugins.insert(plugin);
 			return m;
 		});
+		scanner->seen_plugins.insert(plugin.id);
 		ui::on_plugin_broken(ez::nort, plugin.id);
 	}
 }
 
 static
-auto start_scanning_plugfile(scan_::scanner* scanner, const std::string& path) -> void {
-	const auto exe_args = make_exe_args_for_scanning_plugin(path);
-	const auto proc     = start_scanner_process(scanner, exe_args);
-	scanner->running_scans.push_back({scanner->procs.size() - 1, path, std::chrono::steady_clock::now() + SCAN_TIMEOUT});
-	async_read_lines(scanner, exe_args, proc.stderr_reader, read_stderr_lines);
-	async_read_lines(scanner, exe_args, proc.stdout_reader, read_stdout_lines);
-}
-
-static
-auto scan_timed_out(const std::string& path) -> void {
-	const auto error = std::string{"Timed out while scanning the plugin file."};
+auto mark_plugfile_broken(const std::string& path, const std::string& error) -> void {
 	transact([&path, &error](model&& m, effects&) {
 		const auto id = find_plugfile_from_path(m, path);
 		m.plugfiles = m.plugfiles.update_if_exists(id, [&error](plugfile pf) { pf.error = error; return pf; });
@@ -198,43 +172,119 @@ auto scan_timed_out(const std::string& path) -> void {
 	}
 }
 
+static
+auto start_scanning_plugfile(scan_::scanner* scanner, const std::string& path) -> void {
+	try {
+		const auto proc = start_scanner_process(scanner, make_exe_args_for_scanning_plugin(path), path);
+		proc->deadline  = std::chrono::steady_clock::now() + SCAN_TIMEOUT;
+	}
+	catch (const std::exception& err) {
+		// Only this file goes without a scan. The rest of them get theirs.
+		mark_plugfile_broken(path, std::format("The scanner couldn't be started: {}", err.what()));
+	}
+}
+
+[[nodiscard]] static
+auto has_error(std::string_view path) -> bool {
+	const auto m  = DATA_->model.read(ez::nort);
+	const auto id = find_plugfile_from_path(m, path);
+	const auto pf = m.plugfiles.find(id);
+	return pf && !pf->error->empty();
+}
+
+// A process which has exited, and whose pipes have both reached the end, has finished.
+static
+auto on_finished(scan_::scanner* scanner, scan_proc* proc) -> void {
+	const auto exit_code = proc->proc.exit_code();
+	if (proc == scanner->listing) {
+		scanner->listing    = nullptr;
+		scanner->listing_ok = exit_code == 0;
+		if (exit_code != 0) {
+			ui::scan_error(ez::nort, std::format("The plugin file listing stopped unexpectedly (exit code {}.)", exit_code));
+		}
+		return;
+	}
+	if (proc->timed_out) {
+		mark_plugfile_broken(proc->path, "Timed out while scanning the plugin file.");
+		return;
+	}
+	// If the scanner reported what was wrong with the file then it already has an error. If it has no error, but
+	// the scanner didn't exit cleanly, then the plugin crashed it (or it was killed.)
+	if (exit_code != 0 && !has_error(proc->path)) {
+		mark_plugfile_broken(proc->path, std::format("The plugin crashed the scanner (exit code {}.)", exit_code));
+	}
+}
+
 // Starts scans of waiting files, up to the limit, and deals with the scans which have finished or taken too long.
 static
 auto update_scans(scan_::scanner* scanner) -> void {
 	const auto now = std::chrono::steady_clock::now();
-	for (auto pos = scanner->running_scans.begin(); pos != scanner->running_scans.end();) {
-		auto& proc = scanner->procs[pos->proc_index];
-		if (!proc.running()) {
-			pos = scanner->running_scans.erase(pos);
+	auto running_file_scans = size_t{0};
+	for (auto pos = scanner->procs.begin(); pos != scanner->procs.end();) {
+		auto& proc = **pos;
+		const auto running = proc.proc.running();
+		if (running && now > proc.deadline && !proc.timed_out) {
+			proc.timed_out = true;
+			proc.proc.terminate();
+			// Something the plugin started could still have the pipes open, so we don't wait for them to finish.
+			bsys::error_code ec;
+			proc.out_pipe.close(ec);
+			proc.err_pipe.close(ec);
 		}
-		else if (now > pos->deadline) {
-			proc.terminate();
-			scan_timed_out(pos->path);
-			pos = scanner->running_scans.erase(pos);
+		if (!running && proc.open_pipes == 0) {
+			on_finished(scanner, &proc);
+			pos = scanner->procs.erase(pos);
+			continue;
 		}
-		else {
-			++pos;
+		if (!proc.path.empty()) {
+			running_file_scans++;
 		}
+		++pos;
 	}
-	while (!scanner->pending_files.empty() && scanner->running_scans.size() < MAX_CONCURRENT_SCANS) {
+	while (!scanner->pending_files.empty() && running_file_scans < MAX_CONCURRENT_SCANS) {
 		const auto path = scanner->pending_files.front();
 		scanner->pending_files.pop_front();
 		start_scanning_plugfile(scanner, path);
+		running_file_scans++;
 	}
 }
 
 [[nodiscard]] static
 auto is_finished(scan_::scanner& scanner) -> bool {
-	if (!scanner.pending_files.empty() || !scanner.running_scans.empty()) {
-		return false;
-	}
-	if (scanner.listing_failed) {
-		return true;
-	}
-	if (!scanner.listing_proc) {
-		return false;
-	}
-	return !scanner.procs[*scanner.listing_proc].running();
+	return scanner.listing_started && scanner.pending_files.empty() && scanner.procs.empty();
+}
+
+// Plugin files which weren't found, and plugins which weren't in their files, are gone (or can't be loaded any more.)
+// They are kept, so that their IDs stay valid, but they are marked as broken.
+static
+auto mark_missing_as_broken(scan_::scanner* scanner) -> void {
+	static constexpr auto FILE_GONE   = "The plugin file was not found by the last scan.";
+	static constexpr auto PLUGIN_GONE = "The plugin was not found by the last scan.";
+	std::vector<id::plugfile> broken_plugfiles;
+	std::vector<id::plugin> broken_plugins;
+	transact([scanner, &broken_plugfiles, &broken_plugins](model&& m, effects&) {
+		broken_plugfiles.clear();
+		broken_plugins.clear();
+		const auto plugfiles = m.plugfiles;
+		for (auto pf : plugfiles) {
+			if (!scanner->seen_plugfiles.contains(*pf.path) && pf.error->empty()) {
+				pf.error  = FILE_GONE;
+				m.plugfiles = m.plugfiles.insert(pf);
+				broken_plugfiles.push_back(pf.id);
+			}
+		}
+		const auto plugins = m.plugins;
+		for (auto plugin : plugins) {
+			if (!scanner->seen_plugins.contains(plugin.id) && plugin.error->empty()) {
+				plugin.error = PLUGIN_GONE;
+				m.plugins = m.plugins.insert(plugin);
+				broken_plugins.push_back(plugin.id);
+			}
+		}
+		return m;
+	});
+	for (const auto id : broken_plugfiles) { ui::on_plugfile_broken(ez::nort, id); }
+	for (const auto id : broken_plugins)   { ui::on_plugin_broken(ez::nort, id); }
 }
 
 static
@@ -255,6 +305,7 @@ auto read_plugfile(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 		return m;
 	});
 	ui::on_plugfile_scanned(ez::nort, pf.id);
+	scanner->seen_plugfiles.insert(path);
 	scanner->pending_files.push_back(path);
 }
 
@@ -325,10 +376,11 @@ auto retry_failed_devices(effects& fx, model&& m, const scuff::plugin& plugin, s
 		dev.plugin            = plugin.id;
 		dev.error             = {};
 		dev.creation_callback = {};
+		dev.flags.value      |= client_device_flags::create_sent;
 		m.devices = m.devices.insert(dev);
 		fx.add([service = sbox->service, dev_id = dev.id, type = dev.type, path = std::string{*plugfile.path}, ext_id = plugin.ext_id, fn] {
-			const auto on_fail  = [fn, dev_id] { fn(std::unexpected{create_device_error{dev_id, request_error::sandbox_not_running}}); };
-			const auto callback = service->return_buffers.device_create_results.put({fn, on_fail});
+			const auto on_fail  = [fn, dev_id](request_error error) { fn(std::unexpected{create_device_error{dev_id, error}}); };
+			const auto callback = service->return_buffers.device_create_results.put({fn, on_fail}, request_deadline(CREATE_REQUEST_TIMEOUT_MS));
 			service->enqueue(msg::in::device_create{dev_id.value, type, path, ext_id.value, callback});
 		});
 	}
@@ -350,7 +402,6 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 			const std::string path                  = j["path"];
 			const std::vector<std::string> features = j["features"];
 			const bool has_gui                      = j["has-gui"];
-			const bool has_params                   = j["has-params"];
 			scuff::plugin plugin;
 			plugin.ext_id        = ext::id::plugin{id};
 			plugin.name          = name;
@@ -388,6 +439,7 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 				ui::scan_warning(ez::nort, std::format("The scanner found multiple plugins with the same id: '{}'", id));
 				return;
 			}
+			scanner->seen_plugins.insert(plugin.id);
 			ui::on_plugin_scanned(ez::nort, plugin.id);
 			return;
 		}
@@ -399,10 +451,10 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 }
 
 static
-auto stderr_respond(scan_::scanner*, const nlohmann::json& j) -> void {
+auto stderr_respond(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 	const std::string type = j["type"];
-	if (type == "broken-plugfile") { read_broken_plugfile(j); return; }
-	if (type == "broken-plugin")   { read_broken_plugin(j); return; }
+	if (type == "broken-plugfile") { read_broken_plugfile(scanner, j); return; }
+	if (type == "broken-plugin")   { read_broken_plugin(scanner, j); return; }
 }
 
 static
@@ -429,50 +481,48 @@ auto report_exception(const std::vector<std::string>& args, const std::exception
 	ui::scan_error(ez::nort, std::format("{} (args: {})", err.what(), join(args)));
 }
 
-auto read_lines(scan_::scanner* scanner, const std::vector<std::string>& args, scan_::reader reader, const bsys::error_code& ec, size_t bytes_transferred, respond_fn respond) -> void {
-	if (ec) {
+static
+auto respond_to_line(scan_::scanner* scanner, const scan_proc& proc, const std::string& line, respond_fn respond) -> void {
+	if (line.empty()) {
 		return;
 	}
-	auto is   = std::istream{reader.buffer};
-	auto line = std::string{};
-	std::getline(is, line);
-	if (!line.empty()) {
-		try                               { respond(scanner, nlohmann::json::parse(line)); }
-		catch (const std::exception& err) { report_exception(args, err); }
-	}
-	// continue reading
-	basio::async_read_until(*reader.pipe, *reader.buffer, '\n', [scanner, args, reader, respond](const bsys::error_code& ec, size_t bytes_transferred) {
-		read_lines(scanner, args, reader, ec, bytes_transferred, respond);
+	try                               { respond(scanner, nlohmann::json::parse(line)); }
+	catch (const std::exception& err) { report_exception(proc.args, err); }
+}
+
+static
+auto start_reading(scan_::scanner* scanner, scan_proc* proc, bp::v1::async_pipe* pipe, basio::streambuf* buffer, respond_fn respond) -> void {
+	// The process isn't let go until both of its pipes have finished, so it's still there when this is called.
+	basio::async_read_until(*pipe, *buffer, '\n', [scanner, proc, pipe, buffer, respond](const bsys::error_code& ec, size_t) {
+		auto is   = std::istream{buffer};
+		auto line = std::string{};
+		if (ec) {
+			// The end of the output (or the pipe was closed.) There may be a last line without a newline.
+			if (ec != basio::error::operation_aborted) {
+				std::getline(is, line);
+				respond_to_line(scanner, *proc, line, respond);
+			}
+			proc->open_pipes--;
+			return;
+		}
+		std::getline(is, line);
+		respond_to_line(scanner, *proc, line, respond);
+		start_reading(scanner, proc, pipe, buffer, respond);
 	});
 }
 
 static
-auto read_stderr_lines(scan_::scanner* scanner, const std::vector<std::string>& args, scan_::reader reader, const bsys::error_code& ec, size_t bytes_transferred) -> void {
-	read_lines(scanner, args, reader, ec, bytes_transferred, stderr_respond);
-}
-
-static
-auto read_stdout_lines(scan_::scanner* scanner, const std::vector<std::string>& args, scan_::reader reader, const bsys::error_code& ec, size_t bytes_transferred) -> void {
-	read_lines(scanner, args, reader, ec, bytes_transferred, stdout_respond);
-}
-
-static
 auto scan_system_for_installed_plugins(scan_::scanner* scanner) -> void {
+	scanner->listing_started = true;
 	if (!(std::filesystem::exists(scanner->exe_path) && std::filesystem::is_regular_file(scanner->exe_path))) {
 		ui::scan_error(ez::nort, std::format("Scanner executable not found: {}", scanner->exe_path));
-		scanner->listing_failed = true;
 		return;
 	}
-	const auto exe_args = make_exe_args_for_plugin_listing();
 	try {
-		const auto proc       = start_scanner_process(scanner, exe_args);
-		scanner->listing_proc = scanner->procs.size() - 1;
-		async_read_lines(scanner, exe_args, proc.stderr_reader, read_stderr_lines);
-		async_read_lines(scanner, exe_args, proc.stdout_reader, read_stdout_lines);
+		scanner->listing = start_scanner_process(scanner, make_exe_args_for_plugin_listing(), {});
 	}
 	catch (const std::exception& err) {
 		ui::scan_error(ez::nort, std::format("Failed to start the scanner: {}", err.what()));
-		scanner->listing_failed = true;
 	}
 }
 
@@ -492,36 +542,33 @@ auto thread(scuff::stop_token token, std::string scan_exe_path, scan_flags flags
 			scanner.context.run_for(std::chrono::milliseconds{25});
 			update_scans(&scanner);
 			if (is_finished(scanner)) {
-				// Take in what's left in the pipes.
-				scanner.context.restart();
-				scanner.context.run_for(std::chrono::milliseconds{100});
-				scanner.context.restart();
-				scanner.context.poll();
-				// What was left in the pipes may have been more plugin files to scan.
-				if (is_finished(scanner)) {
-					break;
+				if (scanner.listing_ok) {
+					mark_missing_as_broken(&scanner);
 				}
+				break;
 			}
 		}
 		for (auto& proc : scanner.procs) {
-			if (proc.running()) { proc.terminate(); }
+			if (proc->proc.running()) { proc->proc.terminate(); }
 		}
 	}
 	catch (const std::exception& err) {
-		std::cerr << "Error in scan thread: " << err.what() << std::endl;
+		ui::scan_error(ez::nort, std::format("Error in scan thread: {}", err.what()));
 	}
 	catch (...) {
-		std::cerr << "Unknown error in scan thread" << std::endl;
+		ui::scan_error(ez::nort, "Unknown error in scan thread");
 	}
 	ui::scan_complete(ez::nort);
 }
 
+// The caller has to hold DATA_->scan_mutex.
 static
 auto start(std::string_view scan_exe_path, scan_flags flags) -> void {
 	DATA_->scanning    = true;
 	DATA_->scan_thread = scuff::jthread{scan_::thread, std::string{scan_exe_path}, flags};
 }
 
+// The caller has to hold DATA_->scan_mutex.
 static
 auto stop_if_it_is_already_running() -> void {
 	if (DATA_->scan_thread.joinable()) {

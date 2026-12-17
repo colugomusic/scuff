@@ -1,4 +1,4 @@
-// Tests for problems which were found in a code review. Each one fails without the fix it's named after.
+// Tests for problems which have been fixed, so that they stay fixed.
 
 #include "test-utils.hpp"
 #include <atomic>
@@ -21,7 +21,7 @@ using test::kill_all_sandboxes;
 
 } // namespace
 
-TEST_CASE("H1: a plugin which has gone to sleep is woken up when there is input for it") {
+TEST_CASE("a plugin which has gone to sleep is woken up when there is input for it") {
 	rig rig;
 	const auto sbox = rig.add_sandbox();
 	const auto dev  = scuff::managed_device{make_device(sbox, SLEEPY_PLUGIN)};
@@ -42,7 +42,7 @@ TEST_CASE("H1: a plugin which has gone to sleep is woken up when there is input 
 	CHECK(scuff::get_value(dev.id(), PARAM_VIOLATIONS) == 0.0);
 }
 
-TEST_CASE("H2: a plugin which isn't processing outputs silence, not whatever it output last") {
+TEST_CASE("a plugin which isn't processing outputs silence, not whatever it output last") {
 	rig rig;
 	const auto sbox = rig.add_sandbox();
 	const auto dev  = scuff::managed_device{make_device(sbox, SLEEPY_PLUGIN)};
@@ -59,7 +59,7 @@ TEST_CASE("H2: a plugin which isn't processing outputs silence, not whatever it 
 	}
 }
 
-TEST_CASE("H3: a group can be activated again at a different sample rate without breaking the plugin's rules") {
+TEST_CASE("a group can be activated again at a different sample rate without breaking the plugin's rules") {
 	rig rig;
 	const auto sbox = rig.add_sandbox();
 	const auto dev  = scuff::managed_device{make_device(sbox)};
@@ -91,7 +91,7 @@ TEST_CASE("H3: a group can be activated again at a different sample rate without
 	CHECK(scuff::get_value(dev.id(), PARAM_VIOLATIONS) == 0.0);
 }
 
-TEST_CASE("H6: connections between devices in the same sandbox survive a restart") {
+TEST_CASE("connections between devices in the same sandbox survive a restart") {
 	rig rig;
 	const auto sbox = rig.add_sandbox();
 	const auto a    = scuff::managed_device{make_device(sbox)};
@@ -112,7 +112,7 @@ TEST_CASE("H6: connections between devices in the same sandbox survive a restart
 	REQUIRE(settles_at(&host, b.id(), 0.0f));
 }
 
-TEST_CASE("M10: an input port can only have one connection") {
+TEST_CASE("an input port can only have one connection") {
 	rig rig;
 	const auto sbox1 = rig.add_sandbox();
 	const auto sbox2 = rig.add_sandbox();
@@ -136,7 +136,7 @@ TEST_CASE("M10: an input port can only have one connection") {
 	CHECK_NOTHROW(scuff::connect(b.id(), 0, d.id(), 0));
 }
 
-TEST_CASE("M3: a duplicate which is erased before it is made isn't brought back") {
+TEST_CASE("a duplicate which is erased before it is made isn't brought back") {
 	rig rig;
 	const auto sbox = rig.add_sandbox();
 	const auto src  = scuff::managed_device{make_device(sbox)};
@@ -154,7 +154,7 @@ TEST_CASE("M3: a duplicate which is erased before it is made isn't brought back"
 	CHECK(scuff::get_devices(sbox) == std::vector{src.id()});
 }
 
-TEST_CASE("L10: a request to a sandbox which has stopped gets an answer") {
+TEST_CASE("a request to a sandbox which has stopped gets an answer") {
 	rig rig;
 	const auto sbox = rig.add_sandbox();
 	const auto dev  = scuff::managed_device{make_device(sbox)};
@@ -198,7 +198,7 @@ TEST_CASE("L10: a request to a sandbox which has stopped gets an answer") {
 	for (const auto id : {new_dev, dup_dev, blocking.error().id}) { scuff::erase(id); }
 }
 
-TEST_CASE("L12: several devices from one plugin file can be created and erased in any order") {
+TEST_CASE("several devices from one plugin file can be created and erased in any order") {
 	// The test plugin refuses to have its entry initialized a second time without being deinitialized in between.
 	rig rig;
 	const auto sbox = rig.add_sandbox();
@@ -213,7 +213,7 @@ TEST_CASE("L12: several devices from one plugin file can be created and erased i
 	CHECK(scuff::was_created_successfully(d.id()));
 }
 
-TEST_CASE("M7: a scan with a scanner which doesn't exist still finishes") {
+TEST_CASE("a scan with a scanner which doesn't exist still finishes") {
 	test::ensure_scanned();
 	bool complete = false;
 	bool error    = false;
@@ -227,7 +227,7 @@ TEST_CASE("M7: a scan with a scanner which doesn't exist still finishes") {
 	CHECK(bool(scuff::find(scuff::ext::id::plugin{test::GAIN_PLUGIN})));
 }
 
-TEST_CASE("H7: shutdown waits for a call to audio_process which is already under way") {
+TEST_CASE("shutdown waits for a call to audio_process which is already under way") {
 	std::atomic_bool stop = false;
 	std::atomic_int calls = 0;
 	{
@@ -256,7 +256,7 @@ TEST_CASE("H7: shutdown waits for a call to audio_process which is already under
 	scuff::init();
 }
 
-TEST_CASE("L10: a request the sandbox can't do is answered with request_error::failed") {
+TEST_CASE("a request the sandbox can't do is answered with request_error::failed") {
 	rig rig;
 	const auto sbox = rig.add_sandbox();
 	const auto dev  = scuff::managed_device{make_device(sbox)};
@@ -273,7 +273,7 @@ TEST_CASE("L10: a request the sandbox can't do is answered with request_error::f
 	CHECK(gain == doctest::Approx(1.0));
 }
 
-TEST_CASE("L8: a late confirmation of an earlier activation doesn't count") {
+TEST_CASE("a late confirmation of an earlier activation doesn't count") {
 	// If the client took a confirmation of an earlier activation as a confirmation of the latest one, it would start
 	// signaling the sandbox while the sandbox was still deactivated, and every cycle would time out until the latest
 	// activation was confirmed. Whether that window is hit depends on timing, so the gap is varied.

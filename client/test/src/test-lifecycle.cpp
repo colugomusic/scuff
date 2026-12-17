@@ -71,9 +71,9 @@ TEST_CASE("the audio config is not fixed") {
 
 TEST_CASE("an invalid audio config is refused") {
 	test::ensure_scanned();
-	CHECK_THROWS(scuff::create_group(nullptr, {0, 2}));
-	CHECK_THROWS(scuff::create_group(nullptr, {256, 0}));
-	CHECK_THROWS(scuff::create_group(nullptr, {scuff::MAX_VECTOR_SIZE + 1, 2}));
+	CHECK_THROWS(std::ignore = scuff::create_group(nullptr, {0, 2}));
+	CHECK_THROWS(std::ignore = scuff::create_group(nullptr, {256, 0}));
+	CHECK_THROWS(std::ignore = scuff::create_group(nullptr, {scuff::MAX_VECTOR_SIZE + 1, 2}));
 }
 
 TEST_CASE("devices in a sandbox run in the order they are connected") {
@@ -237,7 +237,7 @@ TEST_CASE("parameter values") {
 	rig rig;
 	const auto sbox = rig.add_sandbox();
 	const auto dev  = scuff::managed_device{make_device(sbox)};
-	CHECK(scuff::get_param_count(dev.id()) == 7);
+	CHECK(scuff::get_param_count(dev.id()) == 8);
 	CHECK(scuff::get_value(dev.id(), {0}) == doctest::Approx(1.0));
 	CHECK(scuff::find(dev.id(), scuff::ext::id::param{0}).value == 0);
 }
@@ -291,7 +291,7 @@ TEST_CASE("erasing a device removes it from its sandbox") {
 	REQUIRE_NOTHROW(scuff::connect(scuff::device_id(a), 0, scuff::device_id(b), 0));
 	REQUIRE_NOTHROW(scuff::erase(scuff::device_id(a)));
 	CHECK(scuff::get_devices(sbox).size() == 1);
-	CHECK_THROWS(scuff::get_port_info(scuff::device_id(a)));
+	CHECK_THROWS(std::ignore = scuff::get_port_info(scuff::device_id(a)));
 	// The sandbox is fine, and the remaining device still works.
 	test::host host{rig.group.id()};
 	host.add(scuff::device_id(b), 1.0f);
@@ -324,7 +324,7 @@ TEST_CASE("using handles after the group is gone is an error, not a crash") {
 	test::ensure_scanned();
 	const auto group = scuff::create_group(nullptr);
 	scuff::erase(group);
-	CHECK_THROWS(scuff::create_sandbox(group, test::sbox_exe_path()));
+	CHECK_THROWS(std::ignore = scuff::create_sandbox(group, test::sbox_exe_path()));
 	CHECK_THROWS(scuff::activate(group, 44100.0));
 }
 
@@ -417,9 +417,9 @@ TEST_CASE("a plugin which isn't known yet") {
 
 TEST_CASE("calls that don't have a device") {
 	test::ensure_scanned();
-	CHECK_THROWS(scuff::get_value({scuff::id::device{99999}}, {0}));
-	CHECK_THROWS(scuff::save(scuff::id::device{99999}));
-	CHECK_THROWS(scuff::load(scuff::id::device{99999}, {}));
+	CHECK_THROWS(std::ignore = scuff::get_value({scuff::id::device{99999}}, {0}));
+	CHECK_THROWS(std::ignore = scuff::save(scuff::id::device{99999}));
+	CHECK_THROWS(std::ignore = scuff::load(scuff::id::device{99999}, {}));
 	CHECK_THROWS(scuff::set_autosave_callback(scuff::id::device{99999}, [](const scuff::bytes&) {}));
 	CHECK_THROWS(scuff::set_autosave_interval(scuff::id::device{99999}, std::chrono::seconds(1)));
 }
@@ -437,8 +437,8 @@ TEST_CASE("device_state can be waited for on the ui thread") {
 
 TEST_CASE("the library can't be used before init, or after shutdown") {
 	scuff::shutdown();
-	CHECK_THROWS(scuff::create_group(nullptr));
-	CHECK_THROWS(scuff::get_working_plugins());
+	CHECK_THROWS(std::ignore = scuff::create_group(nullptr));
+	CHECK_THROWS(std::ignore = scuff::get_working_plugins());
 	CHECK_THROWS(scuff::ui_update(test::make_general_ui()));
 	// This one is called from audio threads, which can be a moment behind. It isn't an error.
 	scuff::group_process gp;
@@ -447,7 +447,7 @@ TEST_CASE("the library can't be used before init, or after shutdown") {
 	// Handles being let go of is not an error either, whatever the state of the library.
 	CHECK_NOTHROW(scuff::unref(scuff::id::group{1}));
 	scuff::init();
-	CHECK_NOTHROW(scuff::create_group(nullptr));
+	CHECK_NOTHROW(std::ignore = scuff::create_group(nullptr));
 }
 
 TEST_CASE("ui_update insists on every callback being there") {

@@ -27,6 +27,15 @@
 // A negative 'ports' is a plugin which breaks the rules: it changes its ports in its next main thread callback, and
 // asks the host to rescan them, even though it's still active. The host has to refuse.
 //
+// Every plugin has a read-only 'instances' parameter whose value is the number of plugin instances which are alive in
+// the process (created and not yet destroyed.) This is how the tests find out whether the host leaked one.
+//
+// A sysex event which goes in comes back out, reversed. The bytes it comes out with are only good until try_push
+// returns (the plugin scribbles over them straight afterwards) which CLAP allows, so the host has to copy them.
+//
+// If the environment variable SCUFF_TEST_PLUGIN_CRASH_ON_INIT is set, the plugin's entry crashes when it is
+// initialized. (This is how the tests make the scanner crash.)
+//
 // The state is a small header, the parameter values, and then an arbitrary blob that the host can use
 // to make the state as large as it likes. Any state which doesn't start with the header is just kept as the blob.
 // A state which starts with "FAIL" can't be loaded. One which starts with "LOG" and a severity letter (I, W or E)
@@ -39,6 +48,7 @@
 #include <clap/clap.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -48,10 +58,14 @@
 
 namespace {
 
+// How many plugin instances are alive in this process.
+std::atomic_int live_instances = 0;
+
 constexpr uint32_t STATE_MAGIC = 0x50544353; // 'SCTP'
 enum param_id : clap_id {
 	param_gain = 0, param_stall_ms = 1, param_violations = 2, param_track = 3, param_ports = 4, param_channels = 5, param_extra_params = 6,
-	param_count = 7,
+	param_instances = 7,
+	param_count = 8,
 };
 constexpr clap_id EXTRA_PARAM_ID = 100;
 constexpr uint32_t MAX_EXTRA_PARAMS = 64;
@@ -149,11 +163,31 @@ auto change_extra_params(test_plugin* t, double value) -> void {
 	change(t, &t->pending_extra_params, uint32_t(std::clamp(value, 0.0, double(MAX_EXTRA_PARAMS))), apply_extra_params);
 }
 
+// Sends the sysex event back, reversed, from bytes which don't last.
+auto echo_sysex(const clap_event_midi_sysex_t& in, const clap_output_events_t* out) -> void {
+	if (!out || !in.buffer || in.size == 0 || in.size > 1024) { return; }
+	uint8_t bytes[1024];
+	std::reverse_copy(in.buffer, in.buffer + in.size, bytes);
+	clap_event_midi_sysex_t echo{};
+	echo.header     = {sizeof(echo), in.header.time, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI_SYSEX, 0};
+	echo.port_index = in.port_index;
+	echo.buffer     = bytes;
+	echo.size       = in.size;
+	out->try_push(out, &echo.header);
+	// The host had to copy them.
+	std::memset(bytes, 0xEE, sizeof(bytes));
+}
+
 auto handle_events(test_plugin* t, const clap_input_events_t* events, const clap_output_events_t* out) -> void {
 	if (!events) { return; }
 	for (uint32_t i = 0; i < events->size(events); i++) {
 		const auto hdr = events->get(events, i);
-		if (hdr->space_id != CLAP_CORE_EVENT_SPACE_ID || hdr->type != CLAP_EVENT_PARAM_VALUE) { continue; }
+		if (hdr->space_id != CLAP_CORE_EVENT_SPACE_ID) { continue; }
+		if (hdr->type == CLAP_EVENT_MIDI_SYSEX) {
+			echo_sysex(*reinterpret_cast<const clap_event_midi_sysex_t*>(hdr), out);
+			continue;
+		}
+		if (hdr->type != CLAP_EVENT_PARAM_VALUE) { continue; }
 		const auto ev = reinterpret_cast<const clap_event_param_value_t*>(hdr);
 		if (ev->param_id == param_gain)         { t->gain = ev->value; }
 		if (ev->param_id == param_ports)        { change_ports(t, ev->value); }
@@ -224,6 +258,7 @@ auto params_get_info(const clap_plugin_t* p, uint32_t index, clap_param_info_t* 
 	if (index == param_ports)        { std::strcpy(info->name, "ports");        info->min_value = 0.0; info->max_value = MAX_PORTS;        info->default_value = 1.0; }
 	if (index == param_channels)     { std::strcpy(info->name, "channels");     info->min_value = 1.0; info->max_value = MAX_CHANNELS;     info->default_value = 2.0; }
 	if (index == param_extra_params) { std::strcpy(info->name, "extra_params"); info->min_value = 0.0; info->max_value = MAX_EXTRA_PARAMS; info->default_value = 0.0; }
+	if (index == param_instances)    { std::strcpy(info->name, "instances");    info->flags = CLAP_PARAM_IS_READONLY; info->min_value = 0.0; info->max_value = 1e9; info->default_value = 0.0; }
 	return true;
 }
 auto params_get_value(const clap_plugin_t* p, clap_id id, double* out) -> bool {
@@ -234,6 +269,7 @@ auto params_get_value(const clap_plugin_t* p, clap_id id, double* out) -> bool {
 	if (id == param_ports)        { *out = self(p)->ports;        return true; }
 	if (id == param_channels)     { *out = self(p)->channels;     return true; }
 	if (id == param_extra_params) { *out = self(p)->extra_params; return true; }
+	if (id == param_instances)    { *out = live_instances.load(); return true; }
 	if (id >= EXTRA_PARAM_ID && id < EXTRA_PARAM_ID + self(p)->extra_params) { *out = self(p)->extra_values[id - EXTRA_PARAM_ID]; return true; }
 	return false;
 }
@@ -361,7 +397,7 @@ auto init(const clap_plugin_t* p) -> bool {
 	fetch_track_info(t);
 	return true;
 }
-auto destroy(const clap_plugin_t* p) -> void { delete self(p); }
+auto destroy(const clap_plugin_t* p) -> void { live_instances--; delete self(p); }
 auto activate(const clap_plugin_t* p, double, uint32_t, uint32_t) -> bool {
 	const auto t = self(p);
 	if (!on_main_thread(t) || t->active) { violation(t); }
@@ -440,6 +476,7 @@ auto factory_create(const clap_plugin_factory_t*, const clap_host_t* host, const
 	for (const auto d : DESCRIPTORS) { if (!std::strcmp(id, d->id)) { desc = d; } }
 	if (!desc) { return nullptr; }
 	auto t = new test_plugin{};
+	live_instances++;
 	t->host      = host;
 	t->can_stall = desc == &DESC_STALL;
 	t->sleepy    = desc == &DESC_SLEEPY;
@@ -451,7 +488,12 @@ const clap_plugin_factory_t FACTORY = {factory_count, factory_desc, factory_crea
 
 // The entry must not be initialized twice without being deinitialized in between.
 std::atomic_int entry_inits = 0;
-auto entry_init(const char*) -> bool { return ++entry_inits == 1; }
+auto entry_init(const char*) -> bool {
+	if (std::getenv("SCUFF_TEST_PLUGIN_CRASH_ON_INIT")) {
+		std::abort();
+	}
+	return ++entry_inits == 1;
+}
 auto entry_deinit() -> void { --entry_inits; }
 auto entry_get_factory(const char* id) -> const void* { return !std::strcmp(id, CLAP_PLUGIN_FACTORY_ID) ? &FACTORY : nullptr; }
 

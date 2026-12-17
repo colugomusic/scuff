@@ -84,6 +84,8 @@ enum class request_error {
 	failed,
 	// The device's plugin hasn't been found by a scan (yet.) See create_device.
 	plugin_not_found,
+	// The sandbox is running but it didn't answer in time (e.g. a plugin is stuck.)
+	timed_out,
 };
 
 [[nodiscard]] inline
@@ -92,6 +94,7 @@ auto to_string(request_error error) -> std::string_view {
 		case request_error::sandbox_not_running: return "The sandbox is not running.";
 		case request_error::failed:              return "The sandbox could not do it.";
 		case request_error::plugin_not_found:    return "The plugin has not been found.";
+		case request_error::timed_out:           return "The sandbox did not answer in time.";
 		default:                                 return "Unknown error.";
 	}
 }
