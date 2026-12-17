@@ -6,6 +6,7 @@
 #include "common-plugin-type.hpp"
 #include "common-render-mode.hpp"
 #include <clap/id.h>
+#include <cstdint>
 #include <deque>
 #include <iterator>
 #include <variant>
@@ -15,7 +16,9 @@ namespace scuff::msg::in {
 
 // These messages are sent from the client to a sandbox process.
 
-struct activate               { double sr; };
+// activation identifies this activation. The sandbox sends it back in confirm_activated, so that the client can
+// tell a confirmation of this activation apart from a late confirmation of an earlier one.
+struct activate               { double sr; uint64_t activation; };
 struct close_all_editors      {};
 struct crash                  {}; // Tell the sandbox process to crash. Important for testing.
 struct deactivate             {};
@@ -67,7 +70,7 @@ namespace scuff::msg::out {
 
 // These messages are sent back from a sandbox process to the client.
 
-struct confirm_activated             {};
+struct confirm_activated             { uint64_t activation; }; // Which activation (see in::activate.)
 struct device_autosave               { id::device::type dev_id; std::vector<std::byte> bytes; };
 struct device_create_fail            { id::device::type dev_id; std::string error; size_t callback; };
 struct device_create_success         { id::device::type dev_id; std::string ports_shmid; size_t callback; };
@@ -82,8 +85,11 @@ struct report_error                  { std::string text; };
 struct report_info                   { std::string text; };
 struct report_warning                { std::string text; };
 struct return_param_value            { double value; size_t callback; };
+struct return_param_value_fail       { size_t callback; };
 struct return_param_value_text       { std::string text; size_t callback; };
+struct return_param_value_text_fail  { size_t callback; };
 struct return_requested_state        { std::vector<std::byte> bytes; size_t callback; };
+struct return_requested_state_fail   { size_t callback; };
 
 using msg = std::variant<
 	confirm_activated,
@@ -101,8 +107,11 @@ using msg = std::variant<
 	report_info,
 	report_warning,
 	return_param_value,
+	return_param_value_fail,
 	return_param_value_text,
-	return_requested_state
+	return_param_value_text_fail,
+	return_requested_state,
+	return_requested_state_fail
 >;
 
 using buf = std::vector<msg>;

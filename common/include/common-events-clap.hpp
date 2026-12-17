@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "common-events.hpp"
+#include "common-visit.hpp"
 #include <boost/container/static_vector.hpp>
 #include <clap/events.h>
 #include <stdexcept>
@@ -111,7 +112,7 @@ auto type_from_scuff(events::type type) -> uint16_t {
 
 [[nodiscard]] static
 auto from_scuff(const events::header& hdr, uint32_t size) -> clap_event_header_t {
-	clap_event_header_t out;
+	clap_event_header_t out{};
 	out.space_id = CLAP_CORE_EVENT_SPACE_ID;
 	out.flags    = flags_from_scuff(hdr.flags);
 	out.size     = size;
@@ -125,7 +126,7 @@ auto from_scuff_(const midi_sysex& e, const Conv& fns) -> event {
 	if (e.size > MAX_SYSEX_SIZE) {
 		throw std::runtime_error("scuff::events::clap::from_scuff: sysex event is too big");
 	}
-	clap_event_midi_sysex_t out;
+	clap_event_midi_sysex_t out{};
 	out.header     = from_scuff(e.header, sizeof(clap_event_midi_sysex_t));
 	out.port_index = e.port_index;
 	out.size       = e.size;
@@ -137,7 +138,7 @@ auto from_scuff_(const midi_sysex& e, const Conv& fns) -> event {
 
 template <scuff_to_clap_conversion Conv> [[nodiscard]] static
 auto from_scuff_(const midi& e, const Conv& fns) -> event {
-	clap_event_midi_t out;
+	clap_event_midi_t out{};
 	out.header     = from_scuff(e.header, sizeof(clap_event_midi_t));
 	out.port_index = e.port_index;
 	std::copy(std::begin(e.data), std::end(e.data), std::begin(out.data));
@@ -146,7 +147,7 @@ auto from_scuff_(const midi& e, const Conv& fns) -> event {
 
 template <scuff_to_clap_conversion Conv> [[nodiscard]] static
 auto from_scuff_(const midi2& e, const Conv& fns) -> event {
-	clap_event_midi2_t out;
+	clap_event_midi2_t out{};
 	out.header     = from_scuff(e.header, sizeof(clap_event_midi2_t));
 	out.port_index = e.port_index;
 	std::copy(std::begin(e.data), std::end(e.data), std::begin(out.data));
@@ -155,9 +156,10 @@ auto from_scuff_(const midi2& e, const Conv& fns) -> event {
 
 template <scuff_to_clap_conversion Conv> [[nodiscard]] static
 auto from_scuff_(const note_expression& e, const Conv& fns) -> event {
-	clap_event_note_expression_t out;
+	clap_event_note_expression_t out{};
 	out.expression_id = int32_t(e.id);
 	out.header        = from_scuff(e.header, sizeof(clap_event_note_expression_t));
+	out.channel       = e.channel;
 	out.key           = e.key;
 	out.note_id       = e.note_id;
 	out.port_index    = e.port_index;
@@ -167,7 +169,7 @@ auto from_scuff_(const note_expression& e, const Conv& fns) -> event {
 
 template <scuff_to_clap_conversion Conv> [[nodiscard]] static
 auto from_scuff_(const param_gesture& e, const Conv& fns) -> event {
-	clap_event_param_gesture_t out;
+	clap_event_param_gesture_t out{};
 	out.header   = from_scuff(e.header, sizeof(clap_event_param_gesture_t));
 	out.param_id = fns.get_param_id({e.param});
 	return out;
@@ -175,7 +177,7 @@ auto from_scuff_(const param_gesture& e, const Conv& fns) -> event {
 
 template <scuff_to_clap_conversion Conv> [[nodiscard]] static
 auto from_scuff_(const param_mod& e, const Conv& fns) -> event {
-	clap_event_param_mod_t out;
+	clap_event_param_mod_t out{};
 	out.amount     = e.amount;
 	out.channel    = e.channel;
 	out.header     = from_scuff(e.header, sizeof(clap_event_param_mod_t));
@@ -189,7 +191,7 @@ auto from_scuff_(const param_mod& e, const Conv& fns) -> event {
 
 template <scuff_to_clap_conversion Conv> [[nodiscard]] static
 auto from_scuff_(const param_value& e, const Conv& fns) -> event {
-	clap_event_param_value_t out;
+	clap_event_param_value_t out{};
 	out.channel    = e.channel;
 	out.header     = from_scuff(e.header, sizeof(clap_event_param_value_t));
 	out.key        = e.key;
@@ -203,7 +205,7 @@ auto from_scuff_(const param_value& e, const Conv& fns) -> event {
 
 template <scuff_to_clap_conversion Conv> [[nodiscard]] static
 auto from_scuff_(const transport& e, const Conv& fns) -> event {
-	clap_event_transport_t out;
+	clap_event_transport_t out{};
 	out.bar_number         = e.bar_number;
 	out.bar_start          = e.bar_start;
 	out.flags              = transport_flags_from_scuff(e.flags);
@@ -261,7 +263,7 @@ auto type_to_scuff(uint16_t type) -> scuff::events::type {
 
 [[nodiscard]] static
 auto to_scuff(const clap_event_header_t& hdr) -> scuff::events::header {
-	scuff::events::header out;
+	scuff::events::header out{};
 	out.flags      = scuff::events::flags(flags_to_scuff(hdr.flags));
 	out.time       = hdr.time;
 	out.event_type = type_to_scuff(hdr.type);
@@ -283,7 +285,7 @@ auto to_scuff_(const clap_event_midi_sysex_t& e, const Conv& fns) -> scuff::even
 
 template <clap_to_scuff_conversion Conv> [[nodiscard]] static
 auto to_scuff_(const clap_event_midi_t& e, const Conv& fns) -> scuff::event {
-	scuff::events::midi out;
+	scuff::events::midi out{};
 	out.header     = to_scuff(e.header);
 	out.port_index = e.port_index;
 	std::copy(std::begin(e.data), std::end(e.data), std::begin(out.data));
@@ -292,7 +294,7 @@ auto to_scuff_(const clap_event_midi_t& e, const Conv& fns) -> scuff::event {
 
 template <clap_to_scuff_conversion Conv> [[nodiscard]] static
 auto to_scuff_(const clap_event_midi2_t& e, const Conv& fns) -> scuff::event {
-	scuff::events::midi2 out;
+	scuff::events::midi2 out{};
 	out.header     = to_scuff(e.header);
 	out.port_index = e.port_index;
 	std::copy(std::begin(e.data), std::end(e.data), std::begin(out.data));
@@ -301,9 +303,10 @@ auto to_scuff_(const clap_event_midi2_t& e, const Conv& fns) -> scuff::event {
 
 template <clap_to_scuff_conversion Conv> [[nodiscard]] static
 auto to_scuff_(const clap_event_note_expression_t& e, const Conv& fns) -> scuff::event {
-	scuff::events::note_expression out;
+	scuff::events::note_expression out{};
 	out.id            = scuff::events::note_expression_id(e.expression_id);
 	out.header        = to_scuff(e.header);
+	out.channel       = e.channel;
 	out.key           = e.key;
 	out.note_id       = e.note_id;
 	out.port_index    = e.port_index;
@@ -313,7 +316,7 @@ auto to_scuff_(const clap_event_note_expression_t& e, const Conv& fns) -> scuff:
 
 template <clap_to_scuff_conversion Conv> [[nodiscard]] static
 auto to_scuff_(const clap_event_param_gesture_t& e, const Conv& fns) -> scuff::event {
-	scuff::events::param_gesture out;
+	scuff::events::param_gesture out{};
 	out.header = to_scuff(e.header);
 	out.param  = fns.find_param(e.param_id).value;
 	return out;
@@ -321,7 +324,7 @@ auto to_scuff_(const clap_event_param_gesture_t& e, const Conv& fns) -> scuff::e
 
 template <clap_to_scuff_conversion Conv> [[nodiscard]] static
 auto to_scuff_(const clap_event_param_mod_t& e, const Conv& fns) -> scuff::event {
-	scuff::events::param_mod out;
+	scuff::events::param_mod out{};
 	out.header     = to_scuff(e.header);
 	out.amount     = e.amount;
 	out.channel    = e.channel;
@@ -334,7 +337,7 @@ auto to_scuff_(const clap_event_param_mod_t& e, const Conv& fns) -> scuff::event
 
 template <clap_to_scuff_conversion Conv> [[nodiscard]] static
 auto to_scuff_(const clap_event_param_value_t& e, const Conv& fns) -> scuff::event {
-	scuff::events::param_value out;
+	scuff::events::param_value out{};
 	out.header     = to_scuff(e.header);
 	out.value      = e.value;
 	out.channel    = e.channel;
@@ -347,7 +350,7 @@ auto to_scuff_(const clap_event_param_value_t& e, const Conv& fns) -> scuff::eve
 
 template <clap_to_scuff_conversion Conv> [[nodiscard]] static
 auto to_scuff_(const clap_event_transport_t& e, const Conv& fns) -> scuff::event {
-	scuff::events::transport out;
+	scuff::events::transport out{};
 	out.header             = to_scuff(e.header);
 	out.bar_number         = e.bar_number;
 	out.bar_start          = e.bar_start;

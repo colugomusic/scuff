@@ -4,6 +4,7 @@
 #include "common-util.hpp"
 #include <dlfcn.h>
 #include <flux.hpp>
+#include <algorithm>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -105,11 +106,14 @@ auto restore_stream(FILE* stream, int old) -> void {
 	}
 }
 
-auto set_realtime_priority(scuff::jthread* thread) -> void {
+auto set_realtime_priority(scuff::jthread* thread) -> bool {
+	// A high realtime priority, but not the highest. The very top is better left to the kernel's own
+	// threads (on Linux, interrupt handlers run as SCHED_FIFO threads at priority 50, and watchdogs at 99.)
+	static constexpr auto PRIORITY = 70;
 	const auto handle = thread->native_handle();
 	struct sched_param param;
-	param.sched_priority = sched_get_priority_max(SCHED_FIFO);
-	pthread_setschedparam(handle, SCHED_FIFO, &param);
+	param.sched_priority = std::clamp(PRIORITY, sched_get_priority_min(SCHED_FIFO), sched_get_priority_max(SCHED_FIFO));
+	return pthread_setschedparam(handle, SCHED_FIFO, &param) == 0;
 }
 
 } // scuff::os

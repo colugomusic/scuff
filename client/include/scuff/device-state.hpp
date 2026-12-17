@@ -4,6 +4,7 @@
 #include <chrono>
 #include <compare>
 #include <condition_variable>
+#include <format>
 #include <memory>
 #include <mutex>
 
@@ -21,7 +22,7 @@ struct device_state {
 	// for the data to be returned from the sandbox.
 	// To avoid this, check is_ready() first.
 	// It is safe to call this from the UI thread. The state doesn't depend on ui_update.
-	// Throws if the sandbox doesn't answer in time.
+	// Throws if the sandbox doesn't answer in time, or if there is no state (see request_error.)
 	auto get_bytes() const -> const scuff::bytes& {
 		static constexpr auto MAX_WAIT = std::chrono::seconds{30};
 		if (!body_) {
@@ -31,6 +32,9 @@ struct device_state {
 		auto ready = [this] { return !body_->awaiting; };
 		if (!ready() && !body_->cv.wait_for(lock, MAX_WAIT, ready)) {
 			throw std::runtime_error("Timed out waiting for the device state.");
+		}
+		if (body_->error) {
+			throw std::runtime_error(std::format("The device couldn't be saved. {}", to_string(*body_->error)));
 		}
 		return body_->bytes;
 	}
@@ -50,14 +54,15 @@ private:
 	device_state(id::device id)
 		: body_{std::make_shared<body>()}
 	{
-		auto fn = [body = body_](const scuff::bytes& bytes) {
+		auto fn = [body = body_](const request_result<scuff::bytes>& state) {
 			if (body.use_count() == 1) {
 				// If this is the only remaining reference
 				// then we can ignore the result.
 				return;
 			}
 			auto lock = std::unique_lock{body->mutex};
-			body->bytes = bytes;
+			if (state) { body->bytes = *state; }
+			else       { body->error = state.error(); }
 			body->awaiting = false;
 			body->cv.notify_all();
 		};
@@ -68,6 +73,7 @@ private:
 		std::mutex mutex;
 		std::condition_variable cv;
 		scuff::bytes bytes;
+		std::optional<request_error> error;
 		bool awaiting = false;
 	};
 	std::shared_ptr<body> body_;

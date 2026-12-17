@@ -77,6 +77,13 @@ auto enqueue(ez::nort_t, const scuff::group& group, Task&& task) -> void {
 }
 
 template <typename Task> static
+auto enqueue(ez::nort_t, id::group group_id, Task&& task) -> void {
+	if (const auto group = DATA_->model.read(ez::nort).groups.find(group_id)) {
+		enqueue(ez::nort, *group, std::forward<Task>(task));
+	}
+}
+
+template <typename Task> static
 auto enqueue(ez::nort_t, const scuff::sandbox& sbox, Task&& task) -> void {
 	if (const auto group = DATA_->model.read(ez::nort).groups.find(sbox.group)) {
 		enqueue(ez::nort, *group, std::forward<Task>(task));
@@ -94,6 +101,14 @@ static
 auto error(ez::nort_t, std::string_view error) -> void {
 	enqueue(ez::nort, [error = std::string{error}](const general_ui& ui) {
 		invoke_if_not_null(ui, &general_ui::on_error, error);
+	});
+}
+
+// An error to do with a particular group (one of its sandboxes or devices) goes to that group's UI.
+static
+auto error(ez::nort_t, const sandbox& sbox, std::string_view error) -> void {
+	enqueue(ez::nort, sbox, [error = std::string{error}](const group_ui& ui) {
+		invoke_if_not_null(ui, &group_ui::on_error, error);
 	});
 }
 
@@ -121,6 +136,13 @@ auto on_device_flags_changed(ez::nort_t, const sandbox& sbox, id::device dev_id)
 
 static
 auto on_device_late_create(ez::nort_t, const scuff::group& group, create_device_result result) -> void {
+	enqueue(ez::nort, group, [result](const group_ui& ui) {
+		invoke_if_not_null(ui, &group_ui::on_device_late_create, result);
+	});
+}
+
+static
+auto on_device_late_create(ez::nort_t, id::group group, create_device_result result) -> void {
 	enqueue(ez::nort, group, [result](const group_ui& ui) {
 		invoke_if_not_null(ui, &group_ui::on_device_late_create, result);
 	});

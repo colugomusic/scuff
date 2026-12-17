@@ -102,6 +102,9 @@ struct win32_local_event {
 	}
 	win32_local_event(local_event_open o) {
 		p = OpenProcess(PROCESS_DUP_HANDLE, FALSE, o.shared->process);
+		if (!p) {
+			throw std::runtime_error{std::format("OpenProcess failed: '{}'", win32_error_message(GetLastError()))};
+		}
 		if (DuplicateHandle(p, o.shared->handle, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS) == 0) {
 			throw std::runtime_error{std::format("DuplicateHandle failed: '{}'", win32_error_message(GetLastError()))};
 		}
@@ -243,7 +246,9 @@ static auto init(local_event_impl* impl, local_event_open open) -> void     { im
 #elif defined(__APPLE__) ///////////////////////////////////////////////////////////////
 
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
+#include <functional>
 #include <fcntl.h>
 #include <format>
 #include <semaphore.h>
@@ -259,8 +264,11 @@ struct shared_event {
 
 static
 auto init(shared_event_create create) -> void {
-	const auto name = std::format("/{}", create.name);
-	std::strncpy(create.shared->name, name.c_str(), sizeof(create.shared->name));
+	// POSIX semaphore names are limited to PSEMNAMLEN (31) characters on macOS, which a shared memory ID can easily
+	// be longer than. So the name is made from a hash of the ID instead, which is always short enough.
+	const auto name = std::format("/scuff{:016x}", std::hash<std::string_view>{}(create.name));
+	static_assert(sizeof(shared_event::name) > 24);
+	std::snprintf(create.shared->name, sizeof(create.shared->name), "%s", name.c_str());
 }
 
 } // scuff::ipc

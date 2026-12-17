@@ -100,8 +100,8 @@ TEST_CASE("reload failed device" * doctest::skip(!test::external_plugins_enabled
 	REQUIRE_NOTHROW(group_id = scuff::create_group(nullptr));
 	REQUIRE_NOTHROW(sbox_id = scuff::create_sandbox(group_id, sbox_exe_path_.string()));
 	REQUIRE_NOTHROW(device = scuff::create_device(sbox_id, scuff::plugin_type::clap, ext_id));
-	REQUIRE(!device.success);
-	REQUIRE(!scuff::was_created_successfully(device.id));
+	REQUIRE(!device.has_value());
+	REQUIRE(!scuff::was_created_successfully(scuff::device_id(device)));
 	REQUIRE_NOTHROW(scuff::scan(scan_exe_path_.string(), {scuff::scan_flags::retry_failed_devices}));
 	bool scanning_done = false;
 	bool device_late_created = false;
@@ -119,8 +119,8 @@ TEST_CASE("reload failed device" * doctest::skip(!test::external_plugins_enabled
 		REQUIRE_NOTHROW(scuff::ui_update(group_id, grp_ui));
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	}
-	REQUIRE(scuff::was_created_successfully(device.id));
-	CHECK_NOTHROW(scuff::erase(device.id));
+	REQUIRE(scuff::was_created_successfully(scuff::device_id(device)));
+	CHECK_NOTHROW(scuff::erase(scuff::device_id(device)));
 	CHECK_NOTHROW(scuff::erase(sbox_id));
 	CHECK_NOTHROW(scuff::erase(group_id));
 }
@@ -134,13 +134,13 @@ TEST_CASE("synchronous device duplication" * doctest::skip(!test::external_plugi
 	REQUIRE_NOTHROW(sbox1_id = scuff::create_sandbox(group1_id, sbox_exe_path_.string()));
 	REQUIRE_NOTHROW(sbox2_id = scuff::create_sandbox(group2_id, sbox_exe_path_.string()));
 	REQUIRE_NOTHROW(src_device = scuff::create_device(sbox1_id, scuff::plugin_type::clap, {"studio.kx.distrho.MaGigaverb"}));
-	REQUIRE(src_device.success);
-	REQUIRE(scuff::was_created_successfully(src_device.id));
-	REQUIRE_NOTHROW(dst_device = scuff::duplicate(src_device.id, sbox2_id));
-	REQUIRE(dst_device.success);
-	REQUIRE(scuff::was_created_successfully(dst_device.id));
-	CHECK_NOTHROW(scuff::erase(src_device.id));
-	CHECK_NOTHROW(scuff::erase(dst_device.id));
+	REQUIRE(src_device.has_value());
+	REQUIRE(scuff::was_created_successfully(scuff::device_id(src_device)));
+	REQUIRE_NOTHROW(dst_device = scuff::duplicate(scuff::device_id(src_device), sbox2_id));
+	REQUIRE(dst_device.has_value());
+	REQUIRE(scuff::was_created_successfully(scuff::device_id(dst_device)));
+	CHECK_NOTHROW(scuff::erase(scuff::device_id(src_device)));
+	CHECK_NOTHROW(scuff::erase(scuff::device_id(dst_device)));
 	CHECK_NOTHROW(scuff::erase(sbox1_id));
 	CHECK_NOTHROW(scuff::erase(sbox2_id));
 	CHECK_NOTHROW(scuff::erase(group1_id));
@@ -168,8 +168,8 @@ auto create_a_bunch_of_devices(scuff::id::sandbox sbox) -> std::vector<scuff::id
 		const auto path   = scuff::get_path(pf);
 		INFO("creating device: ", path, " id: ", ext_id.value, " index: ", i);
 		const auto device = scuff::create_device(sbox, type, ext_id);
-		REQUIRE(device.success);
-		devices.push_back(device.id);
+		REQUIRE(device.has_value());
+		devices.push_back(scuff::device_id(device));
 		i++;
 	}
 	return devices;
@@ -182,8 +182,8 @@ TEST_CASE("studio.kx.distrho.MaGigaverb" * doctest::skip(!test::external_plugins
 	const auto plugin = scuff::find({ext_id});
 	for (int i = 0; i < 10; i++) {
 		const auto device = scuff::create_device(sbox.id(), scuff::plugin_type::clap, ext_id);
-		REQUIRE(device.success);
-		const auto managed = scuff::managed_device{device.id};
+		REQUIRE(device.has_value());
+		const auto managed = scuff::managed_device{scuff::device_id(device)};
 	}
 }
 
@@ -194,7 +194,7 @@ TEST_CASE("com.FabFilter.preset-discovery.Saturn.2" * doctest::skip(!test::exter
 	const auto ext_id = scuff::ext::id::plugin{"com.FabFilter.preset-discovery.Saturn.2"};
 	const auto plugin = scuff::find({ext_id});
 	const auto device = scuff::create_device(sbox.id(), scuff::plugin_type::clap, ext_id);
-	REQUIRE(device.success);
+	REQUIRE(device.has_value());
 }
 
 TEST_CASE("lifetimes (external plugins)" * doctest::skip(!test::external_plugins_enabled())) {
@@ -207,15 +207,15 @@ TEST_CASE("lifetimes (external plugins)" * doctest::skip(!test::external_plugins
 	CHECK_NOTHROW(scuff::erase(group1));
 	CHECK_NOTHROW(sbox2 = scuff::create_sandbox(group1, sbox_exe_path_.string()));
 	CHECK_NOTHROW(device1 = scuff::create_device(sbox1, scuff::plugin_type::clap, {"studio.kx.distrho.MaGigaverb"}));
-	REQUIRE      (device1.success);
+	REQUIRE      (device1.has_value());
 	CHECK_NOTHROW(scuff::erase(sbox1));
 	CHECK_NOTHROW(device2 = scuff::create_device(sbox1, scuff::plugin_type::clap, {"studio.kx.distrho.MaGigaverb"}));
-	REQUIRE      (device2.success);
-	CHECK_NOTHROW(scuff::erase(device1.id));
-	CHECK_NOTHROW(scuff::erase(device2.id));
+	REQUIRE      (device2.has_value());
+	CHECK_NOTHROW(scuff::erase(scuff::device_id(device1)));
+	CHECK_NOTHROW(scuff::erase(scuff::device_id(device2)));
 	CHECK_THROWS (device3 = scuff::create_device(sbox1, scuff::plugin_type::clap, {"studio.kx.distrho.MaGigaverb"}));
 	CHECK_NOTHROW(scuff::erase(sbox2));
-	CHECK_THROWS (scuff::erase(device3.id));
+	CHECK_THROWS (scuff::erase(scuff::device_id(device3)));
 	CHECK_THROWS (device4 = scuff::create_device(sbox1, scuff::plugin_type::clap, {"studio.kx.distrho.MaGigaverb"}));
 	CHECK_THROWS (sbox1 = scuff::create_sandbox(group1, sbox_exe_path_.string()));
 }
@@ -231,20 +231,20 @@ TEST_CASE("single-sandbox rack connections (external plugins)" * doctest::skip(!
 	CHECK_NOTHROW(device2 = scuff::create_device(sbox1, scuff::plugin_type::clap, {"studio.kx.distrho.MaGigaverb"}));
 	CHECK_NOTHROW(device3 = scuff::create_device(sbox1, scuff::plugin_type::clap, {"studio.kx.distrho.MaGigaverb"}));
 	CHECK_NOTHROW(device4 = scuff::create_device(sbox1, scuff::plugin_type::clap, {"studio.kx.distrho.MaGigaverb"}));
-	REQUIRE      (device1.success);
-	REQUIRE      (device2.success);
-	REQUIRE      (device3.success);
-	REQUIRE      (device4.success);
-	CHECK_NOTHROW(scuff::connect(device1.id, 0, device2.id, 0));
-	CHECK_NOTHROW(scuff::connect(device2.id, 0, device3.id, 0));
-	CHECK_NOTHROW(scuff::connect(device3.id, 0, device4.id, 0));
+	REQUIRE      (device1.has_value());
+	REQUIRE      (device2.has_value());
+	REQUIRE      (device3.has_value());
+	REQUIRE      (device4.has_value());
+	CHECK_NOTHROW(scuff::connect(scuff::device_id(device1), 0, scuff::device_id(device2), 0));
+	CHECK_NOTHROW(scuff::connect(scuff::device_id(device2), 0, scuff::device_id(device3), 0));
+	CHECK_NOTHROW(scuff::connect(scuff::device_id(device3), 0, scuff::device_id(device4), 0));
 	scuff::group_process gp;
 	scuff::audio_input in;
 	scuff::audio_output out;
-	in.dev_id      = device1.id;
+	in.dev_id      = scuff::device_id(device1);
 	in.port_index  = 0;
 	in.write_to    = [](float* floats) { for (int i = 0; i < scuff::DEFAULT_VECTOR_SIZE * scuff::DEFAULT_CHANNEL_COUNT; i++) { floats[i] = 0.0f; } };
-	out.dev_id     = device4.id;
+	out.dev_id     = scuff::device_id(device4);
 	out.port_index = 0;
 	out.read_from  = [](const float* floats) {};
 	gp.group = group1;
@@ -255,18 +255,18 @@ TEST_CASE("single-sandbox rack connections (external plugins)" * doctest::skip(!
 	gp.output_events.push = [](const scuff::output_event&) {};
 	CHECK_NOTHROW(scuff::audio_process(gp));
 	// Move the last device to the front ...
-	CHECK_NOTHROW(scuff::disconnect(device3.id, 0, device4.id, 0));
+	CHECK_NOTHROW(scuff::disconnect(scuff::device_id(device3), 0, scuff::device_id(device4), 0));
 	// Keep processing audio while the devices are being rewired ...
 	CHECK_NOTHROW(scuff::audio_process(gp));
-	CHECK_NOTHROW(scuff::connect(device4.id, 0, device1.id, 0));
+	CHECK_NOTHROW(scuff::connect(scuff::device_id(device4), 0, scuff::device_id(device1), 0));
 	CHECK_NOTHROW(scuff::audio_process(gp));
-	gp.audio_inputs[0].dev_id = device4.id;
-	gp.audio_outputs[0].dev_id = device3.id;
+	gp.audio_inputs[0].dev_id = scuff::device_id(device4);
+	gp.audio_outputs[0].dev_id = scuff::device_id(device3);
 	CHECK_NOTHROW(scuff::audio_process(gp));
-	CHECK_NOTHROW(scuff::erase(device1.id));
-	CHECK_NOTHROW(scuff::erase(device2.id));
-	CHECK_NOTHROW(scuff::erase(device3.id));
-	CHECK_NOTHROW(scuff::erase(device4.id));
+	CHECK_NOTHROW(scuff::erase(scuff::device_id(device1)));
+	CHECK_NOTHROW(scuff::erase(scuff::device_id(device2)));
+	CHECK_NOTHROW(scuff::erase(scuff::device_id(device3)));
+	CHECK_NOTHROW(scuff::erase(scuff::device_id(device4)));
 	CHECK_NOTHROW(scuff::erase(sbox1));
 	CHECK_NOTHROW(scuff::erase(group1));
 

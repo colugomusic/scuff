@@ -22,8 +22,8 @@ struct rig {
 [[nodiscard]]
 auto make_device(scuff::id::sandbox sbox, const char* ext_id = test::GAIN_PLUGIN) -> scuff::id::device {
 	const auto result = scuff::create_device(sbox, scuff::plugin_type::clap, scuff::ext::id::plugin{ext_id});
-	REQUIRE(result.success);
-	return result.id;
+	REQUIRE(result.has_value());
+	return scuff::device_id(result);
 }
 
 [[nodiscard]]
@@ -94,7 +94,7 @@ TEST_CASE("several devices created at once") {
 	// Every callback is called, once, with the device it is about.
 	CHECK(results.size() == size_t(count));
 	std::set<int64_t> from_callbacks;
-	for (const auto& r : results) { CHECK(r.success); from_callbacks.insert(r.id.value); }
+	for (const auto& r : results) { CHECK(r.has_value()); from_callbacks.insert(scuff::device_id(r).value); }
 	std::set<int64_t> expected;
 	for (const auto id : ids) { expected.insert(id.value); }
 	CHECK(from_callbacks == expected);
@@ -110,13 +110,13 @@ TEST_CASE("several requests in flight at once") {
 	std::atomic<int> values = 0, texts = 0, saves = 0, loads = 0;
 	const auto count = 20;
 	for (int i = 0; i < count; i++) {
-		scuff::get_value_async(dev.id(), {0}, [&](double v) { if (v == doctest::Approx(1.0)) { values++; } });
-		scuff::get_value_text_async(dev.id(), {0}, 0.5 + i, [&, i](std::string_view t) { texts++; });
-		scuff::save_async(dev.id(), [&](const scuff::bytes& b) { if (!b.empty()) { saves++; } });
+		scuff::get_value_async(dev.id(), {0}, [&](scuff::request_result<double> v) { if (v && *v == doctest::Approx(1.0)) { values++; } });
+		scuff::get_value_text_async(dev.id(), {0}, 0.5 + i, [&, i](scuff::request_result<std::string_view> t) { if (t) { texts++; } });
+		scuff::save_async(dev.id(), [&](const scuff::request_result<scuff::bytes>& b) { if (b && !b->empty()) { saves++; } });
 	}
 	const auto state = scuff::save(dev.id());
 	for (int i = 0; i < count; i++) {
-		scuff::load_async(dev.id(), state, [&](scuff::load_device_result r) { if (r.success) { loads++; } });
+		scuff::load_async(dev.id(), state, [&](scuff::load_device_result r) { if (r.has_value()) { loads++; } });
 	}
 	REQUIRE(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return values == count && texts == count && saves == count && loads == count; }));
 }
@@ -126,7 +126,7 @@ TEST_CASE("a sandbox can be erased while requests to it are in flight") {
 	const auto sbox = rig.add_sandbox();
 	const auto dev  = make_device(sbox);
 	for (int i = 0; i < 10; i++) {
-		scuff::save_async(dev, [](const scuff::bytes&) {});
+		scuff::save_async(dev, [](const scuff::request_result<scuff::bytes>&) {});
 	}
 	CHECK_NOTHROW(scuff::erase(dev));
 	CHECK(scuff::get_devices(sbox).empty());
@@ -229,8 +229,8 @@ TEST_CASE("the model isn't corrupted by threads which use the api at the same ti
 			try {
 				for (int i = 0; i < 5; i++) {
 					const auto result = scuff::create_device(sbox, scuff::plugin_type::clap, {test::GAIN_PLUGIN});
-					if (!result.success) { failures++; }
-					scuff::erase(result.id);
+					if (!result.has_value()) { failures++; }
+					scuff::erase(scuff::device_id(result));
 				}
 			}
 			catch (...) { failures++; }

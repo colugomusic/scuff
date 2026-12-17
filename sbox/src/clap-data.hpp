@@ -81,13 +81,11 @@ struct device_flags {
 struct device_atomic_flags {
 	enum e {
 		processing           = 1 << 0,
-		schedule_active      = 1 << 1,
-		schedule_callback    = 1 << 2,
-		schedule_erase       = 1 << 3,
-		schedule_restart     = 1 << 4,
-		schedule_param_flush = 1 << 5,
-		schedule_process     = 1 << 6,
-		schedule_panic       = 1 << 7,
+		schedule_callback    = 1 << 1,
+		schedule_restart     = 1 << 2,
+		schedule_param_flush = 1 << 3,
+		schedule_process     = 1 << 4,
+		schedule_panic       = 1 << 5,
 	};
 	std::atomic<int> value = 0;
 };

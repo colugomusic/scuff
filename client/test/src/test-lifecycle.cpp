@@ -24,8 +24,8 @@ struct rig {
 [[nodiscard]]
 auto make_device(scuff::id::sandbox sbox, const char* ext_id = test::GAIN_PLUGIN) -> scuff::id::device {
 	const auto result = scuff::create_device(sbox, scuff::plugin_type::clap, scuff::ext::id::plugin{ext_id});
-	REQUIRE(result.success);
-	return result.id;
+	REQUIRE(result.has_value());
+	return scuff::device_id(result);
 }
 
 auto set_gain(test::host* host, scuff::id::device dev, double gain) -> void {
@@ -266,7 +266,7 @@ TEST_CASE("parameter values") {
 	rig rig;
 	const auto sbox = rig.add_sandbox();
 	const auto dev  = scuff::managed_device{make_device(sbox)};
-	CHECK(scuff::get_param_count(dev.id()) == 2);
+	CHECK(scuff::get_param_count(dev.id()) == 3);
 	CHECK(scuff::get_value(dev.id(), {0}) == doctest::Approx(1.0));
 	CHECK(scuff::find(dev.id(), scuff::ext::id::param{0}).value == 0);
 }
@@ -303,8 +303,8 @@ TEST_CASE("duplicate a device") {
 	set_gain(&host, src.id(), 0.5);
 	REQUIRE(settles_at(&host, src.id(), 0.5f));
 	const auto result = scuff::duplicate(src.id(), sbox2);
-	REQUIRE(result.success);
-	const auto dst = scuff::managed_device{result.id};
+	REQUIRE(result.has_value());
+	const auto dst = scuff::managed_device{scuff::device_id(result)};
 	// The copy has the same state. (The load which follows the creation has no callback of its own.)
 	REQUIRE(test::wait_until([&] { return std::abs(scuff::get_value(dst.id(), {0}) - 0.5) < 1e-9; }));
 }
@@ -314,21 +314,21 @@ TEST_CASE("erasing a device removes it from its sandbox") {
 	const auto sbox = rig.add_sandbox();
 	auto a = scuff::create_device(sbox, scuff::plugin_type::clap, {test::GAIN_PLUGIN});
 	auto b = scuff::create_device(sbox, scuff::plugin_type::clap, {test::GAIN_PLUGIN});
-	REQUIRE(a.success);
-	REQUIRE(b.success);
+	REQUIRE(a.has_value());
+	REQUIRE(b.has_value());
 	CHECK(scuff::get_devices(sbox).size() == 2);
-	REQUIRE_NOTHROW(scuff::connect(a.id, 0, b.id, 0));
-	REQUIRE_NOTHROW(scuff::erase(a.id));
+	REQUIRE_NOTHROW(scuff::connect(scuff::device_id(a), 0, scuff::device_id(b), 0));
+	REQUIRE_NOTHROW(scuff::erase(scuff::device_id(a)));
 	CHECK(scuff::get_devices(sbox).size() == 1);
-	CHECK_THROWS(scuff::get_port_info(a.id));
+	CHECK_THROWS(scuff::get_port_info(scuff::device_id(a)));
 	// The sandbox is fine, and the remaining device still works.
 	test::host host{rig.group.id()};
-	host.add(b.id, 1.0f);
+	host.add(scuff::device_id(b), 1.0f);
 	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
-	set_gain(&host, b.id, 0.5);
-	REQUIRE(settles_at(&host, b.id, 0.5f));
+	set_gain(&host, scuff::device_id(b), 0.5);
+	REQUIRE(settles_at(&host, scuff::device_id(b), 0.5f));
 	CHECK(scuff::is_running(sbox));
-	REQUIRE_NOTHROW(scuff::erase(b.id));
+	REQUIRE_NOTHROW(scuff::erase(scuff::device_id(b)));
 }
 
 TEST_CASE("managed handles don't throw when the thing they refer to is already gone") {
@@ -336,13 +336,13 @@ TEST_CASE("managed handles don't throw when the thing they refer to is already g
 	const auto group = scuff::create_group(nullptr);
 	const auto sbox  = scuff::create_sandbox(group, test::sbox_exe_path());
 	const auto dev   = scuff::create_device(sbox, scuff::plugin_type::clap, {test::GAIN_PLUGIN});
-	REQUIRE(dev.success);
+	REQUIRE(dev.has_value());
 	{
 		scuff::managed_group g{group};
 		scuff::managed_sandbox s{sbox};
-		scuff::managed_device d{dev.id};
+		scuff::managed_device d{scuff::device_id(dev)};
 		// Erase them out from under the handles. If the destructors threw, they would terminate the program.
-		scuff::erase(dev.id);
+		scuff::erase(scuff::device_id(dev));
 		scuff::erase(sbox);
 		scuff::erase(group);
 	}
@@ -374,7 +374,7 @@ TEST_CASE("a sandbox can be restarted with several devices") {
 	std::ignore = scuff::save(devices[1].id());
 	int late_created = 0;
 	auto ui = test::make_group_ui();
-	ui.on_device_late_create = [&](scuff::create_device_result r) { if (r.success) { late_created++; } };
+	ui.on_device_late_create = [&](scuff::create_device_result r) { if (r.has_value()) { late_created++; } };
 	scuff::panic();
 	REQUIRE_NOTHROW(scuff::restart(sbox, test::sbox_exe_path()));
 	const auto deadline = test::clock::now() + std::chrono::seconds(20);
@@ -409,7 +409,7 @@ TEST_CASE("a sandbox which has crashed can be restarted") {
 	}
 	bool restored = false;
 	auto ui = test::make_group_ui();
-	ui.on_device_late_create = [&](scuff::create_device_result r) { restored = r.success; };
+	ui.on_device_late_create = [&](scuff::create_device_result r) { restored = r.has_value(); };
 	REQUIRE_NOTHROW(scuff::restart(sbox, test::sbox_exe_path()));
 	REQUIRE(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return restored; }, std::chrono::seconds(20)));
 	REQUIRE(settles_at(&host, dev.id(), 0.5f));
@@ -434,13 +434,14 @@ TEST_CASE("a plugin which isn't known yet") {
 	rig rig;
 	const auto sbox = rig.add_sandbox();
 	const auto dev = scuff::create_device(sbox, scuff::plugin_type::clap, {"no.such.plugin"});
-	CHECK(!dev.success);
-	CHECK(!scuff::was_created_successfully(dev.id));
-	CHECK(std::string{scuff::get_error(dev.id)} == "Plugin not found.");
+	REQUIRE(!dev.has_value());
+	CHECK(dev.error().error == scuff::request_error::plugin_not_found);
+	CHECK(!scuff::was_created_successfully(scuff::device_id(dev)));
+	CHECK(std::string{scuff::get_error(scuff::device_id(dev))} == "Plugin not found.");
 	// Restarting a sandbox with a device like that can't restore it, but it doesn't make the restart fail.
 	CHECK_NOTHROW(scuff::restart(sbox, test::sbox_exe_path()));
 	CHECK(scuff::is_running(sbox));
-	scuff::erase(dev.id);
+	scuff::erase(scuff::device_id(dev));
 }
 
 TEST_CASE("calls that don't have a device") {
@@ -512,14 +513,14 @@ TEST_CASE("a plugin which is found after a device asked for it is created late")
 	// Ask for a plugin which exists but pretend we haven't scanned for it by using the id of a plugin which doesn't exist yet.
 	// (We can't hide the test plugin, so this only checks that nothing bad happens to a device whose plugin never turns up.)
 	const auto dev = scuff::create_device(sbox, scuff::plugin_type::clap, {"never.found"});
-	CHECK(!dev.success);
+	CHECK(!dev.has_value());
 	bool complete = false;
 	auto ui = test::make_general_ui();
 	ui.on_scan_complete = [&complete] { complete = true; };
 	REQUIRE_NOTHROW(scuff::scan(test::scan_exe_path(), {scuff::scan_flags::retry_failed_devices}));
 	REQUIRE(test::wait_until([&] { scuff::ui_update(ui); return complete; }, std::chrono::seconds(60)));
-	CHECK(!scuff::was_created_successfully(dev.id));
-	scuff::erase(dev.id);
+	CHECK(!scuff::was_created_successfully(scuff::device_id(dev)));
+	scuff::erase(scuff::device_id(dev));
 }
 
 TEST_CASE("the host is told when a sandbox has started") {

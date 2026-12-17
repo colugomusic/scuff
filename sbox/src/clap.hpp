@@ -19,7 +19,7 @@ auto make_client_param_info(const sbox::device& dev) -> std::vector<client_param
 
 namespace scuff::sbox::gui {
 
-static auto hide(ez::main_t, sbox::app* app, sbox::device dev) -> void;
+static auto hide(ez::main_t, sbox::app* app, scuff::id::device dev_id) -> void;
 static auto show(ez::main_t, sbox::app* app, scuff::id::device dev_id, edwin::fn::on_window_closed on_closed) -> void;
 
 } // namespace scuff::sbox::gui
@@ -94,15 +94,29 @@ auto is_scheduled_to_process(ez::safe_t, const device& device) -> bool {
 	return is_flag_set(device.service.data->atomic_flags, device_atomic_flags::schedule_process);
 }
 
+// The message queue has one producer, and plugins call into the host from any thread, so producers take turns.
+struct msg_q_lock {
+	explicit msg_q_lock(clap::device_service_data* data) : data_{data} {
+		while (data_->msg_q_lock.test_and_set(std::memory_order_acquire)) {
+			// Somebody else is adding a message. It doesn't take long.
+		}
+	}
+	~msg_q_lock() { data_->msg_q_lock.clear(std::memory_order_release); }
+	msg_q_lock(const msg_q_lock&) = delete;
+	msg_q_lock& operator=(const msg_q_lock&) = delete;
+private:
+	clap::device_service_data* data_;
+};
+
 static
 // Can be called from any thread.
 auto send_msg(ez::safe_t, const device& dev, const clap::device_msg::msg& msg) -> void {
 	auto& data = *dev.service.data;
-	while (data.msg_q_lock.test_and_set(std::memory_order_acquire)) {
-		// Somebody else is adding a message. It doesn't take long.
+	auto sent  = false;
+	{
+		const auto lock = msg_q_lock{&data};
+		sent = data.msg_q.try_enqueue(msg);
 	}
-	const auto sent = data.msg_q.try_enqueue(msg);
-	data.msg_q_lock.clear(std::memory_order_release);
 	if (!sent) {
 		fu::debug_log("WARNING: A device message was dropped because the message queue is full.");
 	}
@@ -117,17 +131,31 @@ auto send_msg(ez::safe_t, sbox::app* app, id::device dev_id, const clap::device_
 }
 
 static
+// Can be called from any thread (and is, by plugins), including the audio thread, so it doesn't allocate.
 auto log(ez::safe_t, sbox::app* app, id::device dev_id, clap_log_severity severity, const char* msg) -> void {
-	send_msg(ez::safe, app, dev_id, device_msg::log_begin{severity});
+	const auto m   = app->model.read(ez::rt);
+	const auto dev = m->clap_devices.find(dev_id);
+	if (!dev || !msg) {
+		return;
+	}
+	auto& data = *dev->service.data;
+	// The whole log message goes into the queue in one go, so that the parts of two messages which are logged
+	// at the same time (from different threads) can't be mixed up. If the queue fills up part of the way through,
+	// the receiver sees a message without an end, and drops it.
+	const auto lock = msg_q_lock{&data};
+	if (!data.msg_q.try_enqueue(device_msg::log_begin{severity})) {
+		return;
+	}
 	// Send the message in chunks of 64 characters
 	const auto len        = std::strlen(msg);
 	const auto chunk_size = device_msg::log_text::MAX;
 	for (size_t i = 0; i < len; i += chunk_size) {
 		const auto count = std::min(chunk_size, len - i);
-		const auto chunk = std::string_view{msg + i, count};
-		send_msg(ez::safe, app, dev_id, device_msg::log_text{{chunk.data(), count}});
+		if (!data.msg_q.try_enqueue(device_msg::log_text{{msg + i, count}})) {
+			return;
+		}
 	}
-	send_msg(ez::safe, app, dev_id, device_msg::log_end{});
+	std::ignore = data.msg_q.try_enqueue(device_msg::log_end{});
 }
 
 [[nodiscard]] static
@@ -178,7 +206,7 @@ auto cb_request_param_flush(ez::safe_t, sbox::app* app, id::device dev_id) -> vo
 static
 auto cb_request_process(ez::safe_t, sbox::app* app, id::device dev_id) -> void {
 	if (const auto dev = app->model.read(ez::safe)->clap_devices.find(dev_id)) {
-		dev->service.data->atomic_flags.value.fetch_or(device_atomic_flags::schedule_active | device_atomic_flags::schedule_process);
+		dev->service.data->atomic_flags.value.fetch_or(device_atomic_flags::schedule_process);
 	}
 }
 
@@ -249,8 +277,16 @@ auto cb_state_mark_dirty(ez::main_t, sbox::app* app, id::device dev_id) -> void 
 	}
 }
 
+// The events in the device's shared memory. The buffer is in shared memory so even its size can't be believed.
+[[nodiscard]] static
+auto shm_events_in(const sbox::device& dev) -> std::span<const scuff::event> {
+	const auto& events_in = dev.service->shm.data->events_in;
+	return {events_in.data(), std::min(events_in.size(), events_in.capacity())};
+}
+
 static
-auto convert_input_events(ez::safe_t, const sbox::device& dev, const clap::device& clap_dev) -> void {
+// The sysex events which come out of this point into `source`, which has to last until the plugin is done with them.
+auto convert_input_events(ez::safe_t, const sbox::device& dev, const clap::device& clap_dev, std::span<const scuff::event> source) -> void {
 	// Events come from the host, and from the shared memory, so none of it can be trusted. An event which
 	// doesn't make sense is dropped. It must not be able to take down the audio thread, and with it the sandbox.
 	auto get_cookie = [&dev](idx::param param) -> void* {
@@ -264,11 +300,8 @@ auto convert_input_events(ez::safe_t, const sbox::device& dev, const clap::devic
 	auto fns = scuff::events::clap::scuff_to_clap_conversion_fns{get_cookie, get_id};
 	const auto frames = clap_dev.service.audio ? clap_dev.service.audio->process.frames_count : 1u;
 	scuff::events::clap::event_buffer input_clap_events;
-	auto& events_in = dev.service->shm.data->events_in;
-	// The event buffer is in shared memory so even its size can't be believed.
-	const auto count = std::min(events_in.size(), events_in.capacity());
-	for (size_t i = 0; i < count; i++) {
-		auto event = events_in[i];
+	for (size_t i = 0; i < source.size(); i++) {
+		auto event = source[i];
 		if (input_clap_events.size() >= input_clap_events.max_size()) {
 			break;
 		}
@@ -276,9 +309,9 @@ auto convert_input_events(ez::safe_t, const sbox::device& dev, const clap::devic
 		std::visit([frames](auto& e) { e.header.time = std::min(e.header.time, frames > 0 ? frames - 1 : 0u); }, event);
 		try {
 			auto converted = scuff::events::clap::from_scuff(event, fns);
-			if (const auto sysex = std::get_if<scuff::events::midi_sysex>(&events_in[i])) {
+			if (const auto sysex = std::get_if<scuff::events::midi_sysex>(&source[i])) {
 				// The bytes of a sysex event have to be somewhere which lasts until the plugin has processed it.
-				// The copy we made isn't, but the original in the shared memory is.
+				// The copy we made isn't, but the original is.
 				std::get<clap_event_midi_sysex_t>(converted).buffer = sysex->buffer;
 			}
 			// If a parameter is changing, mark the device state as dirty
@@ -296,7 +329,15 @@ auto convert_input_events(ez::safe_t, const sbox::device& dev, const clap::devic
 		return scuff::events::clap::to_header(lhs).time < scuff::events::clap::to_header(rhs).time;
 	});
 	clap_dev.service.data->input_event_buffer = std::move(input_clap_events);
-	events_in.clear();
+}
+
+static
+// Audio thread only. Converts the events which the client left in the shared memory, and empties it.
+auto convert_shm_input_events(ez::audio_t, const sbox::device& dev, const clap::device& clap_dev) -> void {
+	convert_input_events(ez::safe, dev, clap_dev, shm_events_in(dev));
+	// This only resets the size, the bytes which converted sysex events point to are still there until the client
+	// writes new events, which it doesn't do until this cycle is over.
+	dev.service->shm.data->events_in.clear();
 }
 
 static
@@ -334,19 +375,26 @@ auto convert_output_events(ez::safe_t, const sbox::device& dev, const clap::devi
 }
 
 static
-// Could be called from main thread or audio thread, but
-// never both simultaneously, for the same device.
-auto flush_device_events(ez::safe_t, const sbox::device& dev, const clap::device& clap_dev) -> void {
+// Could be called from main thread or audio thread, but never both simultaneously, for the same device.
+// (The audio thread, if the device is active. The main thread, if it isn't.)
+auto flush_device_events(ez::safe_t, const sbox::device& dev, const clap::device& clap_dev, std::span<const scuff::event> source) -> void {
 	const auto& input_events  = clap_dev.service.audio->input_events;
 	const auto& output_events = clap_dev.service.audio->output_events;
 	const auto& iface         = clap_dev.iface->plugin;
+	unset_flags(&clap_dev.service.data->atomic_flags, device_atomic_flags::schedule_param_flush);
 	if (!iface.params) {
 		// May not actually be intialized
 		return;
 	}
-	convert_input_events(ez::safe, dev, clap_dev);
+	convert_input_events(ez::safe, dev, clap_dev, source);
 	iface.params->flush(iface.plugin, &input_events, &output_events);
 	convert_output_events(ez::safe, dev, clap_dev);
+}
+
+static
+auto flush_shm_events(ez::audio_t, const sbox::device& dev, const clap::device& clap_dev) -> void {
+	flush_device_events(ez::safe, dev, clap_dev, shm_events_in(dev));
+	dev.service->shm.data->events_in.clear();
 }
 
 [[nodiscard]] static
@@ -381,10 +429,43 @@ auto output_is_quiet(ez::audio_t, const shm::device& shm) -> bool {
 	return true;
 }
 
+[[nodiscard]] static
+auto inputs_are_quiet(ez::audio_t, const shm::device& shm) -> bool {
+	static constexpr auto THRESHOLD = 0.0001f;
+	for (const auto buffer : shm::audio_in(shm)) {
+		for (const auto frame : buffer) {
+			if (std::abs(frame) > THRESHOLD) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+static
+// A device which isn't processing doesn't write to its output buffers. They have to be silenced, otherwise
+// whatever was in them the last time it processed would be heard again on every cycle.
+auto zero_outputs(ez::audio_t, const shm::device& shm) -> void {
+	for (const auto buffer : shm::audio_out(shm)) {
+		std::fill(buffer.begin(), buffer.end(), 0.0f);
+	}
+}
+
+[[nodiscard]] static
+// Calls stop_processing if the plugin is processing. The processing flag is cleared atomically, so if the
+// audio thread and the main thread both try, only one of them calls stop_processing. Returns true if it was this one.
+auto stop_processing(ez::safe_t, const clap::device& dev) -> bool {
+	const auto old_flags = dev.service.data->atomic_flags.value.fetch_and(~int(device_atomic_flags::processing));
+	if (!is_flag_set(uint32_t(old_flags), device_atomic_flags::processing)) {
+		return false;
+	}
+	dev.iface->plugin.plugin->stop_processing(dev.iface->plugin.plugin);
+	return true;
+}
+
 static
 auto go_to_sleep(ez::audio_t, const clap::device& dev) -> void {
-	dev.iface->plugin.plugin->stop_processing(dev.iface->plugin.plugin);
-	unset_flags(&dev.service.data->atomic_flags, device_atomic_flags::processing);
+	std::ignore = stop_processing(ez::safe, dev);
 }
 
 static
@@ -393,16 +474,23 @@ auto handle_audio_process_result(ez::audio_t, const shm::device& shm, const clap
 		case CLAP_PROCESS_CONTINUE: {
 			return;
 		}
+		// TAIL means "keep going until the tail (from the tail extension) is over". The tail extension isn't
+		// supported, so the end of the tail is when the output goes quiet.
+		case CLAP_PROCESS_TAIL:
 		case CLAP_PROCESS_CONTINUE_IF_NOT_QUIET: {
 			if (output_is_quiet(ez::audio, shm)) {
 				go_to_sleep(ez::audio, dev);
 			}
 			return;
 		}
-		default:
-		case CLAP_PROCESS_ERROR:
-		case CLAP_PROCESS_TAIL:
 		case CLAP_PROCESS_SLEEP: {
+			go_to_sleep(ez::audio, dev);
+			return;
+		}
+		default:
+		case CLAP_PROCESS_ERROR: {
+			// Whatever is in the output buffers isn't audio.
+			zero_outputs(ez::audio, shm);
 			go_to_sleep(ez::audio, dev);
 			return;
 		}
@@ -449,9 +537,8 @@ static
 auto process_audio_device(ez::audio_t, const sbox::device& dev, const clap::device& clap_dev) -> void {
 	const auto& iface   = clap_dev.iface->plugin;
 	const auto& process = clap_dev.service.audio->process;
-	auto& flags         = clap_dev.service.data->atomic_flags;
 	auto& audio_buffers = clap_dev.service.audio->buffers;
-	convert_input_events(ez::audio, dev, clap_dev);
+	convert_shm_input_events(ez::audio, dev, clap_dev);
 	copy_wide_inputs(ez::audio, shm::get_config(dev.service->shm), audio_buffers.inputs);
 	const auto status = iface.plugin->process(iface.plugin, &process);
 	copy_wide_outputs(ez::audio, shm::get_config(dev.service->shm), audio_buffers.outputs);
@@ -463,8 +550,7 @@ static
 auto process_event_device(ez::audio_t, const sbox::device& dev, const clap::device& clap_dev) -> void {
 	const auto& iface   = clap_dev.iface->plugin;
 	const auto& process = clap_dev.service.audio->process;
-	auto& flags         = clap_dev.service.data->atomic_flags;
-	convert_input_events(ez::audio, dev, clap_dev);
+	convert_shm_input_events(ez::audio, dev, clap_dev);
 	const auto status   = iface.plugin->process(iface.plugin, &process);
 	handle_event_process_result(ez::audio, clap_dev, status);
 	convert_output_events(ez::audio, dev, clap_dev);
@@ -479,21 +565,39 @@ auto panic(ez::audio_t, const clap::device& device) -> void {
 	unset_flags(&device.service.data->atomic_flags, device_atomic_flags::schedule_panic);
 }
 
+static
+// An inactive plugin's parameters are flushed on the main thread, so its events are handed over to the main thread.
+auto pass_events_to_main(ez::audio_t, const sbox::device& dev) -> void {
+	for (const auto& event : shm_events_in(dev)) {
+		if (!dev.service->input_events_for_main.try_enqueue(event)) {
+			fu::debug_log("WARNING: Dropping events for an inactive device because its queue is full.");
+			break;
+		}
+	}
+	dev.service->shm.data->events_in.clear();
+}
+
 auto process(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void {
 	const auto& clap_dev = app.audio_model->clap_devices.at(dev.id);
 	const auto& iface    = clap_dev.iface->plugin;
 	if (!is_active(ez::audio, clap_dev)) {
+		// It may have been deactivated while it was processing. stop_processing belongs on the audio thread.
+		go_to_sleep(ez::audio, clap_dev);
+		pass_events_to_main(ez::audio, dev);
+		zero_outputs(ez::audio, dev.service->shm);
 		return;
 	}
 	if (is_scheduled_to_panic(ez::audio, clap_dev)) {
 		panic(ez::audio, clap_dev);
 	}
 	if (!is_processing(ez::audio, clap_dev)) {
-		flush_device_events(ez::audio, dev, clap_dev);
-		if (!is_scheduled_to_process(ez::audio, clap_dev)) {
-			return;
+		// It's the host's job to wake up a sleeping plugin when there is something for it to do.
+		if (!shm_events_in(dev).empty() || !inputs_are_quiet(ez::audio, dev.service->shm)) {
+			set_flags(&clap_dev.service.data->atomic_flags, device_atomic_flags::schedule_process);
 		}
-		if (!try_to_wake_up(ez::audio, clap_dev)) {
+		if (!is_scheduled_to_process(ez::audio, clap_dev) || !try_to_wake_up(ez::audio, clap_dev)) {
+			flush_shm_events(ez::audio, dev, clap_dev);
+			zero_outputs(ez::audio, dev.service->shm);
 			return;
 		}
 	}
@@ -503,11 +607,31 @@ auto process(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void
 			return;
 		}
 		else {
-			flush_device_events(ez::audio, dev, clap_dev);
+			flush_shm_events(ez::audio, dev, clap_dev);
+			zero_outputs(ez::audio, dev.service->shm);
 			return;
 		}
 	}
 	process_event_device(ez::audio, dev, clap_dev);
+}
+
+static
+auto stop_processing_inactive(ez::audio_t, const sbox::app& app) -> void {
+	const auto m = app.model.read(ez::rt);
+	for (const auto& dev : m->clap_devices) {
+		if (!is_active(ez::audio, dev)) {
+			std::ignore = stop_processing(ez::safe, dev);
+		}
+	}
+}
+
+static
+// Called by the audio thread just before it stops, so that stop_processing is called on the audio thread.
+auto stop_processing_all(ez::audio_t, const sbox::app& app) -> void {
+	const auto m = app.model.read(ez::rt);
+	for (const auto& dev : m->clap_devices) {
+		std::ignore = stop_processing(ez::safe, dev);
+	}
 }
 
 static
@@ -551,6 +675,24 @@ auto make_audio_buffers(ez::main_t, const shm::device& shm, const audio_port_inf
 	*out = {};
 	make_audio_buffers(ez::main, shm::audio_in(shm), shm::get_config(shm), port_info.inputs, &out->inputs);
 	make_audio_buffers(ez::main, shm::audio_out(shm), shm::get_config(shm), port_info.outputs, &out->outputs);
+}
+
+[[nodiscard]] static
+// The shared memory has room for MAX_AUDIO_PORTS ports in each direction. A plugin with more than that only gets
+// the first MAX_AUDIO_PORTS of them. (A plugin which has too many ports when it is created is refused, see
+// create_device, but a plugin can change its ports later.) Returns false if ports had to be left out.
+auto limit_audio_ports(audio_port_info* info) -> bool {
+	const auto too_many = info->inputs.size() > MAX_AUDIO_PORTS || info->outputs.size() > MAX_AUDIO_PORTS;
+	if (info->inputs.size() > MAX_AUDIO_PORTS)  { info->inputs.resize(MAX_AUDIO_PORTS); }
+	if (info->outputs.size() > MAX_AUDIO_PORTS) { info->outputs.resize(MAX_AUDIO_PORTS); }
+	return !too_many;
+}
+
+static
+// The client, and the audio thread, find out how many audio buffers are in use from the shared memory.
+auto publish_audio_port_counts(ez::main_t, const shm::device& shm, const audio_port_info& info) -> void {
+	shm.data->audio_in_count.store(static_cast<uint32_t>(std::min<size_t>(info.inputs.size(), MAX_AUDIO_PORTS)));
+	shm.data->audio_out_count.store(static_cast<uint32_t>(std::min<size_t>(info.outputs.size(), MAX_AUDIO_PORTS)));
 }
 
 [[nodiscard]] static
@@ -666,15 +808,24 @@ auto init_audio(ez::main_t, clap::device&& clap_dev, const sbox::device& dev) ->
 }
 
 static
-auto init_audio(ez::main_t, sbox::app* app, id::device dev_id) -> void {
-	app->model.update_publish(ez::main, [=](model&& m) {
-		auto dev                         = m.devices.at(dev_id);
-		auto clap_dev                    = m.clap_devices.at(dev_id);
-		clap_dev.service.audio_port_info = retrieve_audio_port_info(ez::main, clap_dev.iface->plugin);
-		clap_dev                         = init_audio(ez::main, std::move(clap_dev), dev);
-		m.clap_devices                   = m.clap_devices.insert(clap_dev);
+// Returns false if the plugin has more ports than there is room for, in which case some were left out.
+auto init_audio(ez::main_t, sbox::app* app, id::device dev_id) -> bool {
+	auto all_ports_fit = true;
+	app->model.update_publish(ez::main, [=, &all_ports_fit](model&& m) {
+		auto dev        = m.devices.at(dev_id);
+		auto clap_dev   = m.clap_devices.at(dev_id);
+		auto port_info  = retrieve_audio_port_info(ez::main, clap_dev.iface->plugin);
+		all_ports_fit   = limit_audio_ports(&port_info);
+		clap_dev.service.audio_port_info = port_info;
+		clap_dev        = init_audio(ez::main, std::move(clap_dev), dev);
+		m.clap_devices  = m.clap_devices.insert(clap_dev);
 		return m;
 	});
+	// After the new buffers are published. While the device is processing with the old buffers, the counts only
+	// matter to the client, which checks every index against them anyway.
+	const auto m = app->model.read(ez::main);
+	publish_audio_port_counts(ez::main, m.devices.at(dev_id).service->shm, *m.clap_devices.at(dev_id).service.audio_port_info);
+	return all_ports_fit;
 }
 
 [[nodiscard]] static
@@ -709,7 +860,9 @@ auto rescan_audio_ports(ez::main_t, sbox::app* app, id::device dev_id, uint32_t 
 			return;
 		}
 	}
-	init_audio(ez::main, app, dev_id);
+	if (!init_audio(ez::main, app, dev_id)) {
+		app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("Device '{}' has more than {} audio ports. Only the first {} are used.", *dev.name, MAX_AUDIO_PORTS, MAX_AUDIO_PORTS)});
+	}
 	fu::debug_log("msg out -> device_port_info");
 	app->msgs_out.lock()->push_back(scuff::msg::out::device_port_info{dev_id.value, make_device_port_info(ez::main, *app, dev_id)});
 }
@@ -759,7 +912,6 @@ auto make_local_param_flags(uint32_t clap_flags) -> uint32_t {
 	if (is_flag_set(clap_flags, CLAP_PARAM_IS_MODULATABLE_PER_PORT))    { out |= scuff::param_is_modulatable_per_port; }
 	if (is_flag_set(clap_flags, CLAP_PARAM_IS_PERIODIC))                { out |= scuff::param_is_periodic; }
 	if (is_flag_set(clap_flags, CLAP_PARAM_IS_READONLY))                { out |= scuff::param_is_readonly; }
-	if (is_flag_set(clap_flags, CLAP_PARAM_IS_PERIODIC))                { out |= scuff::param_is_periodic; }
 	if (is_flag_set(clap_flags, CLAP_PARAM_IS_STEPPED))                 { out |= scuff::param_is_stepped; }
 	if (is_flag_set(clap_flags, CLAP_PARAM_REQUIRES_PROCESS))           { out |= scuff::param_requires_process; }
 	return out;
@@ -787,14 +939,14 @@ static
 auto process_msg_(ez::main_t, sbox::app* app, const device& clap_dev, const clap::device_msg::gui_closed& msg) -> void {
 	fu::debug_log("clap::device_msg::gui_closed");
 	if (msg.destroyed) {
-		gui::hide(ez::main, app, app->model.read(ez::main).devices.at(clap_dev.id));
+		// The host has to acknowledge this by destroying the GUI, which hide does.
+		gui::hide(ez::main, app, clap_dev.id);
 	}
 }
 
 static
 auto process_msg_(ez::main_t, sbox::app* app, const device& clap_dev, const clap::device_msg::gui_request_hide& msg) -> void {
-	const auto& dev = app->model.read(ez::main).devices.at(clap_dev.id);
-	gui::hide(ez::main, app, dev);
+	gui::hide(ez::main, app, clap_dev.id);
 }
 
 static
@@ -816,12 +968,18 @@ auto process_msg_(ez::main_t, sbox::app* app, const device& dev, const clap::dev
 
 static
 auto process_msg_(ez::main_t, sbox::app* app, const device& dev, const clap::device_msg::log_begin& msg) -> void {
+	// If there was a message in progress then it never got to the end, because the queue was full. It's dropped.
 	dev.service.data->log_collector.severity = msg.severity;
 	dev.service.data->log_collector.chunks.clear();
 }
 
 static
 auto process_msg_(ez::main_t, sbox::app* app, const device& dev, const clap::device_msg::log_end& msg) -> void {
+	if (!dev.service.data->log_collector.severity) {
+		// The beginning of this message was dropped because the queue was full.
+		dev.service.data->log_collector.chunks.clear();
+		return;
+	}
 	std::string text;
 	for (const auto& chunk : dev.service.data->log_collector.chunks) {
 		text.append(chunk.c_str());
@@ -854,6 +1012,10 @@ auto process_msg_(ez::main_t, sbox::app* app, const device& dev, const clap::dev
 
 static
 auto process_msg_(ez::main_t, sbox::app* app, const device& dev, const clap::device_msg::log_text& msg) -> void {
+	if (!dev.service.data->log_collector.severity) {
+		// Part of a message whose beginning was dropped.
+		return;
+	}
 	dev.service.data->log_collector.chunks.push_back(msg.text);
 }
 
@@ -886,6 +1048,35 @@ auto process_msg(ez::main_t, sbox::app* app, const device& dev, const clap::devi
 static auto deactivate(ez::main_t, sbox::app* app, id::device dev_id) -> void;
 
 static
+// An inactive plugin's parameters are flushed on the main thread. Its events come from:
+// - the audio thread (input_events_for_main), which takes them from the shared memory while it's running.
+// - messages from the client (input_events_from_main) and the shared memory itself, but only while the audio thread
+//   isn't running. While it is, it's the only thing which takes from those, and it passes them on (see pass_events_to_main.)
+auto flush_inactive_device_events(ez::main_t, const sbox::app& app, const sbox::device& dev, const clap::device& clap_dev) -> void {
+	scuff::event_buffer events;
+	scuff::event event;
+	const auto audio_running = app.audio_thread.joinable();
+	if (!audio_running) {
+		// The client doesn't write to the shared memory of a sandbox which isn't processing audio.
+		auto& events_in = dev.service->shm.data->events_in;
+		for (const auto& e : shm_events_in(dev)) {
+			if (events.size() < events.capacity()) { events.push_back(e); }
+		}
+		events_in.clear();
+	}
+	while (events.size() < events.capacity() && dev.service->input_events_for_main.try_dequeue(event)) {
+		events.push_back(event);
+	}
+	while (!audio_running && events.size() < events.capacity() && dev.service->input_events_from_main.try_dequeue(event)) {
+		events.push_back(event);
+	}
+	if (events.empty() && !is_flag_set(clap_dev.service.data->atomic_flags, device_atomic_flags::schedule_param_flush)) {
+		return;
+	}
+	flush_device_events(ez::safe, dev, clap_dev, {events.data(), events.size()});
+}
+
+static
 auto update(ez::main_t, sbox::app* app) -> void {
 	const auto m = app->model.read(ez::main);
 	for (const auto& dev : m.clap_devices) {
@@ -911,14 +1102,7 @@ auto update(ez::main_t, sbox::app* app) -> void {
 			}
 		}
 		if (!is_active(ez::main, dev)) {
-			// Nothing else is going to take the events from the client while the device isn't active.
-			const auto& sbox_dev = m.devices.at(dev.id);
-			auto& events_in      = sbox_dev.service->shm.data->events_in;
-			scuff::event event;
-			while (events_in.size() < events_in.max_size() && sbox_dev.service->input_events_from_main.try_dequeue(event)) {
-				events_in.push_back(event);
-			}
-			flush_device_events(ez::main, sbox_dev, dev);
+			flush_inactive_device_events(ez::main, *app, m.devices.at(dev.id), dev);
 		}
 	}
 }
@@ -1031,7 +1215,7 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	// THREAD CHECK _____________________________________________________________
 	host_data->iface.thread_check.is_audio_thread = [](const clap_host* host) -> bool {
 		const auto& hd = get_host_data(host);
-		return hd.app->main_thread_id != std::this_thread::get_id();
+		return hd.app->audio_thread_id.load() == std::this_thread::get_id();
 	};
 	host_data->iface.thread_check.is_main_thread = [](const clap_host* host) -> bool {
 		const auto& hd = get_host_data(host);
@@ -1080,9 +1264,34 @@ auto make_ext_data(ez::main_t, sbox::app* app, id::device id) -> std::shared_ptr
 }
 
 [[nodiscard]] static
-auto make_shm_device(ez::main_t, std::string_view sbox_shmid, id::device dev_id, sbox::mode mode, const audio_config& config) -> shm::device {
-	const auto remove_when_done = mode != sbox::mode::sandbox;
-	return shm::open_or_create_device(shm::make_device_id(sbox_shmid, dev_id), remove_when_done, config);
+// The shared memory is removed when it is no longer used, unless the device is created successfully in sandbox mode.
+// Then it belongs to the client, which removes it when it's done with it. (Until the client hears that the device
+// was created it doesn't know that the shared memory exists, so if creation fails then nobody else would remove it.)
+auto make_shm_device(ez::main_t, std::string_view sbox_shmid, id::device dev_id, const audio_config& config) -> shm::device {
+	return shm::open_or_create_device(shm::make_device_id(sbox_shmid, dev_id), true, config);
+}
+
+[[nodiscard]] static
+auto acquire_entry(ez::main_t, sbox::app* app, const clap_plugin_entry_t* entry, const std::string& plugfile_path) -> bool {
+	auto& refs = app->clap_entry_refs[entry];
+	if (refs == 0 && !entry->init(plugfile_path.c_str())) {
+		app->clap_entry_refs.erase(entry);
+		return false;
+	}
+	refs++;
+	return true;
+}
+
+static
+auto release_entry(ez::main_t, sbox::app* app, const clap_plugin_entry_t* entry) -> void {
+	const auto pos = app->clap_entry_refs.find(entry);
+	if (pos == app->clap_entry_refs.end()) {
+		return;
+	}
+	if (--pos->second == 0) {
+		app->clap_entry_refs.erase(pos);
+		entry->deinit();
+	}
 }
 
 static
@@ -1094,11 +1303,12 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, std::string_vi
 	if (!entry) {
 		throw std::runtime_error("Couldn't resolve clap_entry");
 	}
-	if (!entry->init(plugfile_path.c_str())) {
+	// The entry is initialized once, however many devices use it. (Before CLAP 1.2 calling init more than once wasn't allowed.)
+	if (!acquire_entry(ez::main, app, entry, plugfile_path)) {
 		throw std::runtime_error("clap_plugin_entry.init failed");
 	}
-	// Anything that goes wrong from here has to undo clap_plugin_entry.init.
-	struct entry_guard { const clap_plugin_entry_t* entry; bool armed = true; ~entry_guard() { if (armed) { entry->deinit(); } } } entry_guard{entry};
+	// Anything that goes wrong from here has to let go of the entry.
+	struct entry_guard { sbox::app* app; const clap_plugin_entry_t* entry; bool armed = true; ~entry_guard() { if (armed) { release_entry(ez::main, app, entry); } } } entry_guard{app, entry};
 	const auto factory = reinterpret_cast<const clap_plugin_factory_t*>(entry->get_factory(CLAP_PLUGIN_FACTORY_ID));
 	if (!factory) {
 		throw std::runtime_error("clap_plugin_entry.get_factory failed");
@@ -1107,7 +1317,11 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, std::string_vi
 		if (factory->get_plugin_count(factory) < 1) {
 			throw std::runtime_error("plugfile has no plugins");
 		}
-		plugin_id = factory->get_plugin_descriptor(factory, 0)->id;
+		const auto desc = factory->get_plugin_descriptor(factory, 0);
+		if (!desc || !desc->id) {
+			throw std::runtime_error("clap_plugin_factory.get_plugin_descriptor failed");
+		}
+		plugin_id = desc->id;
 	}
 	auto ext_data = make_ext_data(ez::main, app, dev_id);
 	make_host_for_instance(ez::main, &ext_data->host_data);
@@ -1127,15 +1341,14 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, std::string_vi
 	auto clap_dev                    = clap::device{};
 	dev.id                           = dev_id;
 	dev.type                         = plugin_type::clap;
-	dev.service->shm = make_shm_device(ez::main, app->shm_sbox.seg.id, dev_id, app->mode, get_audio_config(*app));
+	dev.service->shm = make_shm_device(ez::main, app->shm_sbox.seg.id, dev_id, get_audio_config(*app));
 	clap_dev.service.audio_port_info = retrieve_audio_port_info(ez::main, iface.plugin);
 	const auto audio_in_count    = clap_dev.service.audio_port_info->inputs.size();
 	const auto audio_out_count   = clap_dev.service.audio_port_info->outputs.size();
 	if (audio_in_count > MAX_AUDIO_PORTS || audio_out_count > MAX_AUDIO_PORTS) {
 		throw std::runtime_error("The plugin has too many audio ports.");
 	}
-	dev.service->shm.data->audio_in_count.store(static_cast<uint32_t>(audio_in_count));
-	dev.service->shm.data->audio_out_count.store(static_cast<uint32_t>(audio_out_count));
+	publish_audio_port_counts(ez::main, dev.service->shm, *clap_dev.service.audio_port_info);
 	clap_dev.id           = dev_id;
 	clap_dev.entry        = entry;
 	clap_dev.iface        = std::move(iface);
@@ -1155,6 +1368,10 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, std::string_vi
 	// The device owns the plugin and the entry now. (They're let go of in clap::destroy.)
 	plugin_guard.armed = false;
 	entry_guard.armed  = false;
+	// The client takes over the shared memory when it hears that the device was created (see make_shm_device.)
+	if (app->mode == sbox::mode::sandbox) {
+		dev.service->shm.seg.remove_when_done = false;
+	}
 }
 
 [[nodiscard]] static
@@ -1226,6 +1443,24 @@ auto save(ez::main_t, sbox::app* app, id::device dev_id) -> std::vector<std::byt
 	return {};
 }
 
+static
+// Gets the audio thread to call stop_processing on every device which isn't active, and waits for it to be done.
+auto request_stop_processing_on_audio_thread(ez::main_t, sbox::app* app) -> void {
+	if (!app->audio_thread.joinable()) {
+		// The audio thread calls stop_processing on everything when it stops.
+		return;
+	}
+	const auto request = app->stop_processing_requests.fetch_add(1, std::memory_order_acq_rel) + 1;
+	app->sandbox_signaler.local->work_begin.set();
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+	while (app->stop_processing_done.load(std::memory_order_acquire) < request) {
+		if (std::chrono::steady_clock::now() > deadline) {
+			return;
+		}
+		std::this_thread::sleep_for(std::chrono::microseconds{100});
+	}
+}
+
 [[nodiscard]] static
 auto activate(ez::main_t, sbox::app* app, id::device dev_id, double sr) -> bool {
 	const auto m              = app->model.read(ez::main);
@@ -1237,12 +1472,9 @@ auto activate(ez::main_t, sbox::app* app, id::device dev_id, double sr) -> bool 
 		return true;
 	}
 	if (already_active) {
-		// Changing the sample rate of a plugin which is running. Make sure the audio thread isn't in it.
-		if (is_flag_set(clap_dev.service.data->atomic_flags, device_atomic_flags::processing)) {
-			clap_dev.iface->plugin.plugin->stop_processing(clap_dev.iface->plugin.plugin);
-			unset_flags(&clap_dev.service.data->atomic_flags, device_atomic_flags::processing);
-		}
-		clap_dev.iface->plugin.plugin->deactivate(clap_dev.iface->plugin.plugin);
+		// Changing the sample rate of a plugin which is running. It has to be deactivated properly first,
+		// which means getting the audio thread out of it, which is what deactivate does.
+		deactivate(ez::main, app, dev_id);
 	}
 	auto result = clap_dev.iface->plugin.plugin->activate(clap_dev.iface->plugin.plugin, sr, shm::get_config(dev.service->shm).vector_size, shm::get_config(dev.service->shm).vector_size);
 	if (!result) {
@@ -1279,14 +1511,19 @@ auto deactivate(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 		return m;
 	});
 	// The audio thread doesn't process inactive devices, but it might be in the middle of processing this one.
+	// When the audio thread sees that the device is inactive it calls stop_processing (on the audio thread, as it should
+	// be.) If it isn't running cycles then that won't happen, so it's done here instead. Only one of them does it.
 	if (!wait_for_audio_cycle(ez::main, app)) {
 		throw std::runtime_error("Timed out waiting for the audio thread to let go of a device which is being deactivated.");
 	}
-	if (is_flag_set(clap_dev.service.data->atomic_flags, device_atomic_flags::processing)) {
-		clap_dev.iface->plugin.plugin->stop_processing(clap_dev.iface->plugin.plugin);
+	// It doesn't wait for the client to run another cycle, which it might not be doing.
+	request_stop_processing_on_audio_thread(ez::main, app);
+	if (stop_processing(ez::safe, clap_dev)) {
+		// The audio thread didn't do it (it isn't running, or it didn't answer in time.) The plugin has to stop
+		// processing before it can be deactivated, so it's done here, even though this isn't the audio thread.
+		fu::log("WARNING: stop_processing had to be called on the main thread.");
 	}
 	clap_dev.iface->plugin.plugin->deactivate(clap_dev.iface->plugin.plugin);
-	clap_dev.service.data->atomic_flags.value &= ~device_atomic_flags::processing;
 }
 
 [[nodiscard]] static
@@ -1347,20 +1584,17 @@ auto setup_editor_window(ez::main_t, sbox::app* app, const sbox::device& dev) ->
 }
 
 static
-auto destroy(ez::main_t, const clap::device& clap_dev) -> void {
+auto destroy(ez::main_t, sbox::app* app, const clap::device& clap_dev) -> void {
 	// The order is: stop_processing, deactivate, destroy. The plugin must not be processing, and
 	// the audio thread must not be anywhere near it, by the time we get here.
 	const auto iface = clap_dev.iface->plugin;
-	if (is_flag_set(clap_dev.service.data->atomic_flags, device_atomic_flags::processing)) {
-		iface.plugin->stop_processing(iface.plugin);
-		unset_flags(&clap_dev.service.data->atomic_flags, device_atomic_flags::processing);
-	}
+	std::ignore = stop_processing(ez::safe, clap_dev);
 	if (clap_dev.flags.value & device_flags::active) {
 		iface.plugin->deactivate(iface.plugin);
 	}
 	iface.plugin->destroy(iface.plugin);
 	if (clap_dev.entry) {
-		clap_dev.entry->deinit();
+		release_entry(ez::main, app, clap_dev.entry);
 	}
 }
 

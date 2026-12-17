@@ -16,17 +16,17 @@
   name: edwin
   git: https://github.com/colugomusic/edwin.git
   track: master
-  commit: 86debc4416996b571bb92d4c06316969620f6a40
+  commit: 19b3dcf793c9c6ec34f5730b43572f80555b8390
 -
   name: fulog
   git: https://github.com/colugomusic/fulog.git
   track: master
-  commit: fe0daca14fe431ef2a315fd6b8a137503965f9a6
+  commit: cce9f64cc305c81abb79620ee0fe310ab9917ea4
 -
   name: ez
   git: https://github.com/colugomusic/ez.git
   track: master
-  commit: ef98dbb18d463618058e64171a07d9de6ef338af
+  commit: e5c7e922d154b48d6c0872b96e9af8e112561527
 -
   name: clap
   url: https://github.com/free-audio/clap/archive/refs/tags/1.2.6.zip
@@ -34,8 +34,8 @@
 -
   name: Immer
   git: https://github.com/arximboldi/immer.git
-  cmake-options: -Dimmer_BUILD_DOCS=OFF -Dimmer_BUILD_TESTS=OFF -Dimmer_BUILD_EXAMPLES=OFF -Dimmer_BUILD_EXTRAS=OFF
   commit: v0.8.1
+  cmake-options: -Dimmer_BUILD_DOCS=OFF -Dimmer_BUILD_TESTS=OFF -Dimmer_BUILD_EXAMPLES=OFF -Dimmer_BUILD_EXTRAS=OFF
 -
   name: readerwriterqueue
   url: https://github.com/cameron314/readerwriterqueue/archive/refs/tags/v1.0.7.zip

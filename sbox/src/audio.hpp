@@ -65,37 +65,73 @@ static
 auto do_processing(ez::audio_t, sbox::app* app, uint64_t epoch) -> void {
 	// The cycle starts (the counter goes odd) before the model is read, so anything which publishes a new
 	// model and then sees an even counter knows that this cycle, and every later one, will see the new model.
-	app->audio_cycle.fetch_add(1, std::memory_order_seq_cst);
-	app->audio_model = app->model.read(ez::audio);
-	for (const auto dev_id : app->audio_model->device_processing_order) {
-		const auto dev = app->audio_model->devices.at(dev_id);
-		do_processing(ez::audio, *app, dev);
+	// The cycle ends (the counter goes even) even if something throws, otherwise the main thread would think the
+	// audio thread was stuck in the cycle.
+	struct cycle_guard {
+		sbox::app* app;
+		explicit cycle_guard(sbox::app* app) : app{app} { app->audio_cycle.fetch_add(1, std::memory_order_seq_cst); }
+		~cycle_guard() { app->audio_model = {}; app->audio_cycle.fetch_add(1, std::memory_order_seq_cst); }
+	};
+	{
+		const auto guard = cycle_guard{app};
+		app->audio_model = app->model.read(ez::audio);
+		for (const auto dev_id : app->audio_model->device_processing_order) {
+			const auto dev = app->audio_model->devices.at(dev_id);
+			do_processing(ez::audio, *app, dev);
+		}
 	}
-	app->audio_model = {};
-	app->audio_cycle.fetch_add(1, std::memory_order_seq_cst);
 	// Always report completion for the epoch, otherwise the client would wait for us until it times out.
 	signaling::notify_sandbox_done(app->group_signaler, app->sandbox_signaler, epoch);
 }
 
 static
+// The main thread may have asked for inactive devices to stop processing.
+auto do_requested_stop_processing(ez::audio_t, sbox::app* app) -> void {
+	const auto requests = app->stop_processing_requests.load(std::memory_order_acquire);
+	if (app->stop_processing_done.load(std::memory_order_acquire) == requests) {
+		return;
+	}
+	clap::stop_processing_inactive(ez::audio, *app);
+	app->stop_processing_done.store(requests, std::memory_order_release);
+}
+
+static
+auto on_audio_thread_stopping(ez::audio_t, sbox::app* app) -> void {
+	// stop_processing has to be called on the audio thread, so this is the last chance to do it.
+	clap::stop_processing_all(ez::audio, *app);
+	app->audio_thread_id = std::thread::id{};
+	signaling::notify_sandbox_stopped(app->group_signaler, app->sandbox_signaler);
+}
+
+static
 auto thread_proc(scuff::stop_token stop_token, ez::audio_t, sbox::app* app) -> void {
+	app->audio_thread_id = std::this_thread::get_id();
 	try {
 		fu::debug_log("INFO: Audio thread has started.");
 		for (;;) {
 			if (stop_token.stop_requested()) {
 				fu::debug_log("INFO: Audio thread is stopping because it was requested to.");
-				signaling::notify_sandbox_stopped(app->group_signaler, app->sandbox_signaler);
+				on_audio_thread_stopping(ez::audio, app);
 				return;
 			}
 			uint64_t epoch = 0;
-			auto result = signaling::wait_for_work_begin(app->sandbox_signaler, stop_token, &epoch);
+			const auto interrupted = [app] {
+				return app->stop_processing_done.load(std::memory_order_acquire) != app->stop_processing_requests.load(std::memory_order_acquire);
+			};
+			auto result = signaling::wait_for_work_begin(app->sandbox_signaler, stop_token, &epoch, interrupted);
 			if (result == signaling::sandbox_wait_result::signaled) {
 				do_processing(ez::audio, app, epoch);
+				// The wake-up which asked for this might have been taken by the cycle.
+				do_requested_stop_processing(ez::audio, app);
+				continue;
+			}
+			if (result == signaling::sandbox_wait_result::interrupted) {
+				do_requested_stop_processing(ez::audio, app);
 				continue;
 			}
 			if (result == signaling::sandbox_wait_result::stop_requested) {
 				fu::debug_log("INFO: Audio thread is stopping because it was requested to.");
-				signaling::notify_sandbox_stopped(app->group_signaler, app->sandbox_signaler);
+				on_audio_thread_stopping(ez::audio, app);
 				return;
 			}
 			throw std::runtime_error("Unexpected sandbox_wait_result");
@@ -106,6 +142,8 @@ auto thread_proc(scuff::stop_token stop_token, ez::audio_t, sbox::app* app) -> v
 		fu::debug_log("msg out -> report_error");
 		app->msgs_out.lock()->push_back(msg::out::report_error{err.what()});
 		app->schedule_terminate = true;
+		// Don't leave the client waiting for a cycle which is never going to be processed.
+		try { on_audio_thread_stopping(ez::audio, app); } catch (...) {}
 	}
 }
 
@@ -116,7 +154,9 @@ auto start_audio(ez::main_t, sbox::app* app) -> void {
 		return;
 	}
 	app->audio_thread = scuff::jthread{thread_proc, ez::audio, app};
-	scuff::os::set_realtime_priority(&app->audio_thread);
+	if (!scuff::os::set_realtime_priority(&app->audio_thread)) {
+		fu::log("WARNING: Couldn't give the audio thread a realtime priority.");
+	}
 }
 
 static

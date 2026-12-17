@@ -22,13 +22,13 @@ namespace scuff::sbox::main {
 static sbox::app* app_ = nullptr;
 
 static
-auto destroy_all_editor_windows(const sbox::app& app) -> void {
-	const auto m = app.model.read(ez::main);
-	for (auto dev : m.devices) {
-		if (dev.ui.window) {
-			edwin::destroy(dev.ui.window);
-		}
-	}
+// Everything is taken down in the right order: the editors, then the audio thread, then the plugins.
+auto shut_down(sbox::app* app) -> void {
+	gui::close_all_editors(ez::main, app);
+	gui::destroy_closed_windows(ez::main, app);
+	stop_audio(ez::main, app);
+	op::destroy_all_devices(ez::main, app);
+	edwin::process_messages();
 }
 
 static
@@ -51,6 +51,9 @@ static
 auto do_scheduled_window_resizes(sbox::app* app) -> void {
 	const auto m = app->model.read(ez::main);
 	for (const auto& dev : m.devices) {
+		if (dev.service->scheduled_window_resize && !dev.ui.window) {
+			dev.service->scheduled_window_resize.reset();
+		}
 		if (dev.service->scheduled_window_resize) {
 			edwin::size sz;
 			sz.width  = static_cast<int>(dev.service->scheduled_window_resize->width);
@@ -71,11 +74,15 @@ auto get_mode(const sbox::app& app) -> sbox::mode {
 static
 auto send_msgs_out(sbox::app* app) -> void {
 	if (app->mode == sbox::mode::sandbox) {
-		const auto msgs_out = app->msgs_out.lock();
-		for (const auto& msg : *msgs_out) {
-			app->client_msg_sender.enqueue(msg);
+		{
+			const auto msgs_out = app->msgs_out.lock();
+			for (const auto& msg : *msgs_out) {
+				app->client_msg_sender.enqueue(msg);
+			}
+			msgs_out->clear();
 		}
-		msgs_out->clear();
+		// Sent now, rather than at the start of the next frame, so a reply doesn't wait a whole frame to go out.
+		send_queued_msgs_to_client(ez::main, app);
 	}
 	else {
 		const auto msgs_out = app->msgs_out.lock();
@@ -126,6 +133,7 @@ auto sandbox(sbox::app* app) -> int {
 	app->last_heartbeat         = std::chrono::steady_clock::now();
 	auto frame = [app]{
 		process_client_messages(ez::main, app);
+		gui::destroy_closed_windows(ez::main, app);
 		do_scheduled_window_resizes(app);
 		edwin::process_messages();
 		check_heartbeat(app);
@@ -139,9 +147,7 @@ auto sandbox(sbox::app* app) -> int {
 	fu::debug_log("INFO: Entering message loop...");
 	edwin::app_beg({frame}, {std::chrono::milliseconds{50}});
 	fu::debug_log("INFO: Cleanly exiting...");
-	stop_audio(ez::main, app);
-	destroy_all_editor_windows(*app);
-	edwin::process_messages();
+	shut_down(app);
 	return EXIT_SUCCESS;
 }
 
@@ -155,6 +161,7 @@ auto gui_test(sbox::app* app) -> int {
 	op::device_create(ez::main, app, plugin_type::clap, id::device{1}, app->options.gui_file, app->options.gui_id);
 	gui::show(ez::main, app, id::device{1}, {on_window_closed});
 	auto frame = [app]{
+		gui::destroy_closed_windows(ez::main, app);
 		do_scheduled_window_resizes(app);
 		edwin::process_messages();
 		clap::update(ez::main, app);
@@ -164,8 +171,7 @@ auto gui_test(sbox::app* app) -> int {
 		}
 	};
 	edwin::app_beg({frame}, {std::chrono::milliseconds{50}});
-	destroy_all_editor_windows(*app);
-	edwin::process_messages();
+	shut_down(app);
 	return EXIT_SUCCESS;
 }
 

@@ -9,7 +9,7 @@ add_executable(scuff::scan ALIAS scuff-scan)
 target_sources(scuff-scan PRIVATE
 	src/main.cpp
 )
-set_target_properties(scuff-scan PROPERTIES CXX_STANDARD 20)
+set_target_properties(scuff-scan PROPERTIES CXX_STANDARD 23)
 set_target_properties(scuff-scan PROPERTIES EXPORT_NAME scan)
 target_link_libraries(scuff-scan
 	Boost::headers

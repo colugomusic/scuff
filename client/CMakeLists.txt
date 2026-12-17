@@ -57,7 +57,7 @@ target_link_libraries(scuff-client PRIVATE
 	>
 )
 target_compile_features(scuff-client PUBLIC
-	cxx_std_20
+	cxx_std_23
 )
 target_compile_options(scuff-client PRIVATE
 	$<$<CXX_COMPILER_ID:MSVC>:/W3 /WX>
@@ -81,7 +81,7 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 	# A small CLAP plugin the tests can rely on being installed.
 	add_library(scuff-test-plugin MODULE test/plugin/test-plugin.cpp)
 	target_link_libraries(scuff-test-plugin PRIVATE clap)
-	target_compile_features(scuff-test-plugin PRIVATE cxx_std_20)
+	target_compile_features(scuff-test-plugin PRIVATE cxx_std_23)
 	set_target_properties(scuff-test-plugin PROPERTIES
 		PREFIX ""
 		OUTPUT_NAME "scuff-test"
@@ -92,6 +92,7 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 		test/src/main.cpp
 		test/src/test-concurrency.cpp
 		test/src/test-lifecycle.cpp
+		test/src/test-regressions.cpp
 		test/src/test-signaling.cpp
 		test/src/test-utils.hpp
 	)
@@ -123,7 +124,7 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 		$<$<CXX_COMPILER_ID:MSVC>:/W3 /WX>
 	)
 	set_target_properties(scuff-client-test PROPERTIES
-		CXX_STANDARD 20
+		CXX_STANDARD 23
 		EXPORT_NAME client
 	)
 	# The sandbox needs a display to start, even though no window ever shows. On a headless Linux machine

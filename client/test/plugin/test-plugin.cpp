@@ -3,11 +3,19 @@
 // scuff.test.gain  : multiplies the audio by its 'gain' parameter.
 // scuff.test.stall : like scuff.test.gain, but sleeps for 'stall_ms' milliseconds in every process() call.
 //                    This is how we test what happens when a plugin takes far too long.
+// scuff.test.sleepy: like scuff.test.gain, but asks to sleep (CLAP_PROCESS_SLEEP) after every process() call.
+//                    The host has to wake it up whenever there is input for it.
+//
+// Every plugin has a read-only 'violations' parameter which counts the times the host broke CLAP's rules about
+// what is called when, and on which thread (e.g. start_processing on the main thread, process() while not
+// processing, deactivate() while processing.) The tests check that it stays at zero.
 //
 // The state is a small header, the parameter values, and then an arbitrary blob that the host can use
 // to make the state as large as it likes. Any state which doesn't start with the header is just kept as the blob.
 
 #include <algorithm>
+#include <atomic>
+#include <iterator>
 #include <chrono>
 #include <clap/clap.h>
 #include <cstdint>
@@ -19,11 +27,12 @@
 namespace {
 
 constexpr uint32_t STATE_MAGIC = 0x50544353; // 'SCTP'
-enum param_id : clap_id { param_gain = 0, param_stall_ms = 1, param_count = 2 };
+enum param_id : clap_id { param_gain = 0, param_stall_ms = 1, param_violations = 2, param_count = 3 };
 
 const char* const FEATURES[] = {CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, CLAP_PLUGIN_FEATURE_STEREO, nullptr};
 const clap_plugin_descriptor_t DESC_GAIN  = {CLAP_VERSION_INIT, "scuff.test.gain",  "Scuff Test Gain",  "scuff", "", "", "", "1.0.0", "Test plugin", FEATURES};
 const clap_plugin_descriptor_t DESC_STALL = {CLAP_VERSION_INIT, "scuff.test.stall", "Scuff Test Stall", "scuff", "", "", "", "1.0.0", "Test plugin", FEATURES};
+const clap_plugin_descriptor_t DESC_SLEEPY = {CLAP_VERSION_INIT, "scuff.test.sleepy", "Scuff Test Sleepy", "scuff", "", "", "", "1.0.0", "Test plugin", FEATURES};
 
 struct test_plugin {
 	clap_plugin_t plugin;
@@ -32,6 +41,12 @@ struct test_plugin {
 	double stall_ms = 0.0;
 	std::vector<std::byte> blob;
 	bool can_stall = false;
+	bool sleepy    = false;
+	// The thread the plugin was created on, which is the main thread.
+	std::thread::id main_thread = std::this_thread::get_id();
+	std::atomic_bool active     = false;
+	std::atomic_bool processing = false;
+	std::atomic_int violations  = 0;
 };
 
 auto self(const clap_plugin_t* p) -> test_plugin* { return static_cast<test_plugin*>(p->plugin_data); }
@@ -70,11 +85,13 @@ auto params_get_info(const clap_plugin_t*, uint32_t index, clap_param_info_t* in
 	info->flags = CLAP_PARAM_IS_AUTOMATABLE;
 	if (index == param_gain)     { std::strcpy(info->name, "gain");     info->min_value = 0.0; info->max_value = 2.0;      info->default_value = 1.0; }
 	if (index == param_stall_ms) { std::strcpy(info->name, "stall_ms"); info->min_value = 0.0; info->max_value = 100000.0; info->default_value = 0.0; }
+	if (index == param_violations) { std::strcpy(info->name, "violations"); info->flags = CLAP_PARAM_IS_READONLY; info->min_value = 0.0; info->max_value = 1e9; info->default_value = 0.0; }
 	return true;
 }
 auto params_get_value(const clap_plugin_t* p, clap_id id, double* out) -> bool {
-	if (id == param_gain)     { *out = self(p)->gain;     return true; }
-	if (id == param_stall_ms) { *out = self(p)->stall_ms; return true; }
+	if (id == param_gain)       { *out = self(p)->gain;     return true; }
+	if (id == param_stall_ms)   { *out = self(p)->stall_ms; return true; }
+	if (id == param_violations) { *out = self(p)->violations.load(); return true; }
 	return false;
 }
 auto params_value_to_text(const clap_plugin_t*, clap_id, double value, char* out, uint32_t size) -> bool {
@@ -128,15 +145,36 @@ auto state_load(const clap_plugin_t* p, const clap_istream_t* stream) -> bool {
 const clap_plugin_state_t EXT_STATE = {state_save, state_load};
 
 // Plugin
+auto violation(test_plugin* t) -> void { t->violations++; }
+auto on_main_thread(test_plugin* t) -> bool { return std::this_thread::get_id() == t->main_thread; }
 auto init(const clap_plugin_t*) -> bool { return true; }
 auto destroy(const clap_plugin_t* p) -> void { delete self(p); }
-auto activate(const clap_plugin_t*, double, uint32_t, uint32_t) -> bool { return true; }
-auto deactivate(const clap_plugin_t*) -> void {}
-auto start_processing(const clap_plugin_t*) -> bool { return true; }
-auto stop_processing(const clap_plugin_t*) -> void {}
+auto activate(const clap_plugin_t* p, double, uint32_t, uint32_t) -> bool {
+	const auto t = self(p);
+	if (!on_main_thread(t) || t->active) { violation(t); }
+	t->active = true;
+	return true;
+}
+auto deactivate(const clap_plugin_t* p) -> void {
+	const auto t = self(p);
+	if (!on_main_thread(t) || !t->active || t->processing) { violation(t); }
+	t->active = false;
+}
+auto start_processing(const clap_plugin_t* p) -> bool {
+	const auto t = self(p);
+	if (on_main_thread(t) || !t->active || t->processing) { violation(t); }
+	t->processing = true;
+	return true;
+}
+auto stop_processing(const clap_plugin_t* p) -> void {
+	const auto t = self(p);
+	if (on_main_thread(t) || !t->processing) { violation(t); }
+	t->processing = false;
+}
 auto reset(const clap_plugin_t*) -> void {}
 auto process(const clap_plugin_t* p, const clap_process_t* proc) -> clap_process_status {
 	const auto t = self(p);
+	if (on_main_thread(t) || !t->processing) { violation(t); }
 	handle_events(t, proc->in_events);
 	if (t->can_stall && t->stall_ms > 0.0) {
 		std::this_thread::sleep_for(std::chrono::microseconds(int64_t(t->stall_ms * 1000.0)));
@@ -150,7 +188,7 @@ auto process(const clap_plugin_t* p, const clap_process_t* proc) -> clap_process
 			out.data32[c][i] = in.data32[c][i] * float(t->gain);
 		}
 	}
-	return CLAP_PROCESS_CONTINUE;
+	return t->sleepy ? CLAP_PROCESS_SLEEP : CLAP_PROCESS_CONTINUE;
 }
 auto get_extension(const clap_plugin_t*, const char* id) -> const void* {
 	if (!std::strcmp(id, CLAP_EXT_AUDIO_PORTS)) { return &EXT_AUDIO_PORTS; }
@@ -158,25 +196,29 @@ auto get_extension(const clap_plugin_t*, const char* id) -> const void* {
 	if (!std::strcmp(id, CLAP_EXT_STATE))       { return &EXT_STATE; }
 	return nullptr;
 }
-auto on_main_thread(const clap_plugin_t*) -> void {}
+auto on_main_thread_callback(const clap_plugin_t*) -> void {}
 
 // Factory
-auto factory_count(const clap_plugin_factory_t*) -> uint32_t { return 2; }
-auto factory_desc(const clap_plugin_factory_t*, uint32_t i) -> const clap_plugin_descriptor_t* { return i == 0 ? &DESC_GAIN : i == 1 ? &DESC_STALL : nullptr; }
+const clap_plugin_descriptor_t* const DESCRIPTORS[] = {&DESC_GAIN, &DESC_STALL, &DESC_SLEEPY};
+auto factory_count(const clap_plugin_factory_t*) -> uint32_t { return uint32_t(std::size(DESCRIPTORS)); }
+auto factory_desc(const clap_plugin_factory_t*, uint32_t i) -> const clap_plugin_descriptor_t* { return i < std::size(DESCRIPTORS) ? DESCRIPTORS[i] : nullptr; }
 auto factory_create(const clap_plugin_factory_t*, const clap_host_t* host, const char* id) -> const clap_plugin_t* {
-	const auto is_gain  = !std::strcmp(id, DESC_GAIN.id);
-	const auto is_stall = !std::strcmp(id, DESC_STALL.id);
-	if (!is_gain && !is_stall) { return nullptr; }
+	const clap_plugin_descriptor_t* desc = nullptr;
+	for (const auto d : DESCRIPTORS) { if (!std::strcmp(id, d->id)) { desc = d; } }
+	if (!desc) { return nullptr; }
 	auto t = new test_plugin{};
 	t->host      = host;
-	t->can_stall = is_stall;
-	t->plugin    = {is_gain ? &DESC_GAIN : &DESC_STALL, t, init, destroy, activate, deactivate, start_processing, stop_processing, reset, process, get_extension, on_main_thread};
+	t->can_stall = desc == &DESC_STALL;
+	t->sleepy    = desc == &DESC_SLEEPY;
+	t->plugin    = {desc, t, init, destroy, activate, deactivate, start_processing, stop_processing, reset, process, get_extension, on_main_thread_callback};
 	return &t->plugin;
 }
 const clap_plugin_factory_t FACTORY = {factory_count, factory_desc, factory_create};
 
-auto entry_init(const char*) -> bool { return true; }
-auto entry_deinit() -> void {}
+// The entry must not be initialized twice without being deinitialized in between.
+std::atomic_int entry_inits = 0;
+auto entry_init(const char*) -> bool { return ++entry_inits == 1; }
+auto entry_deinit() -> void { --entry_inits; }
 auto entry_get_factory(const char* id) -> const void* { return !std::strcmp(id, CLAP_PLUGIN_FACTORY_ID) ? &FACTORY : nullptr; }
 
 } // namespace

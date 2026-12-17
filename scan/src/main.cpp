@@ -33,6 +33,14 @@ struct stream_redirector {
 		stream_redirector redirect_stderr{stderr};
 		return (obj.*fn)(args...);
 	}
+	// Anything the plugin prints while fn runs doesn't end up in the scanner's output, which the client parses.
+	template <typename Fn>
+	static
+	auto call(Fn&& fn) -> decltype(auto) {
+		stream_redirector redirect_stdout{stdout};
+		stream_redirector redirect_stderr{stderr};
+		return fn();
+	}
 private:
 	FILE* stream;
 	int old;
@@ -99,13 +107,16 @@ auto to_plugfile(const std::filesystem::path& path) -> std::optional<plugfile> {
 [[nodiscard]] static
 auto find_plugfiles(const std::filesystem::path& search_path) -> std::vector<plugfile> {
 	std::vector<plugfile> plugfiles;
-	try {
-		for (const auto& entry : std::filesystem::recursive_directory_iterator(search_path)) {
-			if (const auto pf = to_plugfile(entry.path())) {
+	// A directory which can't be read is skipped, it doesn't stop the rest of the search.
+	std::error_code ec;
+	auto pos = std::filesystem::recursive_directory_iterator(search_path, std::filesystem::directory_options::skip_permission_denied, ec);
+	for (; !ec && pos != std::filesystem::recursive_directory_iterator{}; pos.increment(ec)) {
+		try {
+			if (const auto pf = to_plugfile(pos->path())) {
 				plugfiles.push_back(*pf);
 			}
-		}
-	} catch (...) {}
+		} catch (...) {}
+	}
 	return plugfiles;
 }
 
@@ -245,8 +256,8 @@ auto scan_clap_plugin(const plugfile& pf, const clap_plugin_factory_t& factory, 
 		stream_redirector::invoke(*device, &clap_plugin_t::destroy, device);
 		return;
 	}
-	const auto has_gui    = scuff::has_gui(*device);
-	const auto has_params = scuff::has_params(*device);
+	const auto has_gui    = stream_redirector::call([device] { return scuff::has_gui(*device); });
+	const auto has_params = stream_redirector::call([device] { return scuff::has_params(*device); });
 	report_plugin(pf, *desc, has_gui, has_params);
 	stream_redirector::invoke(*device, &clap_plugin_t::deactivate, device);
 	stream_redirector::invoke(*device, &clap_plugin_t::destroy, device);

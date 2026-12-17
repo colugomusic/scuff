@@ -85,7 +85,7 @@ auto activate(ez::main_t, sbox::app* app, const sbox::device& dev, double sr) ->
 }
 
 static
-auto activate(ez::main_t, sbox::app* app, double sr) -> void {
+auto activate(ez::main_t, sbox::app* app, double sr, uint64_t activation) -> void {
 	start_audio(ez::main, app);
 	const auto m = app->model.read(ez::main);
 	for (const auto& dev : m.devices) {
@@ -95,7 +95,7 @@ auto activate(ez::main_t, sbox::app* app, double sr) -> void {
 		}
 	}
 	fu::debug_log("msg out -> confirm_activated");
-	app->msgs_out.lock()->push_back(msg::out::confirm_activated{});
+	app->msgs_out.lock()->push_back(msg::out::confirm_activated{activation});
 	app->sample_rate = sr;
 	app->active      = true;
 }
@@ -119,6 +119,19 @@ auto deactivate(ez::main_t, sbox::app* app) -> void {
 	app->active = false;
 }
 
+[[nodiscard]] static
+// True if something is already connected to the input port.
+auto input_port_is_connected(const model& m, id::device in_dev_id, size_t in_port) -> bool {
+	for (const auto& dev : m.devices) {
+		for (const auto& conn : dev.output_conns) {
+			if (conn.other_device == in_dev_id && conn.other_port_index == in_port) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static
 auto device_connect(ez::main_t, sbox::app* app, id::device out_dev_id, size_t out_port, id::device in_dev_id, size_t in_port) -> void {
 	app->model.update_publish(ez::main, [out_dev_id, out_port, in_dev_id, in_port](model&& m){
@@ -126,6 +139,13 @@ auto device_connect(ez::main_t, sbox::app* app, id::device out_dev_id, size_t ou
 		auto out_dev_ptr = m.devices.find(out_dev_id);
 		if (!in_dev_ptr)  { throw std::runtime_error(std::format("Input device {} doesn't exist in this sandbox!", in_dev_id.value)); }
 		if (!out_dev_ptr) { throw std::runtime_error(std::format("Output device {} doesn't exist in this sandbox!", out_dev_id.value)); }
+		if (out_port >= MAX_AUDIO_PORTS || in_port >= MAX_AUDIO_PORTS) {
+			throw std::runtime_error("Invalid audio port.");
+		}
+		// An input port can only have one thing connected to it. (A second connection would overwrite the first.)
+		if (input_port_is_connected(m, in_dev_id, in_port)) {
+			throw std::runtime_error(std::format("Input device {} port {} is already connected!", in_dev_id.value, in_port));
+		}
 		auto out_dev = *out_dev_ptr;
 		port_conn conn;
 		conn.other_device     = in_dev_id;
@@ -183,6 +203,8 @@ auto device_create(ez::main_t, sbox::app* app, plugin_type type, id::device dev_
 
 static
 auto device_erase(ez::main_t, sbox::app* app, id::device dev_id) -> void {
+	// The plugin's GUI has to be destroyed before the plugin is.
+	gui::hide(ez::main, app, dev_id);
 	// Take the device out of the model first, so it's out of the processing order, and nothing refers to it.
 	std::optional<clap::device> clap_dev;
 	std::optional<sbox::device> dev;
@@ -219,7 +241,21 @@ auto device_erase(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 		throw std::runtime_error(std::format("Timed out waiting for the audio thread to let go of device {}.", dev_id.value));
 	}
 	if (clap_dev) {
-		clap::destroy(ez::main, *clap_dev);
+		clap::destroy(ez::main, app, *clap_dev);
+	}
+}
+
+static
+// When the sandbox is shutting down. The audio thread must have been stopped already.
+auto destroy_all_devices(ez::main_t, sbox::app* app) -> void {
+	const auto m = app->model.read(ez::main);
+	for (const auto& dev : m.devices) {
+		try {
+			device_erase(ez::main, app, dev.id);
+		}
+		catch (const std::exception& err) {
+			fu::log(std::format("ERROR: Failed to destroy device {}: {}", dev.id.value, err.what()));
+		}
 	}
 }
 
@@ -227,14 +263,18 @@ auto panic(ez::main_t, sbox::app* app, id::device dev_id, double sr) -> void {
 	const auto m = app->model.read(ez::main);
 	const auto dev = m.devices.at(dev_id);
 	const auto& service = dev.service;
-	// Send "all sounds off" midi message
-	scuff::events::midi event;
-	event.header.time = 0;
-	event.header.event_type = scuff::events::type::midi;
-	event.data[0] = 0xB1;
-	event.data[1] = 0x78;
-	event.data[2] = 0;
-	service->input_events_from_main.enqueue(event);
+	// Send "all sound off" (control change 120) on every MIDI channel.
+	for (uint8_t channel = 0; channel < 16; channel++) {
+		scuff::events::midi event{};
+		event.header.time       = 0;
+		event.header.event_type = scuff::events::type::midi;
+		event.header.flags      = 0;
+		event.port_index        = 0;
+		event.data[0]           = uint8_t(0xB0 | channel);
+		event.data[1]           = 0x78;
+		event.data[2]           = 0;
+		service->input_events_from_main.enqueue(event);
+	}
 	switch (dev.type) {
 		case plugin_type::clap: { clap::panic(ez::main, app, dev_id, sr); break; }
 		default:                { throw std::runtime_error("Unsupported device type"); }

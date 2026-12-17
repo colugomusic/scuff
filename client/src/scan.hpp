@@ -42,6 +42,7 @@ struct scanner {
 	std::deque<std::string> pending_files;   // Plugin files we know about and haven't scanned yet.
 	std::vector<running_scan> running_scans;
 	std::optional<size_t> listing_proc;      // The process which is listing the plugin files.
+	bool listing_failed = false;             // The listing process couldn't be started, so there is nothing to wait for.
 };
 
 struct reader {
@@ -224,10 +225,16 @@ auto update_scans(scan_::scanner* scanner) -> void {
 
 [[nodiscard]] static
 auto is_finished(scan_::scanner& scanner) -> bool {
+	if (!scanner.pending_files.empty() || !scanner.running_scans.empty()) {
+		return false;
+	}
+	if (scanner.listing_failed) {
+		return true;
+	}
 	if (!scanner.listing_proc) {
 		return false;
 	}
-	return !scanner.procs[*scanner.listing_proc].running() && scanner.pending_files.empty() && scanner.running_scans.empty();
+	return !scanner.procs[*scanner.listing_proc].running();
 }
 
 static
@@ -309,19 +316,19 @@ auto retry_failed_devices(effects& fx, model&& m, const scuff::plugin& plugin, s
 		if (!sbox) {
 			continue;
 		}
-		const auto group = m.groups.find(sbox->group);
-		const auto fn = [sbox = *sbox, cb = dev.creation_callback](scuff::create_device_result result) {
+		const auto fn = [group = sbox->group, cb = dev.creation_callback](scuff::create_device_result result) {
 			if (cb) {
 				cb(result);
 			}
-			ui::on_device_late_create(ez::nort, sbox, result);
+			ui::on_device_late_create(ez::nort, group, result);
 		};
 		dev.plugin            = plugin.id;
 		dev.error             = {};
 		dev.creation_callback = {};
 		m.devices = m.devices.insert(dev);
 		fx.add([service = sbox->service, dev_id = dev.id, type = dev.type, path = std::string{*plugfile.path}, ext_id = plugin.ext_id, fn] {
-			const auto callback = service->return_buffers.device_create_results.put(fn);
+			const auto on_fail  = [fn, dev_id] { fn(std::unexpected{create_device_error{dev_id, request_error::sandbox_not_running}}); };
+			const auto callback = service->return_buffers.device_create_results.put({fn, on_fail});
 			service->enqueue(msg::in::device_create{dev_id.value, type, path, ext_id.value, callback});
 		});
 	}
@@ -352,13 +359,11 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 			plugin.version       = version;
 			plugin.clap_features = to_immer(features);
 			plugin.has_gui       = has_gui;
-			bool is_new     = true;
 			bool duplicate  = false;
 			const auto candidate_id = id::plugin{id_gen_++};
 			transact([&](model&& m, effects& fx) {
 				plugin.plugfile = find_plugfile_from_path(m, path);
 				plugin.id       = candidate_id;
-				is_new          = true;
 				duplicate       = false;
 				for (const auto& existing : m.plugins) {
 					if (existing.ext_id != plugin.ext_id || existing.type != plugin.type) {
@@ -374,7 +379,6 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 					}
 					// Update the plugin that's already there instead of making a second one, so its ID stays the same.
 					plugin.id = existing.id;
-					is_new    = false;
 					break;
 				}
 				m.plugins = m.plugins.insert(plugin);
@@ -455,14 +459,21 @@ auto read_stdout_lines(scan_::scanner* scanner, const std::vector<std::string>& 
 static
 auto scan_system_for_installed_plugins(scan_::scanner* scanner) -> void {
 	if (!(std::filesystem::exists(scanner->exe_path) && std::filesystem::is_regular_file(scanner->exe_path))) {
-		ui::error(ez::nort, std::format("Scanner executable not found: {}", scanner->exe_path));
+		ui::scan_error(ez::nort, std::format("Scanner executable not found: {}", scanner->exe_path));
+		scanner->listing_failed = true;
 		return;
 	}
 	const auto exe_args = make_exe_args_for_plugin_listing();
-	const auto proc     = start_scanner_process(scanner, exe_args);
-	scanner->listing_proc = scanner->procs.size() - 1;
-	async_read_lines(scanner, exe_args, proc.stderr_reader, read_stderr_lines);
-	async_read_lines(scanner, exe_args, proc.stdout_reader, read_stdout_lines);
+	try {
+		const auto proc       = start_scanner_process(scanner, exe_args);
+		scanner->listing_proc = scanner->procs.size() - 1;
+		async_read_lines(scanner, exe_args, proc.stderr_reader, read_stderr_lines);
+		async_read_lines(scanner, exe_args, proc.stdout_reader, read_stdout_lines);
+	}
+	catch (const std::exception& err) {
+		ui::scan_error(ez::nort, std::format("Failed to start the scanner: {}", err.what()));
+		scanner->listing_failed = true;
+	}
 }
 
 static
@@ -486,7 +497,10 @@ auto thread(scuff::stop_token token, std::string scan_exe_path, scan_flags flags
 				scanner.context.run_for(std::chrono::milliseconds{100});
 				scanner.context.restart();
 				scanner.context.poll();
-				break;
+				// What was left in the pipes may have been more plugin files to scan.
+				if (is_finished(scanner)) {
+					break;
+				}
 			}
 		}
 		for (auto& proc : scanner.procs) {

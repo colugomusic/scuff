@@ -121,11 +121,11 @@ auto restore_stream(FILE* stream, int old) -> void {
 	}
 }
 
-auto set_realtime_priority(scuff::jthread* thread) -> void {
+auto set_realtime_priority(scuff::jthread* thread) -> bool {
 	// Only the thread. Changing the priority class of the whole process (which is what SetPriorityClass does, and it
 	// wants a process handle, not a thread handle) would starve everything else on the machine.
 	const auto handle = thread->native_handle();
-	SetThreadPriority(handle, THREAD_PRIORITY_TIME_CRITICAL);
+	return SetThreadPriority(handle, THREAD_PRIORITY_TIME_CRITICAL) != 0;
 }
 
 } // scuff::os

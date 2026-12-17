@@ -4,6 +4,23 @@
 #include "common-serialize-events.hpp"
 #include "common-serialize-param-info.hpp"
 
+// It has a bool in it.
+template <> struct concepts::serialize_by_field<scuff::msg::out::device_editor_visible_changed> : std::true_type {};
+
+template <> inline
+auto deserialize<scuff::msg::out::device_editor_visible_changed>(std::span<const std::byte>* bytes, scuff::msg::out::device_editor_visible_changed* msg) -> void {
+	deserialize(bytes, &msg->dev_id);
+	deserialize(bytes, &msg->visible);
+	deserialize(bytes, &msg->native_handle);
+}
+
+template <> inline
+auto serialize<scuff::msg::out::device_editor_visible_changed>(const scuff::msg::out::device_editor_visible_changed& msg, std::vector<std::byte>* bytes) -> void {
+	serialize(msg.dev_id, bytes);
+	serialize(msg.visible, bytes);
+	serialize(msg.native_handle, bytes);
+}
+
 template <> inline
 auto deserialize<scuff::msg::in::device_create>(std::span<const std::byte>* bytes, scuff::msg::in::device_create* msg) -> void {
 	deserialize(bytes, &msg->dev_id);

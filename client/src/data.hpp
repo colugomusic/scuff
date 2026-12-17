@@ -8,6 +8,9 @@
 #include "ui-types.hpp"
 #include <atomic>
 #include <functional>
+#include <limits>
+#include <mutex>
+#include <optional>
 #include <tuple>
 #include <boost/asio.hpp>
 #include <ez.hpp>
@@ -24,11 +27,35 @@ namespace basio = boost::asio;
 
 namespace scuff {
 
-using return_device_create_result_fns = slot_buffer<return_create_device_result>;
-using return_device_load_result_fns   = slot_buffer<return_load_device_result>;
-using return_double_fns               = slot_buffer<return_double>;
-using return_state_fns                = slot_buffer<return_bytes>;
-using return_string_fns               = slot_buffer<return_string>;
+// Requests which are waiting for a reply from a sandbox. Every request gets an answer: if the reply never comes
+// (because the sandbox stopped, or wasn't running in the first place) then it fails. A function which takes a
+// request_result is called with request_error::sandbox_not_running. Otherwise on_fail is called, if there is one.
+template <typename Fn>
+struct pending {
+	Fn fn;
+	std::function<void()> on_fail;
+	pending() = default;
+	template <typename F> requires (std::constructible_from<Fn, F> && !std::same_as<std::remove_cvref_t<F>, pending>)
+	pending(F&& fn, std::function<void()> on_fail = {}) : fn{std::forward<F>(fn)}, on_fail{std::move(on_fail)} {}
+	explicit operator bool() const { return bool(fn); }
+	template <typename... Args>
+	auto operator()(Args&&... args) const -> void { fn(std::forward<Args>(args)...); }
+	auto fail() const -> void {
+		if (on_fail) {
+			on_fail();
+			return;
+		}
+		if constexpr (std::is_invocable_v<const Fn&, std::unexpected<request_error>>) {
+			if (fn) { fn(std::unexpected{request_error::sandbox_not_running}); }
+		}
+	}
+};
+
+using return_device_create_result_fns = slot_buffer<pending<return_create_device_result>>;
+using return_device_load_result_fns   = slot_buffer<pending<return_load_device_result>>;
+using return_double_fns               = slot_buffer<pending<return_double>>;
+using return_state_fns                = slot_buffer<pending<return_state>>;
+using return_string_fns               = slot_buffer<pending<return_string>>;
 
 struct return_buffers {
 	return_device_create_result_fns device_create_results;
@@ -38,30 +65,57 @@ struct return_buffers {
 	return_string_fns               strings;
 };
 
-// Drop every pending callback.
+// Fail every request which is still waiting for a reply, because the reply is never going to come.
 static
-auto discard_pending(scuff::return_buffers* buffers) -> void {
-	std::ignore = buffers->device_create_results.take_all();
-	std::ignore = buffers->device_load_results.take_all();
-	std::ignore = buffers->doubles.take_all();
-	std::ignore = buffers->states.take_all();
-	std::ignore = buffers->strings.take_all();
+auto fail_pending(scuff::return_buffers* buffers) -> void {
+	auto fail_all = [](auto* buffer) {
+		for (const auto& pending : buffer->take_all()) {
+			if (pending) { pending.fail(); }
+		}
+	};
+	fail_all(&buffers->device_create_results);
+	fail_all(&buffers->device_load_results);
+	fail_all(&buffers->doubles);
+	fail_all(&buffers->states);
+	fail_all(&buffers->strings);
 }
 
 // Everything in a sandbox_service belongs to one launch of a sandbox process. If the sandbox is
 // restarted, a brand new service is made for it (new shared memory, new message queues, no pending
 // callbacks.) A service that is visible in a published model is never replaced in-place.
 struct sandbox_service {
-	bp::v1::child proc;
 	scuff::return_buffers return_buffers;
 	shm::sandbox shm;
 	sandbox_service(shm::sandbox&& shm)
 		: shm{std::move(shm)}
 	{}
-	sandbox_service(bp::v1::child&& proc, shm::sandbox&& shm)
-		: proc{std::move(proc)}
-		, shm{std::move(shm)}
-	{}
+	// The process is started after the shared memory exists, so that it can never run ahead of it.
+	auto set_process(bp::v1::child&& proc) -> void {
+		auto lock = std::lock_guard{proc_mutex_};
+		proc_ = std::move(proc);
+		alive_.store(proc_.running(), std::memory_order_release);
+	}
+	// Whether the process was running the last time the poll thread looked. Only the poll thread asks the OS
+	// (waitpid etc.) Everybody else looks at this, including the audio thread, which shouldn't make system calls
+	// it doesn't need to.
+	[[nodiscard]]
+	auto is_alive() const -> bool {
+		return alive_.load(std::memory_order_acquire);
+	}
+	// Ask the OS whether the process is still running.
+	auto poll_alive() -> bool {
+		auto lock = std::lock_guard{proc_mutex_};
+		const auto alive = proc_.valid() && proc_.running();
+		alive_.store(alive, std::memory_order_release);
+		return alive;
+	}
+	auto terminate() -> void {
+		auto lock = std::lock_guard{proc_mutex_};
+		if (proc_.valid() && proc_.running()) {
+			proc_.terminate();
+		}
+		alive_.store(false, std::memory_order_release);
+	}
 	auto enqueue(msg::in::msg msg) -> void {
 		msg_sender_.enqueue(std::move(msg));
 	}
@@ -82,7 +136,15 @@ struct sandbox_service {
 		};
 		msg_sender_.send(fn);
 	}
+	// Messages from the sandbox which arrived but didn't make sense (they were dropped.)
+	[[nodiscard]]
+	auto take_receive_errors() -> std::vector<std::string> {
+		return msg_receiver_.take_errors();
+	}
 private:
+	std::mutex proc_mutex_;
+	bp::v1::child proc_;
+	std::atomic_bool alive_ = false;
 	msg::sender<msg::in::msg> msg_sender_;
 	msg::receiver<msg::out::msg> msg_receiver_;
 };
@@ -133,6 +195,9 @@ struct device {
 	uint32_t latency = 0;
 	std::chrono::system_clock::duration autosave_interval = std::chrono::milliseconds{DEFAULT_AUTOSAVE_MS};
 	return_bytes autosave_callback;
+	// Remembered so that they can be given to the device again if its sandbox is restarted.
+	immer::box<std::string> track_name;
+	std::optional<rgba32> track_color;
 	void* editor_window_native_handle = nullptr;
 	ext::id::plugin plugin_ext_id;
 	immer::box<std::string> error;
@@ -151,21 +216,27 @@ struct sandbox_flags {
 	int value = 0;
 };
 
+struct connection {
+	id::device out_dev_id;
+	id::device in_dev_id;
+	size_t out_port;
+	size_t in_port;
+};
+
 struct sandbox {
 	id::sandbox id;
 	id::group group;
 	sandbox_flags flags;
 	int ref_count = 0;
 	int generation = 0; // Incremented every time the sandbox is restarted.
+	// The activation which the sandbox was last told about, and which it hasn't yet been told to undo. Only a
+	// confirmation of this one counts. Zero means that it isn't supposed to be active.
+	uint64_t activation = 0;
 	immer::set<id::device> devices;
+	// Connections between devices which are both in this sandbox. The sandbox processes these itself, and they
+	// are remembered here so that they can be made again if the sandbox is restarted.
+	immer::set<connection> conns;
 	std::shared_ptr<sandbox_service> service;
-};
-
-struct cross_sbox_connection {
-	id::device out_dev_id;
-	id::device in_dev_id;
-	size_t out_port;
-	size_t in_port;
 };
 
 struct group {
@@ -177,7 +248,8 @@ struct group {
 	void* parent_window_handle = nullptr;
 	scuff::render_mode render_mode = scuff::render_mode::realtime;
 	immer::set<id::sandbox> sandboxes;
-	immer::set<cross_sbox_connection> cross_sbox_conns;
+	// Connections between devices which are in different sandboxes of the group. The client processes these.
+	immer::set<connection> cross_sbox_conns;
 	std::shared_ptr<group_service> service;
 };
 
@@ -221,6 +293,10 @@ struct data {
 
 static std::atomic_bool      initialized_ = false;
 static std::atomic_int       id_gen_      = 0;
+// How many threads are in audio_process right now. shutdown() waits for this to be zero before tearing anything down.
+static std::atomic_int       audio_users_ = 0;
+// Every activation of a sandbox gets its own number. (Never zero.)
+static std::atomic_uint64_t  activation_gen_ = 0;
 static std::unique_ptr<data> DATA_;
 
 // Side effects (sending messages to a sandbox, registering callbacks, calling back into the user's code)
@@ -257,7 +333,7 @@ auto transact(Fn fn) -> void {
 }
 
 [[nodiscard]] static
-auto operator==(const cross_sbox_connection& lhs, const cross_sbox_connection& rhs) -> bool {
+auto operator==(const connection& lhs, const connection& rhs) -> bool {
 	return lhs.out_dev_id == rhs.out_dev_id
 	    && lhs.in_dev_id == rhs.in_dev_id
 	    && lhs.out_port == rhs.out_port
@@ -295,8 +371,8 @@ auto set_error(model&& m, id::device id, std::string_view error) -> model {
 
 namespace std {
 
-template <> struct hash<scuff::cross_sbox_connection> {
-	[[nodiscard]] auto operator()(const scuff::cross_sbox_connection& conn) const -> size_t {
+template <> struct hash<scuff::connection> {
+	[[nodiscard]] auto operator()(const scuff::connection& conn) const -> size_t {
 		size_t seed = 0;
 		boost::hash_combine(seed, conn.out_dev_id.value);
 		boost::hash_combine(seed, conn.in_dev_id.value);

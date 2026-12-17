@@ -25,22 +25,76 @@ auto setup_editor_window(ez::main_t, sbox::app* app, const sbox::device& dev) ->
 }
 
 static
-auto hide(ez::main_t, sbox::app* app, sbox::device dev) -> void {
-	if (!dev.ui.window) {
-		return;
-	}
+// Destroys the plugin's GUI (it must have been created.)
+auto destroy_plugin_gui(ez::main_t, sbox::app* app, const sbox::device& dev) -> void {
 	switch (dev.type) {
 		case plugin_type::clap: { clap::shutdown_editor_window(ez::main, app, dev); break; }
 		case plugin_type::vst3: { /* Not implemented yet. */ break; }
 		default: break;
 	}
-	edwin::set(dev.ui.window, edwin::hide);
-	fu::debug_log("msg out -> device_editor_visible_changed");
-	app->msgs_out.lock()->push_back(scuff::msg::out::device_editor_visible_changed{dev.id.value, false, (int64_t)(edwin::get_native_handle(*dev.ui.window).value)});
-	app->model.update(ez::main, [dev](model&& m){
-		m.devices = m.devices.insert(dev);
+}
+
+enum class close_reason {
+	// The host asked for it, or the device is going away. The window is destroyed here.
+	host,
+	// The user closed the window. Edwin destroys the window itself, after telling us about it, on some platforms.
+	user,
+};
+
+static
+// Closes the editor of the device, if it has one open: the plugin's GUI is destroyed, then its window.
+// A device has a window exactly when the plugin's GUI has been created, so this is everything there is to undo.
+auto close_editor(ez::main_t, sbox::app* app, id::device dev_id, close_reason reason) -> void {
+	const auto m   = app->model.read(ez::main);
+	const auto dev = m.devices.find(dev_id);
+	if (!dev || !dev->ui.window) {
+		return;
+	}
+	const auto window        = dev->ui.window;
+	const auto native_handle = (int64_t)(edwin::get_native_handle(*window).value);
+	destroy_plugin_gui(ez::main, app, *dev);
+	// Forget about the window before it's destroyed, so nothing can refer to it afterwards.
+	app->model.update(ez::main, [dev_id](model&& m){
+		m.devices = m.devices.update_if_exists(dev_id, [](sbox::device dev) {
+			dev.ui.window = nullptr;
+			return dev;
+		});
 		return m;
 	});
+	if (reason == close_reason::host) {
+		edwin::destroy(window);
+	}
+	else {
+#if defined(__APPLE__)
+		// Edwin leaves the window object alone when the user closes it on macOS. It's destroyed on the next frame,
+		// not in the middle of the platform's handling of the close.
+		app->windows_to_destroy.push_back(window);
+#else
+		// Edwin destroys the window as soon as we return.
+#endif
+	}
+	fu::debug_log("msg out -> device_editor_visible_changed");
+	app->msgs_out.lock()->push_back(scuff::msg::out::device_editor_visible_changed{dev_id.value, false, native_handle});
+}
+
+static
+auto hide(ez::main_t, sbox::app* app, id::device dev_id) -> void {
+	close_editor(ez::main, app, dev_id, close_reason::host);
+}
+
+static
+auto close_all_editors(ez::main_t, sbox::app* app) -> void {
+	const auto devices = app->model.read(ez::main).devices;
+	for (const auto& dev : devices) {
+		close_editor(ez::main, app, dev.id, close_reason::host);
+	}
+}
+
+static
+auto destroy_closed_windows(ez::main_t, sbox::app* app) -> void {
+	for (const auto window : std::exchange(app->windows_to_destroy, {})) {
+		edwin::destroy(window);
+	}
 }
 
 static
@@ -62,7 +116,9 @@ auto show(ez::main_t, sbox::app* app, scuff::id::device dev_id, edwin::fn::on_wi
 		return;
 	}
 	if (device.ui.window) {
-		edwin::destroy(device.ui.window);
+		// It's already showing. (The plugin's GUI can only be created once, until it's destroyed.)
+		edwin::set(device.ui.window, edwin::visible{true});
+		return;
 	}
 	const auto result = create_gui(ez::main, app, device);
 	if (!result.success) {
@@ -71,19 +127,17 @@ auto show(ez::main_t, sbox::app* app, scuff::id::device dev_id, edwin::fn::on_wi
 	}
 	edwin::window_config cfg;
 	cfg.on_closed.fn = [app, dev_id, on_closed]{
-		const auto& device = app->model.read(ez::main).devices.at(dev_id);
-		gui::hide(ez::main, app, device);
+		close_editor(ez::main, app, dev_id, close_reason::user);
 		on_closed.fn();
 	};
-	cfg.on_resized.fn = [app, dev_id](edwin::size size) {
-		const auto& device = app->model.read(ez::main).devices.at(dev_id);
-		on_native_window_resize_impl(app, device, size);
+	auto on_resize = [app, dev_id](edwin::size size) {
+		if (const auto device = app->model.read(ez::main).devices.find(dev_id); device && device->ui.window) {
+			on_native_window_resize_impl(app, *device, size);
+		}
 	};
-	cfg.on_resizing.fn = [app, dev_id](edwin::size size) {
-		const auto& device = app->model.read(ez::main).devices.at(dev_id);
-		on_native_window_resize_impl(app, device, size);
-	};
-	cfg.parent    = app->options.parent_window;
+	cfg.on_resized.fn  = on_resize;
+	cfg.on_resizing.fn = on_resize;
+	cfg.parent      = app->options.parent_window;
 	cfg.icon.size   = app->window_icon.size;
 	cfg.icon.pixels = app->window_icon.pixels;
 	cfg.resizable   = {result.resizable};
@@ -94,18 +148,24 @@ auto show(ez::main_t, sbox::app* app, scuff::id::device dev_id, edwin::fn::on_wi
 	const auto wnd = edwin::create(cfg);
 	if (!wnd) {
 		fu::log(std::format("ERROR: Failed to create window for device '{}'", dev_id.value));
+		destroy_plugin_gui(ez::main, app, device);
 		return;
 	}
 	device.ui.window = wnd;
-	fu::debug_log("msg out -> device_editor_visible_changed");
-	app->msgs_out.lock()->push_back(scuff::msg::out::device_editor_visible_changed{device.id.value, true, (int64_t)(edwin::get_native_handle(*wnd).value)});
-	if (!setup_editor_window(ez::main, app, device)) {
-		fu::log(std::format("ERROR: Failed to setup clap editor window for device '{}'", dev_id.value));
-	}
-	app->model.update(ez::main, [device](model&& m){
-		m.devices = m.devices.insert(device);
+	app->model.update(ez::main, [dev_id, wnd](model&& m){
+		m.devices = m.devices.update_if_exists(dev_id, [wnd](sbox::device dev) {
+			dev.ui.window = wnd;
+			return dev;
+		});
 		return m;
 	});
+	if (!setup_editor_window(ez::main, app, device)) {
+		fu::log(std::format("ERROR: Failed to setup clap editor window for device '{}'", dev_id.value));
+		close_editor(ez::main, app, dev_id, close_reason::host);
+		return;
+	}
+	fu::debug_log("msg out -> device_editor_visible_changed");
+	app->msgs_out.lock()->push_back(scuff::msg::out::device_editor_visible_changed{device.id.value, true, (int64_t)(edwin::get_native_handle(*wnd).value)});
 }
 
 } // scuff::sbox::gui

@@ -16,7 +16,10 @@
 #include <cs_plain_guarded.h>
 #include <edwin.hpp>
 #include <ez.hpp>
+#include <map>
 #include <memory>
+#include <thread>
+#include <vector>
 #pragma warning(push, 0)
 #include <immer/box.hpp>
 #include <immer/flex_vector.hpp>
@@ -46,7 +49,11 @@ struct port_conn {
 struct device_service {
 	shm::device shm;
 	std::optional<window_size_f> scheduled_window_resize;
+	// Events which arrived by message, for the audio thread. While the audio thread is running, only it takes from this.
 	rwq<scuff::event> input_events_from_main = rwq<scuff::event>(EVENT_PORT_SIZE);
+	// Events for a device which isn't active, which the audio thread took from the shared memory. The main thread
+	// gives them to the plugin (an inactive plugin's parameters are flushed on the main thread.)
+	rwq<scuff::event> input_events_for_main = rwq<scuff::event>(EVENT_PORT_SIZE);
 	std::chrono::steady_clock::time_point next_save = std::chrono::steady_clock::now();
 	std::atomic_int dirty_marker    = 0;
 	std::atomic_int autosave_marker = 0;
@@ -110,6 +117,17 @@ struct app {
 	uint64_t                          last_heartbeat_value = 0;
 	// Incremented when the audio thread starts a cycle, and again when it finishes it. So it's odd while a cycle is in progress.
 	std::atomic<uint64_t>             audio_cycle = 0;
+	std::atomic<std::thread::id>      audio_thread_id;
+	// The main thread asks the audio thread to call stop_processing on devices which have been deactivated, because
+	// that has to happen on the audio thread, and the client might not be running processing cycles at the time.
+	std::atomic<uint64_t>             stop_processing_requests = 0;
+	std::atomic<uint64_t>             stop_processing_done     = 0;
+	// How many devices are using each CLAP entry. clap_plugin_entry.init is called when the first device
+	// of a plugin file is created and deinit when the last one is destroyed. Main thread only.
+	std::map<const clap_plugin_entry_t*, int> clap_entry_refs;
+	// Windows which were closed by the user, which edwin doesn't destroy itself on every platform. They are
+	// destroyed on the next frame, not in the middle of the platform's handling of the close.
+	std::vector<edwin::window*>       windows_to_destroy;
 	msg::out::buf                     reusable_msg_out_buf;
 	sbox::icon                        window_icon;
 };

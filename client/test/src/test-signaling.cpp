@@ -1,6 +1,7 @@
 // Tests of the lower-level pieces which the client and the sandbox are built on. None of these start a sandbox.
 
 #include "test-utils.hpp"
+#include "common-events-clap.hpp"
 #include "common-ipc-event.hpp"
 #include "common-message-send-rcv.hpp"
 #include "common-shm.hpp"
@@ -280,4 +281,67 @@ TEST_CASE("deserialization: a message which lies about its size is an error") {
 	const uint64_t type = 9999;
 	std::memcpy(no_such_type.data(), &type, sizeof(type));
 	CHECK_THROWS(deserialize(no_such_type, &out));
+}
+
+TEST_CASE("message queue: a message which makes no sense is dropped, and the ones around it still arrive") {
+	static scuff::shm::msg_buffer ring;
+	const auto send    = [](const std::byte* bytes, size_t count) { return ring.write(bytes, count); };
+	const auto receive = [](std::byte* bytes, size_t count) { return ring.read(bytes, count); };
+	scuff::msg::sender<scuff::msg::in::msg> sender;
+	scuff::msg::receiver<scuff::msg::in::msg> receiver;
+	sender.enqueue(scuff::msg::in::device_erase{1});
+	sender.send(send);
+	// A message whose size is fine but whose contents are nonsense (a variant index which doesn't exist.)
+	const std::vector<std::byte> garbage(16, std::byte{0xFF});
+	const size_t garbage_size = garbage.size();
+	REQUIRE(ring.write(reinterpret_cast<const std::byte*>(&garbage_size), sizeof(garbage_size)) == sizeof(garbage_size));
+	REQUIRE(ring.write(garbage.data(), garbage.size()) == garbage.size());
+	sender.enqueue(scuff::msg::in::device_erase{2});
+	sender.enqueue(scuff::msg::in::device_erase{3});
+	sender.send(send);
+	const auto received = receiver.receive(receive);
+	REQUIRE(received.size() == 3);
+	CHECK(std::get<scuff::msg::in::device_erase>(received[0]).dev_id == 1);
+	CHECK(std::get<scuff::msg::in::device_erase>(received[1]).dev_id == 2);
+	CHECK(std::get<scuff::msg::in::device_erase>(received[2]).dev_id == 3);
+	CHECK(receiver.take_errors().size() == 1);
+	CHECK(receiver.take_errors().empty());
+}
+
+TEST_CASE("serialization: a bool is one byte, and only 0 or 1") {
+	const auto msg = scuff::msg::out::msg{scuff::msg::out::device_editor_visible_changed{7, true, 1234}};
+	auto bytes = serialize(msg);
+	scuff::msg::out::msg out;
+	REQUIRE_NOTHROW(deserialize(bytes, &out));
+	const auto& changed = std::get<scuff::msg::out::device_editor_visible_changed>(out);
+	CHECK(changed.dev_id == 7);
+	CHECK(changed.visible);
+	CHECK(changed.native_handle == 1234);
+	// Bytes left over at the end mean the message isn't what it claims to be.
+	auto longer = bytes;
+	longer.push_back(std::byte{0});
+	CHECK_THROWS(deserialize(longer, &out));
+}
+
+TEST_CASE("events: a note expression keeps its channel on the way to the plugin and back") {
+	scuff::events::note_expression e{};
+	e.header.event_type = scuff::events::type::note_expression;
+	e.id         = scuff::events::note_expression_id::volume;
+	e.note_id    = 3;
+	e.port_index = 1;
+	e.channel    = 9;
+	e.key        = 60;
+	e.value      = 0.5;
+	const auto to_clap = scuff::events::clap::scuff_to_clap_conversion_fns{
+		[](scuff::idx::param) -> void* { return nullptr; },
+		[](scuff::idx::param p) -> clap_id { return clap_id(p.value); }};
+	const auto from_clap = scuff::events::clap::clap_to_scuff_conversion_fns{
+		[](clap_id id) -> scuff::idx::param { return {size_t(id)}; }};
+	const auto clap_event = scuff::events::clap::from_scuff(scuff::event{e}, to_clap);
+	CHECK(std::get<clap_event_note_expression_t>(clap_event).channel == 9);
+	const auto back = std::get<scuff::events::note_expression>(scuff::events::clap::to_scuff(clap_event, from_clap));
+	CHECK(back.channel == 9);
+	CHECK(back.key == 60);
+	CHECK(back.note_id == 3);
+	CHECK(back.value == 0.5);
 }

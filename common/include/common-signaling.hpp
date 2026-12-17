@@ -31,6 +31,8 @@ enum class client_wait_result {
 enum class sandbox_wait_result {
 	signaled,
 	stop_requested,
+	// The sandbox woke its own audio thread to do something which isn't a processing cycle.
+	interrupted,
 };
 
 // Every processing cycle has an epoch number (always > 0.) The client starts a cycle by
@@ -154,7 +156,9 @@ auto wait_for_cycle_done(signaling::clientside_group group, std::chrono::millise
 [[nodiscard]] static
 // The sandbox process calls this to wait for a signal from the client that it should begin its processing.
 // On success, `epoch` is the cycle that needs to be processed.
-auto wait_for_work_begin(signaling::sandboxside_sandbox sandbox, scuff::stop_token stop_token, uint64_t* epoch) -> sandbox_wait_result {
+// `interrupted` is checked whenever the thread wakes up without any new work. The sandbox can wake its own audio
+// thread (by setting work_begin) to get it to do something else, and it returns `interrupted` if that's the case.
+auto wait_for_work_begin(signaling::sandboxside_sandbox sandbox, scuff::stop_token stop_token, uint64_t* epoch, auto interrupted) -> sandbox_wait_result {
 	for (;;) {
 		sandbox.local->work_begin.wait();
 		if (stop_token.stop_requested()) {
@@ -168,7 +172,15 @@ auto wait_for_work_begin(signaling::sandboxside_sandbox sandbox, scuff::stop_tok
 			*epoch                    = work_epoch;
 			return sandbox_wait_result::signaled;
 		}
+		if (interrupted()) {
+			return sandbox_wait_result::interrupted;
+		}
 	}
+}
+
+[[nodiscard]] static
+auto wait_for_work_begin(signaling::sandboxside_sandbox sandbox, scuff::stop_token stop_token, uint64_t* epoch) -> sandbox_wait_result {
+	return wait_for_work_begin(sandbox, stop_token, epoch, [] { return false; });
 }
 
 static

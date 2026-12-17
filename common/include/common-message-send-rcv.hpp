@@ -9,6 +9,8 @@
 #include <vector>
 #include <cs_plain_guarded.h>
 #include <iostream>
+#include <string>
+#include <utility>
 
 namespace lg = libguarded;
 
@@ -76,18 +78,32 @@ struct receiver {
 					byte_buffer_.resize(bytes_remaining_);
 					continue;
 				}
-				// Finished receiving all the bytes for a message
-				MsgT msg;
-				deserialize(byte_buffer_, &msg);
-				msg_buffer_.push_back(msg);
+				// Finished receiving all the bytes for a message. Whatever happens next, the next thing in the
+				// stream is the size of the next message, so the receiver is ready for that before the message
+				// is looked at. A message which doesn't make sense is an error, but it doesn't desynchronize the stream.
 				msg_size_        = 0;
 				bytes_remaining_ = 0;
+				MsgT msg;
+				try {
+					deserialize(byte_buffer_, &msg);
+				}
+				catch (const std::exception& err) {
+					// Dropped. The messages around it are still good. See take_errors().
+					errors_.push_back(err.what());
+					continue;
+				}
+				msg_buffer_.push_back(msg);
 				continue;
 			}
 			// Setup to receive the size of the next message
 			byte_buffer_.resize(sizeof(size_t));
 			bytes_remaining_ = sizeof(size_t);
 		}
+	}
+	// Messages which arrived intact but didn't make sense, since the last call. They were dropped.
+	[[nodiscard]]
+	auto take_errors() -> std::vector<std::string> {
+		return std::exchange(errors_, {});
 	}
 	// Throw away any partially received message.
 	auto reset() -> void {
@@ -97,6 +113,7 @@ struct receiver {
 		msg_size_        = 0;
 	}
 private:
+	std::vector<std::string> errors_;
 	std::vector<MsgT> msg_buffer_;
 	std::vector<std::byte> byte_buffer_;
 	size_t bytes_remaining_ = 0;

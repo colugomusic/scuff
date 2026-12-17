@@ -9,6 +9,7 @@
 #include "common-render-mode.hpp"
 #include "common-types.hpp"
 #include <chrono>
+#include <expected>
 #include <functional>
 #include <optional>
 #include <stdexcept>
@@ -74,15 +75,46 @@ struct scan_flags {
 	int value = 0;
 };
 
-struct create_device_result {
-	id::device id;
-	bool success = false;
+// Why a request to a sandbox has no result.
+enum class request_error {
+	// The sandbox stopped before it answered, or it wasn't running when the request was made.
+	sandbox_not_running,
+	// The sandbox answered, but it couldn't do what was asked (e.g. the plugin failed to save its state, or the
+	// parameter doesn't exist.) The details are reported to the group's on_sbox_error callback.
+	failed,
+	// The device's plugin hasn't been found by a scan (yet.) See create_device.
+	plugin_not_found,
 };
 
-struct load_device_result {
+[[nodiscard]] inline
+auto to_string(request_error error) -> std::string_view {
+	switch (error) {
+		case request_error::sandbox_not_running: return "The sandbox is not running.";
+		case request_error::failed:              return "The sandbox could not do it.";
+		case request_error::plugin_not_found:    return "The plugin has not been found.";
+		default:                                 return "Unknown error.";
+	}
+}
+
+template <typename T>
+using request_result = std::expected<T, request_error>;
+
+// A device whose creation fails still exists (see create_device), so the error says which device it is.
+struct create_device_error {
 	id::device id;
-	bool success = false;
+	request_error error;
 };
+
+// The device, or why it couldn't be created.
+using create_device_result = std::expected<id::device, create_device_error>;
+
+// The ID of the device, whether or not it was created successfully.
+[[nodiscard]] inline
+auto device_id(const create_device_result& result) -> id::device {
+	return result ? *result : result.error().id;
+}
+
+using load_device_result = request_result<void>;
 
 using bytes = std::vector<std::byte>;
 
@@ -97,7 +129,6 @@ struct output_event {
 };
 
 using on_device_editor_visible_changed = std::function<auto (id::device dev, bool visible, int64_t native_handle) -> void>;
-using on_device_state_load             = std::function<auto (load_device_result result) -> void>;
 using on_device_late_create            = std::function<auto (create_device_result result) -> void>;
 using on_device_flags_changed          = std::function<auto (id::device dev) -> void>;
 using on_device_ports_changed          = std::function<auto (id::device dev) -> void>;
@@ -117,10 +148,11 @@ using on_scan_error                    = std::function<auto (std::string_view er
 using on_scan_started                  = std::function<auto () -> void>;
 using on_scan_warning                  = std::function<auto (std::string_view warning) -> void>;
 using return_bytes                     = std::function<auto (const scuff::bytes& bytes) -> void>;
+using return_state                     = std::function<auto (const request_result<scuff::bytes>& state) -> void>;
 using return_create_device_result      = std::function<auto (create_device_result result) -> void>;
 using return_load_device_result        = std::function<auto (load_device_result result) -> void>;
-using return_double                    = std::function<auto (double value) -> void>;
-using return_string                    = std::function<auto (std::string_view text) -> void>;
+using return_double                    = std::function<auto (request_result<double> value) -> void>;
+using return_string                    = std::function<auto (request_result<std::string_view> text) -> void>;
 using write_audio                      = std::function<auto (float* floats) -> void>;
 using read_audio                       = std::function<auto (const float* floats) -> void>;
 using get_input_events_count           = std::function<auto () -> size_t>;
@@ -248,12 +280,14 @@ auto close_all_editors(void) -> void;
 // Connect the audio output of one device to the audio input of another device.
 //  - The devices don't have to belong to the same sandbox - the connections are allowed
 //    to cross from one sandbox to another, within the same sandbox group.
+//  - An input port can only have one connection. Throws if something is already connected to it.
+//    (An output port can be connected to any number of inputs.)
 auto connect(id::device dev_out, size_t port_out, id::device dev_in, size_t port_in) -> void;
 
 // Create a device and add it to the sandbox, synchronously.
 //  - This involves a round-trip to the sandbox process.
 //  - If the device fails to load, it will still be created, but it will be in an unloaded
-//    state.
+//    state. The error in the result carries its ID.
 //  - You can create a device with an ext::id that hasn't been scanned yet. It will be
 //    created in an unloaded state and will remain that way until the plugin is found by
 //    a future scan where the retry_failed_devices flag is set.
@@ -264,6 +298,7 @@ auto create_device(id::sandbox sbox, plugin_type type, ext::id::plugin plugin_id
 
 // Create a device and add it to the sandbox asynchronously.
 //  - When the operation is complete, the callback will be called on the next call to ui_update(group).
+//  - If the sandbox stops before it answers, the result is a failure.
 //  - Before the operation is complete, the returned device ID will be valid, but the device will be in an unloaded state.
 [[nodiscard]]
 auto create_device_async(id::sandbox sbox, id::plugin plugin_id, return_create_device_result fn) -> id::device;
@@ -294,6 +329,8 @@ auto disconnect(id::device dev_out, size_t port_out, id::device dev_in, size_t p
 // - This involves a round-trip to the sandbox process.
 // - The target device can belong to a different sandbox.
 // - The target device can belong to a different group.
+// - If the plugin hasn't been found by a scan, the result is request_error::plugin_not_found straight away. The new
+//   device still exists, in an unloaded state, like one made by create_device for a plugin which isn't known yet.
 [[nodiscard]]
 auto duplicate(id::device dev, id::sandbox sbox) -> create_device_result;
 
@@ -389,11 +426,13 @@ auto get_plugfile(id::plugin plugin) -> id::plugfile;
 
 // Get the current value of the parameter, synchronously.
 //  - This involves a round-trip to the sandbox process.
+//  - Throws if there is no value (see request_error.)
 [[nodiscard]]
 auto get_value(id::device dev, idx::param param) -> double;
 
 // Get the current value of the parameter, asynchronously.
 //  - When the result is ready, call the given function with it on the next call to ui_update(group).
+//  - If there is no value, the function is called with the reason why.
 auto get_value_async(id::device dev, idx::param param, return_double fn) -> void;
 
 // Returns the plugin vendor.
@@ -435,11 +474,13 @@ auto get_type(id::plugin plugin) -> plugin_type;
 
 // Calculate the string representation of the given value, synchronously.
 // - This involves a round-trip to the sandbox process.
+// - Throws if there is no text (see request_error.) The text itself can be empty.
 [[nodiscard]]
 auto get_value_text(id::device dev, idx::param param, double value) -> std::string;
 
 // Calculate the string representation of the given value, asynchronously.
 //  - When it is ready, call the given function with it, on the next call to ui_update(group).
+//  - If there is no text, the function is called with the reason why. (The text itself can be empty.)
 auto get_value_text_async(id::device dev, idx::param param, double value, return_string fn) -> void;
 
 // Return a list of plugins which at least appear to be working
@@ -486,13 +527,14 @@ auto is_running(id::sandbox sbox) -> bool;
 auto is_scanning(void) -> bool;
 
 // Load the device state and block until the operation is complete.
-// Returns true if the device was loaded successfully.
+// Returns the reason why, if the state couldn't be loaded.
 [[nodiscard]]
-auto load(id::device dev, const scuff::bytes& bytes) -> bool;
+auto load(id::device dev, const scuff::bytes& bytes) -> load_device_result;
 
 // Load the device state, asynchronously.
 //  - When the operation is complete, call the given function,
 //    on the next call to ui_update(group).
+//  - If the sandbox stops (or isn't running) before it answers, the result is a failure.
 auto load_async(id::device dev, const scuff::bytes& bytes, return_load_device_result fn) -> void;
 
 // "Reset" all devices (kill reverb tails, etc.)
@@ -511,13 +553,14 @@ auto save(id::device dev) -> scuff::bytes;
 // Save the device state, asynchronously.
 //  - When the operation is complete, call the given function with the result,
 //    on the next call to ui_update(group).
-auto save_async(id::device dev, return_bytes fn) -> void;
+//  - If there is no state, the function is called with the reason why.
+auto save_async(id::device dev, return_state fn) -> void;
 
 // Like save_async, except that the function is not held back until the next call to ui_update.
 // It is called as soon as the state is returned, by a thread which is internal to this library.
 // The function must be safe to call from any thread, and it must not call into this library.
-// The bytes are empty if the device couldn't be saved.
-auto save_async_direct(id::device dev, return_bytes fn) -> void;
+// If there is no state, the function is called with the reason why.
+auto save_async_direct(id::device dev, return_state fn) -> void;
 
 // Scan the system for plugins. If the scanner process is already
 // running, it is restarted.

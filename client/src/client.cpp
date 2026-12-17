@@ -58,15 +58,31 @@ auto launched(const sandbox& sbox) -> bool {
 
 [[nodiscard]] static
 auto is_processing(const sandbox& sbox) -> bool {
-	return launched(sbox) && confirmed_active(sbox) && sbox.service->proc.running();
+	return launched(sbox) && confirmed_active(sbox) && sbox.service->is_alive();
+}
+
+[[nodiscard]] static
+// The client may only touch a device's shared buffers while its sandbox's audio thread isn't using them, i.e.
+// when the sandbox is processing and has finished the last cycle it was given. (A sandbox which is late is still
+// in that cycle.)
+auto can_write_to_sandbox(ez::audio_t, const sandbox& sbox) -> bool {
+	if (!is_processing(sbox)) {
+		return false;
+	}
+	const auto sbox_signaler = signaling::clientside_sandbox{&sbox.service->shm.signaling, &sbox.service->shm.data->signaling};
+	return signaling::is_idle(sbox_signaler);
 }
 
 static
 auto write_audio_input(ez::audio_t, const scuff::model& m, const scuff::audio_input& input) -> void {
 	if (const auto dev = m.devices.find(input.dev_id)) {
+		const auto sbox = m.sandboxes.find(dev->sbox);
+		if (!sbox || !can_write_to_sandbox(ez::audio, *sbox)) {
+			return;
+		}
 		if (has_remote(*dev) && dev->service->shm.data) {
 			const auto audio_in = shm::audio_in(dev->service->shm);
-			if (input.port_index < audio_in.size()) {
+			if (input.port_index < audio_in.size() && input.write_to) {
 				input.write_to(audio_in[input.port_index].data());
 			}
 		}
@@ -82,6 +98,9 @@ auto write_audio_inputs(ez::audio_t, const scuff::model& m, const scuff::audio_i
 
 static
 auto write_input_events(ez::audio_t, const scuff::model& m, const scuff::group& group, const scuff::input_events& input_events) -> void {
+	if (!input_events.count || !input_events.pop) {
+		return;
+	}
 	bc::static_vector<scuff::input_event, EVENT_PORT_SIZE> event_buffer;
 	// Clamp before resizing. The buffer has a fixed capacity.
 	const auto events_to_pop = std::min(size_t(EVENT_PORT_SIZE), size_t(input_events.count()));
@@ -94,10 +113,10 @@ auto write_input_events(ez::audio_t, const scuff::model& m, const scuff::group& 
 			// The remote device doesn't exist (yet.) Drop the event.
 			continue;
 		}
-		// The sandbox only reads these events in lock-step with the audio, so only write them when that's what it's doing.
-		// If it isn't, then the sandbox's main thread is the one which empties the buffer, and two threads can't share it.
+		// The sandbox only reads these events in lock-step with the audio, so only write them when that's what it's doing,
+		// and only between cycles. Otherwise the sandbox could be reading (or emptying) the buffer at the same time.
 		const auto sbox = m.sandboxes.find(dev->sbox);
-		if (!sbox || !is_processing(*sbox)) {
+		if (!sbox || !can_write_to_sandbox(ez::audio, *sbox)) {
 			// Sent later by the poll thread, which gets it to the sandbox another way. If the queue is full then
 			// the event is dropped, which can only happen if nothing is taking them.
 			std::ignore = group.service->deferred_events.try_enqueue(event);
@@ -136,7 +155,9 @@ auto read_audio_output(ez::audio_t, const scuff::model& m, const audio_output& o
 static
 auto read_audio_outputs(ez::audio_t, const scuff::model& m, const scuff::group& group, const audio_outputs& outputs) -> void {
 	for (const auto& output : outputs) {
-		read_audio_output(ez::audio, m, output, group.service->zeros.data());
+		if (output.read_from) {
+			read_audio_output(ez::audio, m, output, group.service->zeros.data());
+		}
 	}
 }
 
@@ -145,7 +166,9 @@ auto read_zeros(ez::audio_t, const scuff::group& group, const audio_outputs& out
 	// This buffer is allocated when the group is created. It's never written to.
 	const auto& zeros = group.service->zeros;
 	for (const auto& output : outputs) {
-		output.read_from(zeros.data());
+		if (output.read_from) {
+			output.read_from(zeros.data());
+		}
 	}
 }
 
@@ -161,7 +184,7 @@ auto read_output_events(ez::audio_t, const scuff::model& m, const scuff::group& 
 			if (dev && has_remote(*dev) && dev->service->shm.data) {
 				auto& buffer = dev->service->shm.data->events_out;
 				// The sandbox is not trusted. Its idea of how many events there are might be nonsense.
-				if (buffer.size() <= buffer.capacity()) {
+				if (output_events.push && buffer.size() <= buffer.capacity()) {
 					for (const auto& event : buffer) {
 						output_events.push({dev_id, event});
 					}
@@ -280,7 +303,7 @@ auto do_sandbox_processing(ez::audio_t, const ez::immutable<model>& audio, const
 			if (sbox_signaler.shm->work_epoch.load(std::memory_order_acquire) != epoch) {
 				continue;
 			}
-			if (!signaling::is_done(sbox_signaler, epoch) && sandbox->service->proc.running()) {
+			if (!signaling::is_done(sbox_signaler, epoch) && sandbox->service->is_alive()) {
 				return false;
 			}
 		}
@@ -295,7 +318,14 @@ auto do_sandbox_processing(ez::audio_t, const ez::immutable<model>& audio, const
 
 static
 auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::confirm_activated& msg) -> void {
-	transact([id = sbox.id](model&& m, effects&) {
+	transact([id = sbox.id, activation = msg.activation](model&& m, effects&) {
+		// Only a confirmation of the activation the sandbox was most recently told about counts. One which arrives
+		// late, after the sandbox has been told to deactivate (and maybe activate again), is out of date. The sandbox
+		// is about to deactivate, or hasn't got to the latest activation yet, and mustn't be signaled in the meantime.
+		const auto current = m.sandboxes.find(id);
+		if (!current || current->activation == 0 || current->activation != activation) {
+			return m;
+		}
 		m.sandboxes = m.sandboxes.update_if_exists(id, [](sandbox sbox) {
 			sbox.flags.value |= sandbox_flags::confirmed_active;
 			return sbox;
@@ -328,7 +358,7 @@ auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_creat
 	transact([&msg](model&& m, effects&){
 		return set_error(std::move(m), {msg.dev_id}, "Failed to create remote device.");
 	});
-	call(sbox.service->return_buffers.device_create_results, msg.callback, create_device_result{{msg.dev_id}, false});
+	call(sbox.service->return_buffers.device_create_results, msg.callback, create_device_result{std::unexpect, create_device_error{{msg.dev_id}, request_error::failed}});
 }
 
 static
@@ -347,17 +377,17 @@ auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_creat
 		});
 		return m;
 	});
-	call(sbox.service->return_buffers.device_create_results, msg.callback, create_device_result{{msg.dev_id}, true});
+	call(sbox.service->return_buffers.device_create_results, msg.callback, create_device_result{id::device{msg.dev_id}});
 }
 
 static
 auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_load_fail& msg) -> void {
-	call(sbox.service->return_buffers.device_load_results, msg.callback, load_device_result{{msg.dev_id}, false});
+	call(sbox.service->return_buffers.device_load_results, msg.callback, load_device_result{std::unexpect, request_error::failed});
 }
 
 static
 auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_load_success& msg) -> void {
-	call(sbox.service->return_buffers.device_load_results, msg.callback, load_device_result{{msg.dev_id}, true});
+	call(sbox.service->return_buffers.device_load_results, msg.callback, load_device_result{});
 }
 
 static
@@ -433,24 +463,56 @@ auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::report_warni
 
 static
 auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::return_param_value& msg) -> void {
-	call(sbox.service->return_buffers.doubles, msg.callback, msg.value);
+	call(sbox.service->return_buffers.doubles, msg.callback, request_result<double>{msg.value});
+}
+
+static
+auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::return_param_value_fail& msg) -> void {
+	call(sbox.service->return_buffers.doubles, msg.callback, std::unexpected{request_error::failed});
 }
 
 static
 auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::return_param_value_text& msg) -> void {
-	call(sbox.service->return_buffers.strings, msg.callback, msg.text);
+	call(sbox.service->return_buffers.strings, msg.callback, request_result<std::string_view>{msg.text});
+}
+
+static
+auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::return_param_value_text_fail& msg) -> void {
+	call(sbox.service->return_buffers.strings, msg.callback, std::unexpected{request_error::failed});
 }
 
 static
 auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::return_requested_state& msg) -> void {
-	call(sbox.service->return_buffers.states, msg.callback, msg.bytes);
+	call(sbox.service->return_buffers.states, msg.callback, request_result<scuff::bytes>{msg.bytes});
+}
+
+static
+auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::return_requested_state_fail& msg) -> void {
+	call(sbox.service->return_buffers.states, msg.callback, request_result<scuff::bytes>{std::unexpect, request_error::failed});
 }
 
 static
 auto msg_from_sandbox(poll_t, const sandbox& sbox, const msg::out::msg& msg) -> void {
 	 const auto proc = [sbox](const auto& msg) -> void { msg_from_sandbox_(poll, sbox, msg); };
 	 try                               { fast_visit(proc, msg); }
-	 catch (const std::exception& err) { ui::error(poll, err.what()); }
+	 catch (const std::exception& err) { ui::error(poll, sbox, err.what()); }
+}
+
+static
+auto remove_device_shm(const sandbox& sbox) -> void {
+	if (!sbox.service) {
+		return;
+	}
+	for (const auto dev_id : sbox.devices) {
+		bip::shared_memory_object::remove(shm::make_device_id(sbox.service->get_shmid(), dev_id).c_str());
+	}
+}
+
+static
+auto report_receive_errors(poll_t, const sandbox& sbox) -> void {
+	for (const auto& error : sbox.service->take_receive_errors()) {
+		ui::error(poll, sbox, std::format("Dropped a bad message from sandbox {}: {}", sbox.id.value, error));
+	}
 }
 
 static
@@ -470,12 +532,17 @@ auto on_sandbox_stopped(poll_t, const sandbox& sbox) -> void {
 		}
 		m.sandboxes = m.sandboxes.update_if_exists(id, [](sandbox sbox) {
 			sbox.flags.value &= ~(sandbox_flags::launched | sandbox_flags::confirmed_active);
+			sbox.activation   = 0;
 			return sbox;
 		});
 		return m;
 	});
-	// Nobody is ever going to answer these. Let go of them.
-	discard_pending(&sbox.service->return_buffers);
+	// Nobody is ever going to answer these.
+	fail_pending(&sbox.service->return_buffers);
+	// The sandbox may have created shared memory for devices which we never heard about, or heard about but
+	// haven't opened yet. Nothing else is going to remove it. (Shared memory which we do have open stays usable
+	// until we let go of it.)
+	remove_device_shm(sbox);
 	const auto m = DATA_->model.read(poll);
 	if (const auto group = m.groups.find(sbox.group)) {
 		// Wake the audio thread if it is waiting for this sandbox.
@@ -486,25 +553,32 @@ auto on_sandbox_stopped(poll_t, const sandbox& sbox) -> void {
 
 static
 auto process_sandbox_messages(poll_t, const sandbox& sbox) -> void {
-	if (launched(sbox) && !sbox.service->proc.running()) {
+	if (!sbox.service) {
+		return;
+	}
+	if (!launched(sbox)) {
+		// The sandbox has stopped and hasn't been restarted. Anything asked of it since then is never going to be answered.
+		fail_pending(&sbox.service->return_buffers);
+		return;
+	}
+	// The poll thread is the only one which asks the OS whether the process is still alive.
+	if (!sbox.service->poll_alive()) {
 		on_sandbox_stopped(poll, sbox);
 		return;
 	}
-	if (sbox.service) {
-		try {
-			sbox.service->send_msgs_to_sandbox();
-			const auto& msgs = sbox.service->receive_msgs_from_sandbox();
-			for (const auto& msg : msgs) {
-				msg_from_sandbox(poll, sbox, msg);
-			}
+	try {
+		sbox.service->send_msgs_to_sandbox();
+		const auto& msgs = sbox.service->receive_msgs_from_sandbox();
+		for (const auto& msg : msgs) {
+			msg_from_sandbox(poll, sbox, msg);
 		}
-		catch (const std::exception& err) {
-			// The message stream from the sandbox is corrupt or otherwise unusable. Don't trust the process any more.
-			ui::error(poll, std::format("Communication with sandbox failed: {}", err.what()));
-			if (sbox.service->proc.running()) {
-				sbox.service->proc.terminate();
-			}
-		}
+		report_receive_errors(poll, sbox);
+	}
+	catch (const std::exception& err) {
+		// The message stream from the sandbox is corrupt or otherwise unusable. Don't trust the process any more.
+		report_receive_errors(poll, sbox);
+		ui::error(poll, sbox, std::format("Communication with sandbox failed: {}", err.what()));
+		sbox.service->terminate();
 	}
 }
 
@@ -518,7 +592,7 @@ auto process_sandbox_messages(poll_t) -> void {
 
 static
 auto update_saved_state_with_returned_bytes(ez::nort_t, id::device dev_id, const scuff::bytes& bytes) -> void {
-	DATA_->model.update(ez::nort, [dev_id, &bytes](model&& m){
+	DATA_->model.update_publish(ez::nort, [dev_id, &bytes](model&& m){
 		if (auto ptr = m.devices.find(dev_id)) {
 			auto dev = *ptr;
 			dev.last_saved_state = bytes;
@@ -531,31 +605,31 @@ auto update_saved_state_with_returned_bytes(ez::nort_t, id::device dev_id, const
 // FIXME: no need to request state from sandbox process if state is not marked dirty
 
 static
-auto save_async(ez::nort_t, const scuff::device& dev, return_bytes return_bytes_fn, bool return_to_ui) -> void {
+auto save_async(ez::nort_t, const scuff::device& dev, return_state return_state_fn, bool return_to_ui) -> void {
 	const auto m = DATA_->model.read(ez::nort);
 	const auto sbox = m.sandboxes.at(dev.sbox);
-	auto wrapper_fn = [dev_id = dev.id, sbox, return_bytes_fn, return_to_ui](const scuff::bytes& bytes){
-		// An empty state means the sandbox couldn't save the device. Don't throw away the state we have.
-		if (!bytes.empty()) { update_saved_state_with_returned_bytes(ez::nort, dev_id, bytes); }
+	auto wrapper_fn = [dev_id = dev.id, group = sbox.group, return_state_fn, return_to_ui](const request_result<scuff::bytes>& state){
+		// If there's no new state, the one we have is kept.
+		if (state) { update_saved_state_with_returned_bytes(ez::nort, dev_id, *state); }
 		if (return_to_ui) {
-			ui::enqueue(ez::nort, sbox, [bytes, return_bytes_fn](const group_ui&){ return_bytes_fn(bytes); });
+			ui::enqueue(ez::nort, group, [state, return_state_fn](const group_ui&){ return_state_fn(state); });
 		}
 		else {
-			return_bytes_fn(bytes);
+			return_state_fn(state);
 		}
 	};
 	sbox.service->enqueue(msg::in::device_request_state{dev.id.value, sbox.service->return_buffers.states.put(wrapper_fn)});
 }
 
 static
-auto save_async(ez::nort_t, id::device dev_id, return_bytes fn, bool return_to_ui) -> void {
+auto save_async(ez::nort_t, id::device dev_id, return_state fn, bool return_to_ui) -> void {
 	const auto m = DATA_->model.read(ez::nort);
 	save_async(ez::nort, m.devices.at(dev_id), fn, return_to_ui);
 }
 
 [[nodiscard]] static
 auto is_running(const sandbox& sbox) -> bool {
-	return sbox.service && launched(sbox) && sbox.service->proc.running();
+	return sbox.service && launched(sbox) && sbox.service->is_alive();
 }
 
 [[nodiscard]] static
@@ -613,13 +687,19 @@ auto poll_thread(scuff::stop_token stop_token) -> void {
 	}
 }
 
-static
+[[nodiscard]] static
 // Tell a sandbox to activate its plugins for the group.
-auto queue_activation(effects& fx, const std::shared_ptr<sandbox_service>& service, const scuff::group& group) -> void {
-	fx.add([service, sr = group.sample_rate, mode = group.render_mode] {
-		service->enqueue(scuff::msg::in::activate{sr});
+auto queue_activation(model&& m, effects& fx, id::sandbox sbox_id, const scuff::group& group) -> model {
+	const auto activation = ++activation_gen_;
+	m.sandboxes = m.sandboxes.update_if_exists(sbox_id, [activation](sandbox sbox) {
+		sbox.activation = activation;
+		return sbox;
+	});
+	fx.add([service = m.sandboxes.at(sbox_id).service, sr = group.sample_rate, mode = group.render_mode, activation] {
+		service->enqueue(scuff::msg::in::activate{sr, activation});
 		service->enqueue(scuff::msg::in::set_render_mode{mode});
 	});
+	return std::move(m);
 }
 
 static
@@ -630,7 +710,7 @@ auto activate(ez::nort_t, id::group group_id, double sr) -> void {
 		group.sample_rate  = sr;
 		m.groups           = m.groups.insert(group);
 		for (const auto sbox_id : group.sandboxes) {
-			queue_activation(fx, m.sandboxes.at(sbox_id).service, group);
+			m = queue_activation(std::move(m), fx, sbox_id, group);
 		}
 		return m;
 	});
@@ -646,8 +726,10 @@ auto deactivate(ez::nort_t, id::group group_id) -> void {
 			// The sandbox will stop its audio thread when it gets the message. The audio thread of
 			// the client has to stop signaling it before then, which is why the sandbox stops being
 			// 'confirmed active' in the same (published) model, ahead of the message being sent.
+			// Any confirmation of an earlier activation which is still on its way no longer counts.
 			m.sandboxes = m.sandboxes.update_if_exists(sbox_id, [](sandbox sbox) {
 				sbox.flags.value &= ~sandbox_flags::confirmed_active;
+				sbox.activation   = 0;
 				return sbox;
 			});
 			fx.add([service = m.sandboxes.at(sbox_id).service] {
@@ -682,14 +764,51 @@ auto check_ports(const device& dev_out, size_t port_out, const device& dev_in, s
 	}
 }
 
+[[nodiscard]] static
+auto make_connection(id::device out_dev_id, size_t out_port, id::device in_dev_id, size_t in_port) -> connection {
+	connection conn;
+	conn.out_dev_id = out_dev_id;
+	conn.out_port   = out_port;
+	conn.in_dev_id  = in_dev_id;
+	conn.in_port    = in_port;
+	return conn;
+}
+
+[[nodiscard]] static
+// True if anything is connected to the input port, whether from the same sandbox or a different one.
+auto input_port_is_connected(const model& m, const device& dev_in, size_t port_in) -> bool {
+	auto is_it = [&dev_in, port_in](const connection& conn) {
+		return conn.in_dev_id == dev_in.id && conn.in_port == port_in;
+	};
+	const auto sbox = m.sandboxes.find(dev_in.sbox);
+	if (!sbox) {
+		return false;
+	}
+	if (std::ranges::any_of(sbox->conns, is_it)) {
+		return true;
+	}
+	const auto group = m.groups.find(sbox->group);
+	return group && std::ranges::any_of(group->cross_sbox_conns, is_it);
+}
+
 static
 auto connect(ez::nort_t, id::device dev_out_id, size_t port_out, id::device dev_in_id, size_t port_in) -> void {
 	transact([=](model&& m, effects& fx){
 		const auto& dev_out = m.devices.at(dev_out_id);
 		const auto& dev_in  = m.devices.at(dev_in_id);
 		check_ports(dev_out, port_out, dev_in, port_in);
+		// An input port can only have one connection. (Signals aren't summed, a second one would overwrite the first.)
+		if (input_port_is_connected(m, dev_in, port_in)) {
+			throw std::runtime_error(std::format("Input port {} of device {} is already connected.", port_in, dev_in_id.value));
+		}
+		const auto conn = make_connection(dev_out_id, port_out, dev_in_id, port_in);
 		if (dev_out.sbox == dev_in.sbox) {
-			// Devices are in the same sandbox
+			// Devices are in the same sandbox. The sandbox does the work, but the connection is remembered here
+			// in case the sandbox has to be restarted.
+			m.sandboxes = m.sandboxes.update_if_exists(dev_out.sbox, [conn](sandbox sbox) {
+				sbox.conns = sbox.conns.insert(conn);
+				return sbox;
+			});
 			fx.add([service = m.sandboxes.at(dev_out.sbox).service, dev_out_id, port_out, dev_in_id, port_in] {
 				service->enqueue(scuff::msg::in::device_connect{dev_out_id.value, port_out, dev_in_id.value, port_in});
 			});
@@ -704,12 +823,7 @@ auto connect(ez::nort_t, id::device dev_out_id, size_t port_out, id::device dev_
 			throw std::runtime_error("Cannot connect devices that exist in different sandbox groups.");
 		}
 		auto group = m.groups.at(group_out_id);
-		cross_sbox_connection csc;
-		csc.in_dev_id  = dev_in_id;
-		csc.in_port    = port_in;
-		csc.out_dev_id = dev_out_id;
-		csc.out_port   = port_out;
-		group.cross_sbox_conns = group.cross_sbox_conns.insert(csc);
+		group.cross_sbox_conns = group.cross_sbox_conns.insert(conn);
 		m.groups = m.groups.insert(group);
 		return m;
 	});
@@ -731,20 +845,31 @@ auto find(ez::nort_t, ext::id::plugin plugin_id) -> id::plugin {
 }
 
 [[nodiscard]] static
+auto create_failure(id::device dev_id, request_error error) -> create_device_result {
+	return std::unexpected{create_device_error{dev_id, error}};
+}
+
+[[nodiscard]] static
 auto create_plugin_device_async(model&& m, effects& fx, id::device dev_id, const sandbox& sbox, const scuff::plugin& plugin, return_create_device_result return_fn) -> model {
-	scuff::device dev;
+	// The device may already exist without a remote counterpart (e.g. a duplicate which was waiting for its source's
+	// state.) Anything the host has set on it in the meantime is kept.
+	const auto existing = m.devices.find(dev_id);
+	scuff::device dev   = existing ? *existing : scuff::device{};
 	dev.id            = dev_id;
 	dev.sbox          = {sbox.id};
 	dev.plugin_ext_id = plugin.ext_id;
 	dev.plugin        = plugin.id;
 	dev.type          = plugin.type;
-	dev.service       = std::make_shared<device_service>();
+	if (!dev.service) {
+		dev.service = std::make_shared<device_service>();
+	}
 	m = scuff::add_device_to_sandbox(std::move(m), {sbox.id}, dev.id);
 	m.devices = m.devices.insert(dev);
 	// Plugin is available so we need to send a message to the sandbox to create the remote device.
 	const auto plugfile = m.plugfiles.at(plugin.plugfile);
 	fx.add([service = sbox.service, dev_id = dev.id, type = plugin.type, path = std::string{*plugfile.path}, ext_id = plugin.ext_id, return_fn] {
-		const auto callback = service->return_buffers.device_create_results.put(return_fn);
+		const auto on_fail  = [dev_id, return_fn] { if (return_fn) { return_fn(create_failure(dev_id, request_error::sandbox_not_running)); } };
+		const auto callback = service->return_buffers.device_create_results.put({return_fn, on_fail});
 		service->enqueue(msg::in::device_create{dev_id.value, type, path, ext_id.value, callback});
 	});
 	return m;
@@ -768,8 +893,10 @@ auto create_unknown_plugin_device(model&& m, id::device dev_id, const sandbox& s
 [[nodiscard]] static
 // The return callback is called in the poll thread so this wrapper is to pass it back to the UI thread.
 auto make_ui_callback(const sandbox& sbox, return_create_device_result return_fn) -> return_create_device_result {
-	return [sbox, return_fn](create_device_result result) {
-		ui::enqueue(ez::nort, sbox, [result, return_fn](const group_ui&){ return_fn(result); });
+	// Only the group's ID is captured. (A copy of the sandbox would keep its service alive, and this callback is kept
+	// in that same service while it waits, so neither would ever be freed.)
+	return [group = sbox.group, return_fn](create_device_result result) {
+		ui::enqueue(ez::nort, group, [result, return_fn](const group_ui&){ return_fn(result); });
 	};
 }
 
@@ -843,7 +970,7 @@ private:
 auto is_gone(id::sandbox sbox_id) -> bool {
 	const auto m = DATA_->model.read(ez::nort);
 	const auto sbox = m.sandboxes.find(sbox_id);
-	return !sbox || !sbox->service || !launched(*sbox) || !sbox->service->proc.running();
+	return !sbox || !sbox->service || !launched(*sbox) || !sbox->service->is_alive();
 }
 
 // Longer states need more time. Messages are limited by how quickly the sandbox drains its queue.
@@ -863,6 +990,9 @@ auto create_device(ez::nort_t, id::sandbox sbox_id, id::plugin plugin_id) -> cre
 	});
 	const auto result = bso.wait([sbox_id]{ return is_gone(sbox_id); });
 	if (!result) {
+		if (is_gone(sbox_id)) {
+			return create_failure(dev_id, request_error::sandbox_not_running);
+		}
 		throw std::runtime_error("Timed out waiting for device creation.");
 	}
 	return *result;
@@ -883,7 +1013,7 @@ auto create_device(ez::nort_t, id::sandbox sbox_id, plugin_type type, ext::id::p
 			const auto sbox = m.sandboxes.at(sbox_id);
 			return create_unknown_plugin_device(std::move(m), dev_id, sbox, type, plugin_ext_id, nullptr);
 		});
-		return create_device_result{dev_id, false};
+		return create_failure(dev_id, request_error::plugin_not_found);
 	}
 	assert (get_type(ez::nort, plugin_id) == type);
 	return create_device(ez::nort, sbox_id, plugin_id);
@@ -896,6 +1026,10 @@ auto device_disconnect(ez::nort_t, id::device dev_out_id, size_t port_out, id::d
 		const auto& dev_in  = m.devices.at({dev_in_id});
 		if (dev_out.sbox == dev_in.sbox) {
 			// Devices are in the same sandbox.
+			m.sandboxes = m.sandboxes.update_if_exists(dev_out.sbox, [conn = make_connection(dev_out_id, port_out, dev_in_id, port_in)](sandbox sbox) {
+				sbox.conns = sbox.conns.erase(conn);
+				return sbox;
+			});
 			fx.add([service = m.sandboxes.at(dev_out.sbox).service, dev_out_id, port_out, dev_in_id, port_in] {
 				service->enqueue(scuff::msg::in::device_disconnect{dev_out_id.value, port_out, dev_in_id.value, port_in});
 			});
@@ -910,12 +1044,7 @@ auto device_disconnect(ez::nort_t, id::device dev_out_id, size_t port_out, id::d
 			throw std::runtime_error("Connected devices somehow exist in different sandbox groups?!");
 		}
 		auto group             = m.groups.at(group_out_id);
-		cross_sbox_connection csc;
-		csc.in_dev_id  = dev_in_id;
-		csc.in_port    = port_in;
-		csc.out_dev_id = dev_out_id;
-		csc.out_port   = port_out;
-		group.cross_sbox_conns = group.cross_sbox_conns.erase(csc);
+		group.cross_sbox_conns = group.cross_sbox_conns.erase(make_connection(dev_out_id, port_out, dev_in_id, port_in));
 		m.groups = m.groups.insert(group);
 		return m;
 	});
@@ -944,20 +1073,45 @@ auto duplicate_async(ez::nort_t, id::device src_dev_id, id::sandbox dst_sbox_id,
 		// We're going to send a message to the source sandbox to save the source device.
 		// When the saved state is returned, create the new device with it.
 		fx.add([=, src_service = src_sbox.service] {
-			const auto save_cb = src_service->return_buffers.states.put([=](const std::vector<std::byte>& src_state) mutable {
+			const auto on_saved = [=](const request_result<scuff::bytes>& saved) mutable {
+				if (!saved) {
+					fn(create_failure(new_dev_id, saved.error()));
+					return;
+				}
+				const auto& src_state = *saved;
 				// When the new device is created, load the state into it and call the user's callback.
-				auto wrapper = [fn, dst_sbox, src_state](create_device_result result) {
-					if (result.success) {
-						dst_sbox.service->enqueue(msg::in::device_load{result.id.value, src_state, return_device_load_result_fns::NO_SLOT});
+				auto wrapper = [fn, dst_sbox_id, src_state](create_device_result result) {
+					if (result) {
+						// The destination sandbox may have been restarted since, so look up its current service.
+						const auto m = DATA_->model.read(ez::nort);
+						if (const auto dst = m.sandboxes.find({dst_sbox_id}); dst && dst->service) {
+							dst->service->enqueue(msg::in::device_load{result->value, src_state, return_device_load_result_fns::NO_SLOT});
+						}
 					}
 					fn(result);
 				};
+				auto not_created = std::optional<request_error>{};
 				// This is not running inside a transaction so it's fine to start one.
-				transact([=](model&& m, effects& fx) {
-					const auto dst = m.sandboxes.at(dst_sbox_id);
-					return create_plugin_device_async(std::move(m), fx, new_dev_id, dst, m.plugins.at(plugin), wrapper);
+				transact([=, &not_created](model&& m, effects& fx) {
+					// The new device may have been erased while the state was on its way, or the destination sandbox
+					// may have gone. Then there is nothing to create, and it mustn't be brought back.
+					const auto dst = m.sandboxes.find({dst_sbox_id});
+					if (!dst) {
+						not_created = request_error::sandbox_not_running;
+						return m;
+					}
+					if (!m.devices.find(new_dev_id) || !m.plugins.find(plugin)) {
+						not_created = request_error::failed;
+						return m;
+					}
+					not_created.reset();
+					return create_plugin_device_async(std::move(m), fx, new_dev_id, *dst, m.plugins.at(plugin), wrapper);
 				});
-			});
+				if (not_created) {
+					fn(create_failure(new_dev_id, *not_created));
+				}
+			};
+			const auto save_cb = src_service->return_buffers.states.put(on_saved);
 			src_service->enqueue(msg::in::device_request_state{src_dev_id.value, save_cb});
 		});
 		// The device exists (without a remote counterpart) from now on, as far as the host is concerned.
@@ -978,9 +1132,28 @@ auto duplicate_async(ez::nort_t, id::device src_dev_id, id::sandbox dst_sbox_id,
 static
 auto duplicate(ez::nort_t, id::device src_dev_id, id::sandbox dst_sbox_id) -> create_device_result {
 	blocking_sandbox_operation<create_device_result> bso;
-	duplicate_async(ez::nort, src_dev_id, dst_sbox_id, bso.make_fn(), false);
+	const auto new_dev_id = duplicate_async(ez::nort, src_dev_id, dst_sbox_id, bso.make_fn(), false);
+	// If the plugin isn't known, the new device is left waiting for it to be found by a scan (like create_device.)
+	// There's nothing to wait for here, and nobody is going to wait for the callback later.
+	auto plugin_not_found = false;
+	transact([new_dev_id, &plugin_not_found](model&& m, effects&) {
+		m.devices = m.devices.update_if_exists(new_dev_id, [&plugin_not_found](device dev) {
+			if (!dev.plugin) {
+				plugin_not_found      = true;
+				dev.creation_callback = {};
+			}
+			return dev;
+		});
+		return m;
+	});
+	if (plugin_not_found) {
+		return create_failure(new_dev_id, request_error::plugin_not_found);
+	}
 	const auto result = bso.wait([dst_sbox_id]{ return is_gone(dst_sbox_id); }, 2 * get_max_wait(0));
 	if (!result) {
+		if (is_gone(dst_sbox_id)) {
+			return create_failure(new_dev_id, request_error::sandbox_not_running);
+		}
 		throw std::runtime_error("Timed out waiting for device duplication.");
 	}
 	return *result;
@@ -1014,15 +1187,6 @@ auto get_param_count(ez::nort_t, id::device dev) -> size_t {
 	const auto m       = DATA_->model.read(ez::nort);
 	const auto& device = m.devices.at(dev);
 	return device.param_info.size();
-}
-
-static
-auto get_param_value_text(ez::nort_t, id::device dev, idx::param param, double value, return_string fn) -> void {
-	const auto m        = DATA_->model.read(ez::nort);
-	const auto& device  = m.devices.at({dev});
-	const auto& sbox    = m.sandboxes.at(device.sbox);
-	const auto callback = sbox.service->return_buffers.strings.put(fn);
-	sbox.service->enqueue(msg::in::get_param_value_text{dev.value, param.value, value, callback});
 }
 
 [[nodiscard]] static
@@ -1135,19 +1299,33 @@ auto set_autosave_interval(ez::nort_t, id::device dev_id, std::chrono::steady_cl
 }
 
 static
-auto set_track_color(ez::nort_t, id::device dev, std::optional<rgba32> color) -> void {
-	const auto m = DATA_->model.read(ez::nort);
-	const auto& device = m.devices.at(dev);
-	const auto& sbox = m.sandboxes.at(device.sbox);
-	sbox.service->enqueue(scuff::msg::in::set_track_color{dev.value, color});
+auto set_track_color(ez::nort_t, id::device dev_id, std::optional<rgba32> color) -> void {
+	transact([dev_id, color](model&& m, effects& fx) {
+		const auto dev = m.devices.at(dev_id);
+		m.devices = m.devices.update_if_exists(dev_id, [color](device dev) {
+			dev.track_color = color;
+			return dev;
+		});
+		fx.add([service = m.sandboxes.at(dev.sbox).service, dev_id, color] {
+			service->enqueue(scuff::msg::in::set_track_color{dev_id.value, color});
+		});
+		return m;
+	});
 }
 
 static
-auto set_track_name(ez::nort_t, id::device dev, std::string_view name) -> void {
-	const auto m = DATA_->model.read(ez::nort);
-	const auto& device = m.devices.at(dev);
-	const auto& sbox = m.sandboxes.at(device.sbox);
-	sbox.service->enqueue(scuff::msg::in::set_track_name{dev.value, std::string{name}});
+auto set_track_name(ez::nort_t, id::device dev_id, std::string_view name) -> void {
+	transact([dev_id, name = std::string{name}](model&& m, effects& fx) {
+		const auto dev = m.devices.at(dev_id);
+		m.devices = m.devices.update_if_exists(dev_id, [&name](device dev) {
+			dev.track_name = name;
+			return dev;
+		});
+		fx.add([service = m.sandboxes.at(dev.sbox).service, dev_id, name] {
+			service->enqueue(scuff::msg::in::set_track_name{dev_id.value, name});
+		});
+		return m;
+	});
 }
 
 [[nodiscard]] static
@@ -1297,8 +1475,8 @@ auto get_value_async(ez::nort_t, id::device dev_id, idx::param param, return_dou
 	const auto& m       = DATA_->model.read(ez::nort);
 	const auto& device  = m.devices.at(dev_id);
 	const auto& sbox    = m.sandboxes.at(device.sbox);
-	const auto wrapper = [sbox, fn](double value) -> void {
-		ui::enqueue(ez::nort, sbox, [value, fn](const group_ui&){ fn(value); });
+	const auto wrapper = [group = sbox.group, fn](request_result<double> value) -> void {
+		ui::enqueue(ez::nort, group, [value, fn](const group_ui&){ fn(value); });
 	};
 	const auto callback = sbox.service->return_buffers.doubles.put(wrapper);
 	sbox.service->enqueue(scuff::msg::in::get_param_value{dev_id.value, param.value, callback});
@@ -1306,7 +1484,7 @@ auto get_value_async(ez::nort_t, id::device dev_id, idx::param param, return_dou
 
 static
 auto get_value(ez::nort_t, id::device dev_id, idx::param param) -> double {
-	blocking_sandbox_operation<double> bso;
+	blocking_sandbox_operation<request_result<double>> bso;
 	const auto m        = DATA_->model.read(ez::nort);
 	const auto& device  = m.devices.at(dev_id);
 	const auto& sbox    = m.sandboxes.at(device.sbox);
@@ -1316,10 +1494,10 @@ auto get_value(ez::nort_t, id::device dev_id, idx::param param) -> double {
 	if (!result) {
 		throw std::runtime_error("Timed out waiting for value.");
 	}
-	if (std::isnan(*result)) {
-		throw std::runtime_error("The device couldn't provide the value.");
+	if (!*result) {
+		throw std::runtime_error(std::format("The device couldn't provide the value. {}", to_string(result->error())));
 	}
-	return *result;
+	return **result;
 }
 
 [[nodiscard]] static
@@ -1395,8 +1573,12 @@ auto get_value_text_async(ez::nort_t, id::device dev_id, idx::param param, doubl
 	const auto m     = DATA_->model.read(ez::nort);
 	const auto& dev  = m.devices.at(dev_id);
 	const auto& sbox = m.sandboxes.at(dev.sbox);
-	const auto wrapper = [sbox, fn](std::string_view text) -> void {
-		ui::enqueue(ez::nort, sbox, [text = std::string{text}, fn](const group_ui&){ fn(text); });
+	const auto wrapper = [group = sbox.group, fn](request_result<std::string_view> text) -> void {
+		// The text has to outlive the message it came in.
+		auto owned = text.transform([](std::string_view t) { return std::string{t}; });
+		ui::enqueue(ez::nort, group, [owned = std::move(owned), fn](const group_ui&){
+			fn(owned.transform([](const std::string& t) { return std::string_view{t}; }));
+		});
 	};
 	const auto callback = sbox.service->return_buffers.strings.put(wrapper);
 	sbox.service->enqueue(scuff::msg::in::get_param_value_text{dev_id.value, param.value, value, callback});
@@ -1404,18 +1586,21 @@ auto get_value_text_async(ez::nort_t, id::device dev_id, idx::param param, doubl
 
 [[nodiscard]] static
 auto get_value_text(ez::nort_t, id::device dev_id, idx::param param, double value) -> std::string {
-	blocking_sandbox_operation<std::string> bso;
+	blocking_sandbox_operation<request_result<std::string>> bso;
 	const auto m        = DATA_->model.read(ez::nort);
 	const auto& dev     = m.devices.at(dev_id);
 	const auto& sbox    = m.sandboxes.at(dev.sbox);
 	// The text is allowed to be empty. We know the reply arrived because the result is set.
-	const auto callback = sbox.service->return_buffers.strings.put(bso.make_fn<std::string_view>());
+	const auto callback = sbox.service->return_buffers.strings.put(bso.make_fn<request_result<std::string_view>>());
 	sbox.service->enqueue(scuff::msg::in::get_param_value_text{dev_id.value, param.value, value, callback});
 	const auto result = bso.wait([sbox_id = sbox.id]{ return is_gone(sbox_id); });
 	if (!result) {
 		throw std::runtime_error("Timed out waiting for value text.");
 	}
-	return *result;
+	if (!*result) {
+		throw std::runtime_error(std::format("The device couldn't provide the value text. {}", to_string(result->error())));
+	}
+	return **result;
 }
 
 [[nodiscard]] static
@@ -1429,6 +1614,7 @@ auto get_version(ez::nort_t, id::plugin plugin) -> std::string_view {
 }
 
 static
+// If the sandbox stops before it replies then fn is called with request_error::sandbox_not_running.
 auto load_async(ez::nort_t, const model& m, const scuff::device& dev, const scuff::bytes& state, return_load_device_result fn) -> void {
 	const auto sbox = m.sandboxes.at(dev.sbox);
 	sbox.service->enqueue(msg::in::device_load{dev.id.value, state, sbox.service->return_buffers.device_load_results.put(fn)});
@@ -1441,8 +1627,8 @@ auto load_async(ez::nort_t, id::device dev_id, const scuff::bytes& state, return
 	// The return callback will be called in the poll thread so this wrapper
 	// is to pass it back to the UI thread to be called there instead.
 	const auto sbox    = m.sandboxes.at(dev.sbox);
-	const auto wrapper = [sbox, fn](load_device_result result) {
-		ui::enqueue(ez::nort, sbox, [result, fn](const group_ui&){ fn(result); });
+	const auto wrapper = [group = sbox.group, fn](load_device_result result) {
+		ui::enqueue(ez::nort, group, [result, fn](const group_ui&){ fn(result); });
 	};
 	load_async(ez::nort, m, dev, state, wrapper);
 }
@@ -1468,8 +1654,8 @@ auto launch_sandbox(const scuff::group& group, id::sandbox sbox_id, int generati
 	const auto sandbox_shmid = shm::make_sandbox_id(DATA_->instance_id, sbox_id, generation);
 	const auto exe_args      = make_sbox_exe_args(std::to_string(os::get_process_id()), group_shmid, sandbox_shmid, reinterpret_cast<uint64_t>(group.parent_window_handle));
 	auto service             = std::make_shared<sandbox_service>(shm::create_sandbox(sandbox_shmid, true));
-	service->proc            = bp::v1::child{std::string{sbox_exe_path}, exe_args};
-	if (!service->proc.running()) {
+	service->set_process(bp::v1::child{std::string{sbox_exe_path}, exe_args});
+	if (!service->is_alive()) {
 		throw std::runtime_error("Failed to launch sandbox process.");
 	}
 	return service;
@@ -1492,6 +1678,7 @@ auto restart(ez::nort_t, id::sandbox sbox_id, std::string_view sbox_exe_path) ->
 		sandbox.generation++;
 		sandbox.flags.value |= sandbox_flags::launched;
 		sandbox.flags.value &= ~sandbox_flags::confirmed_active;
+		sandbox.activation = 0;
 		m.sandboxes = m.sandboxes.insert(sandbox);
 		std::vector<id::device> restorable;
 		for (const auto dev_id : sandbox.devices) {
@@ -1506,9 +1693,14 @@ auto restart(ez::nort_t, id::sandbox sbox_id, std::string_view sbox_exe_path) ->
 				return dev;
 			});
 		}
-		fx.add([old] {
-			if (old && old->proc.running()) {
-				old->proc.terminate();
+		auto old_sbox    = sandbox;
+		old_sbox.service = old;
+		fx.add([old, old_sbox] {
+			if (old) {
+				old->terminate();
+				// Whoever was waiting for the old process to answer is never going to get an answer.
+				fail_pending(&old->return_buffers);
+				remove_device_shm(old_sbox);
 			}
 		});
 		for (const auto dev_id : restorable) {
@@ -1523,8 +1715,8 @@ auto restart(ez::nort_t, id::sandbox sbox_id, std::string_view sbox_exe_path) ->
 				}
 				const auto sbox = m.sandboxes.at(dev->sbox);
 				ui::on_device_late_create(ez::nort, sbox, result);
-				if (!result.success) {
-					ui::error(ez::nort, std::format("Failed to restore device {} after sandbox restart.", dev_id.value));
+				if (!result) {
+					ui::error(ez::nort, sbox, std::format("Failed to restore device {} after sandbox restart.", dev_id.value));
 					return;
 				}
 				// A device which has never been saved has nothing to load. Most plugins consider an empty state to be an error.
@@ -1532,21 +1724,48 @@ auto restart(ez::nort_t, id::sandbox sbox_id, std::string_view sbox_exe_path) ->
 					load_async(ez::nort, m, *dev, *dev->last_saved_state, [](load_device_result){});
 				}
 			};
-			fx.add([service = new_service, dev_id, type = dev.type, path = std::string{*plugfile.path}, ext_id = dev.plugin_ext_id, with_created_device] {
+			fx.add([service = new_service, dev, path = std::string{*plugfile.path}, with_created_device] {
 				const auto callback = service->return_buffers.device_create_results.put(with_created_device);
-				service->enqueue(msg::in::device_create{dev_id.value, type, path, ext_id.value, callback});
+				service->enqueue(msg::in::device_create{dev.id.value, dev.type, path, dev.plugin_ext_id.value, callback});
+				// The sandbox handles messages in order, so these arrive after the device has been created (or failed to be.)
+				// Whatever the host told the old device, the new one is told too.
+				if (dev.autosave_interval.count() > 0) {
+					const auto ms = std::chrono::duration<double, std::milli>{dev.autosave_interval}.count();
+					service->enqueue(scuff::msg::in::set_autosave_interval{dev.id.value, ms});
+				}
+				if (!dev.track_name->empty()) {
+					service->enqueue(scuff::msg::in::set_track_name{dev.id.value, *dev.track_name});
+				}
+				if (dev.track_color) {
+					service->enqueue(scuff::msg::in::set_track_color{dev.id.value, dev.track_color});
+				}
+			});
+		}
+		// Connections between the devices in the sandbox are made again, after the devices are created. A connection
+		// to a device which couldn't be brought back is forgotten.
+		for (const auto& conn : sandbox.conns) {
+			const auto restored = [&restorable](id::device id) { return std::ranges::find(restorable, id) != restorable.end(); };
+			if (!restored(conn.out_dev_id) || !restored(conn.in_dev_id)) {
+				m.sandboxes = m.sandboxes.update_if_exists(sbox_id, [conn](scuff::sandbox sbox) {
+					sbox.conns = sbox.conns.erase(conn);
+					return sbox;
+				});
+				continue;
+			}
+			fx.add([service = new_service, conn] {
+				service->enqueue(scuff::msg::in::device_connect{conn.out_dev_id.value, conn.out_port, conn.in_dev_id.value, conn.in_port});
 			});
 		}
 		// Don't activate a group that was never activated. The sample rate would be zero.
 		if (group.flags.value & group_flags::is_active) {
-			queue_activation(fx, new_service, group);
+			m = queue_activation(std::move(m), fx, sbox_id, group);
 		}
 		return m;
 	});
 }
 
 [[nodiscard]] static
-auto load(ez::nort_t, id::device dev_id, const scuff::bytes& bytes) -> bool {
+auto load(ez::nort_t, id::device dev_id, const scuff::bytes& bytes) -> load_device_result {
 	blocking_sandbox_operation<load_device_result> bso;
 	// The callback is called by the poll thread. Nobody would be calling ui_update while we wait.
 	const auto m       = DATA_->model.read(ez::nort);
@@ -1555,22 +1774,25 @@ auto load(ez::nort_t, id::device dev_id, const scuff::bytes& bytes) -> bool {
 	load_async(ez::nort, m, dev, bytes, bso.make_fn());
 	const auto result = bso.wait([sbox_id]{ return is_gone(sbox_id); }, get_max_wait(bytes.size()));
 	if (!result) {
+		if (is_gone(sbox_id)) {
+			return std::unexpected{request_error::sandbox_not_running};
+		}
 		throw std::runtime_error("Timed out waiting for device load.");
 	}
-	return result->success;
+	return *result;
 }
 
 [[nodiscard]] static
 auto save(ez::nort_t, id::device dev_id) -> scuff::bytes {
-	blocking_sandbox_operation<scuff::bytes> bso;
+	blocking_sandbox_operation<request_result<scuff::bytes>> bso;
 	const auto m    = DATA_->model.read(ez::nort);
 	const auto& dev = m.devices.at(dev_id);
 	const auto sbox = m.sandboxes.at(dev.sbox);
-	auto fn         = bso.make_fn<const scuff::bytes&>();
-	auto wrapper_fn = [dev_id = dev.id, fn](const scuff::bytes& bytes){
-		// An empty state means the sandbox couldn't save the device. Don't throw away the state we have.
-		if (!bytes.empty()) { update_saved_state_with_returned_bytes(ez::nort, dev_id, bytes); }
-		fn(bytes);
+	auto fn         = bso.make_fn<const request_result<scuff::bytes>&>();
+	auto wrapper_fn = [dev_id = dev.id, fn](const request_result<scuff::bytes>& state){
+		// If there's no new state, the one we have is kept.
+		if (state) { update_saved_state_with_returned_bytes(ez::nort, dev_id, *state); }
+		fn(state);
 	};
 	sbox.service->enqueue(msg::in::device_request_state{dev.id.value, sbox.service->return_buffers.states.put(wrapper_fn)});
 	// The size of the state is not known until it arrives so allow for what the last one was.
@@ -1578,10 +1800,10 @@ auto save(ez::nort_t, id::device dev_id) -> scuff::bytes {
 	if (!result) {
 		throw std::runtime_error("Timed out waiting for device save.");
 	}
-	if (result->empty()) {
-		throw std::runtime_error("The device couldn't be saved.");
+	if (!*result) {
+		throw std::runtime_error(std::format("The device couldn't be saved. {}", to_string(result->error())));
 	}
-	return *result;
+	return **result;
 }
 
 static
@@ -1620,12 +1842,12 @@ auto create_sandbox(ez::nort_t, id::group group_id, std::string_view sbox_exe_pa
 	sbox.service    = launch_sandbox(group, sbox_id, 0, sbox_exe_path);
 	sbox.flags.value |= sandbox_flags::launched;
 	transact([sbox](model&& m, effects& fx){
-		const auto& group = m.groups.at(sbox.group);
+		const auto group = m.groups.at(sbox.group); // A copy: m is moved below.
 		m.sandboxes = m.sandboxes.insert(sbox);
 		m = add_sandbox_to_group(std::move(m), sbox.group, sbox.id);
 		if (group.flags.value & group_flags::is_active) {
 			// The group is already active so the new sandbox needs to be brought up to speed.
-			queue_activation(fx, sbox.service, group);
+			m = queue_activation(std::move(m), fx, sbox.id, group);
 		}
 		return m;
 	});
@@ -1667,8 +1889,15 @@ auto actually_erase(model&& m, id::group group_id) -> model {
 }
 
 [[nodiscard]] static
-auto actually_erase(model&& m, id::sandbox sbox_id) -> model {
+auto actually_erase(model&& m, effects& fx, id::sandbox sbox_id) -> model {
 	const auto sbox  = m.sandboxes.at(sbox_id);
+	// Whoever is waiting for this sandbox to answer is never going to get an answer.
+	fx.add([service = sbox.service] {
+		if (service) {
+			service->terminate();
+			fail_pending(&service->return_buffers);
+		}
+	});
 	m = remove_sandbox_from_group(std::move(m), sbox.group, sbox_id);
 	m.sandboxes = m.sandboxes.erase(sbox_id);
 	const auto group = m.groups.at(sbox.group);
@@ -1686,7 +1915,15 @@ auto actually_erase(model&& m, effects& fx, id::device dev_id) -> model {
 			// Tell the sandbox to get rid of its counterpart.
 			fx.add([service = sbox->service, dev_id] { service->enqueue(msg::in::device_erase{dev_id.value}); });
 		}
-		// Forget any connections that the device is part of.
+		// Forget any connections that the device is part of. (The sandbox forgets its own when it erases the device.)
+		m.sandboxes = m.sandboxes.update_if_exists(sbox->id, [dev_id](scuff::sandbox sbox) {
+			for (const auto& conn : sbox.conns) {
+				if (conn.in_dev_id == dev_id || conn.out_dev_id == dev_id) {
+					sbox.conns = sbox.conns.erase(conn);
+				}
+			}
+			return sbox;
+		});
 		m.groups = m.groups.update_if_exists(sbox->group, [dev_id](scuff::group group) {
 			for (const auto& conn : group.cross_sbox_conns) {
 				if (conn.in_dev_id == dev_id || conn.out_dev_id == dev_id) {
@@ -1699,7 +1936,7 @@ auto actually_erase(model&& m, effects& fx, id::device dev_id) -> model {
 	m = remove_device_from_sandbox(std::move(m), dev.sbox, dev_id);
 	m.devices = m.devices.erase(dev_id);
 	if (const auto sbox = m.sandboxes.find(dev.sbox); sbox && is_ready_to_erase(*sbox)) {
-		m = actually_erase(std::move(m), sbox->id);
+		m = actually_erase(std::move(m), fx, sbox->id);
 	}
 	return m;
 }
@@ -1712,14 +1949,14 @@ auto erase(model&& m, id::group group_id) -> model {
 }
 
 [[nodiscard]] static
-auto erase(model&& m, id::sandbox sbox_id) -> model {
+auto erase(model&& m, effects& fx, id::sandbox sbox_id) -> model {
 	auto sbox = m.sandboxes.at(sbox_id);
-	if (sbox.devices.empty()) { return actually_erase(std::move(m), sbox_id); }
+	if (sbox.devices.empty()) { return actually_erase(std::move(m), fx, sbox_id); }
 	else                      { return mark_for_delete(std::move(m), sbox_id); }
 }
 
 static auto erase(ez::nort_t, id::group group_id) -> void  { transact([group_id](model&& m, effects&){ return erase(std::move(m), group_id); }); }
-static auto erase(ez::nort_t, id::sandbox sbox_id) -> void { transact([sbox_id](model&& m, effects&){ return erase(std::move(m), sbox_id); }); }
+static auto erase(ez::nort_t, id::sandbox sbox_id) -> void { transact([sbox_id](model&& m, effects& fx){ return erase(std::move(m), fx, sbox_id); }); }
 static auto erase(ez::nort_t, id::device dev_id) -> void   { transact([dev_id](model&& m, effects& fx){ return actually_erase(std::move(m), fx, dev_id); }); }
 
 [[nodiscard]] static
@@ -1790,7 +2027,7 @@ auto unref(ez::nort_t, id::group id) -> void {
 
 auto unref(ez::nort_t, id::sandbox id) -> void {
 	if (!DATA_) { return; }
-	transact([id](model&& m, effects&) {
+	transact([id](model&& m, effects& fx) {
 		const auto sbox = m.sandboxes.find(id);
 		if (!sbox) {
 			return m;
@@ -1799,7 +2036,7 @@ auto unref(ez::nort_t, id::sandbox id) -> void {
 			m.sandboxes = m.sandboxes.update_if_exists(id, [](sandbox x) { x.ref_count--; return x; });
 			return m;
 		}
-		return erase(std::move(m), id);
+		return erase(std::move(m), fx, id);
 	});
 }
 
@@ -1811,16 +2048,49 @@ auto cleanup_shm_emulation_folders() -> void {
 	try {
 		const auto root_dir = shm::get_shm_emulation_root_dir(fu::detail::os::get_data_home_dir());
 		const auto proc_dir = shm::get_shm_emulation_process_dir(fu::detail::os::get_data_home_dir(), std::to_string(os::get_process_id()));
-		for (const auto& entry : fs::directory_iterator(root_dir)) {
-			if (entry.is_directory() && entry.path() != proc_dir) {
-				const auto pid_str = entry.path().filename().string();
-				if (!os::process_is_running(std::stoi(pid_str))) {
-					fs::remove_all(entry.path());
+		for (const auto& entry : fs::directory_iterator(root_dir, fs::directory_options::skip_permission_denied)) {
+			// One bad entry doesn't stop the rest from being cleaned up.
+			try {
+				if (entry.is_directory() && entry.path() != proc_dir) {
+					const auto pid_str = entry.path().filename().string();
+					size_t end = 0;
+					const auto pid = std::stoi(pid_str, &end);
+					if (end == pid_str.size() && !os::process_is_running(pid)) {
+						fs::remove_all(entry.path());
+					}
 				}
 			}
+			catch (...) {}
 		}
 	}
 	catch (...) {}
+}
+
+// On Linux shared memory is real, and lives in /dev/shm until somebody removes it. If a client process died,
+// whatever shared memory it (or its sandboxes) had is still there. It's removed here, by the next client.
+auto cleanup_dead_shm() -> void {
+#if defined(__linux__)
+	try {
+		static constexpr std::string_view PREFIX = "scuff+";
+		for (const auto& entry : fs::directory_iterator("/dev/shm", fs::directory_options::skip_permission_denied)) {
+			try {
+				const auto name = entry.path().filename().string();
+				if (!name.starts_with(PREFIX)) {
+					continue;
+				}
+				// The name starts with the id of the client instance, which is "scuff+<pid>".
+				const auto pid_str = name.substr(PREFIX.size(), name.find('+', PREFIX.size()) - PREFIX.size());
+				size_t end = 0;
+				const auto pid = std::stoi(pid_str, &end);
+				if (end == pid_str.size() && pid != os::get_process_id() && !os::process_is_running(pid)) {
+					fs::remove(entry.path());
+				}
+			}
+			catch (...) {}
+		}
+	}
+	catch (...) {}
+#endif
 }
 
 auto init() -> void {
@@ -1832,6 +2102,7 @@ auto init() -> void {
 		scuff::DATA_->ui_thread_id = std::this_thread::get_id();
 		make_shm_emulation_process_folder();
 		cleanup_shm_emulation_folders();
+		cleanup_dead_shm();
 		scuff::initialized_        = true;
 	} catch (const std::exception& err) {
 		scuff::DATA_.reset();
@@ -1844,6 +2115,11 @@ auto init() -> void {
 
 auto shutdown() -> void {
 	if (!scuff::initialized_) { return; }
+	// No new calls to audio_process get past the check from now on. Wait for any that already have.
+	scuff::initialized_.store(false, std::memory_order_seq_cst);
+	while (scuff::audio_users_.load(std::memory_order_seq_cst) > 0) {
+		std::this_thread::yield();
+	}
 	scuff::DATA_->poll_thread.request_stop();
 	scuff::DATA_->scan_thread.request_stop();
 	if (scuff::DATA_->poll_thread.joinable()) {
@@ -1853,7 +2129,6 @@ auto shutdown() -> void {
 		scuff::DATA_->scan_thread.join();
 	}
 	scuff::DATA_.reset();
-	scuff::initialized_ = false;
 }
 
 } // impl
@@ -1872,8 +2147,12 @@ auto require_init() -> void {
 } // namespace
 
 auto audio_process(const group_process& process) -> void {
-	// Called from the audio thread, which may keep going for a moment after shutdown. There's nothing to do.
-	if (!scuff::initialized_ || !scuff::DATA_) {
+	// The audio thread may keep going for a moment after shutdown has started. shutdown() waits for any call which
+	// is already in here to leave before it tears anything down, and any call which arrives after that has started
+	// sees that the library isn't initialized and leaves straight away.
+	scuff::audio_users_.fetch_add(1, std::memory_order_seq_cst);
+	struct leave { ~leave() { scuff::audio_users_.fetch_sub(1, std::memory_order_seq_cst); } } leave;
+	if (!scuff::initialized_.load(std::memory_order_seq_cst)) {
 		return;
 	}
 	const auto audio = scuff::DATA_->model.read(ez::audio);
@@ -2116,7 +2395,7 @@ auto is_scanning() -> bool {
 	try { require_init(); return impl::is_scanning(ez::nort); } SCUFF_EXCEPTION_WRAPPER;
 }
 
-auto load(id::device dev, const scuff::bytes& bytes) -> bool {
+auto load(id::device dev, const scuff::bytes& bytes) -> load_device_result {
 	try { require_init(); return impl::load(ez::nort, dev, bytes); } SCUFF_EXCEPTION_WRAPPER;
 }
 
@@ -2148,11 +2427,11 @@ auto save(id::device dev) -> scuff::bytes {
 	try { require_init(); return impl::save(ez::nort, dev); } SCUFF_EXCEPTION_WRAPPER;
 }
 
-auto save_async(id::device dev, return_bytes fn) -> void {
+auto save_async(id::device dev, return_state fn) -> void {
 	try { require_init(); impl::save_async(ez::nort, dev, fn, true); } SCUFF_EXCEPTION_WRAPPER;
 }
 
-auto save_async_direct(id::device dev, return_bytes fn) -> void {
+auto save_async_direct(id::device dev, return_state fn) -> void {
 	try { require_init(); impl::save_async(ez::nort, dev, fn, false); } SCUFF_EXCEPTION_WRAPPER;
 }
 

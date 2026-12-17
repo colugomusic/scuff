@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdexcept>
+#include <cstdint>
 #include <cstring>
 #include <format>
 #include <span>
@@ -10,7 +11,12 @@
 
 namespace concepts {
 
-template <typename T> concept is_pod     = std::is_trivial_v<T>;
+// Types which are serialized field by field even though they could be copied as bytes (because a field,
+// like a bool, can't hold just any bit pattern.) Specialize this for such a type and write its serializers.
+template <typename T> struct serialize_by_field : std::false_type {};
+
+// Trivial (std::is_trivial is deprecated in C++26, this is what it means.)
+template <typename T> concept is_pod     = std::is_trivially_copyable_v<T> && std::is_trivially_default_constructible_v<T> && !serialize_by_field<T>::value;
 template <typename T> concept is_variant = requires { typename std::variant_size<T>::type; };
 
 } // concepts
@@ -27,11 +33,27 @@ auto require_bytes(const std::span<const std::byte>& bytes, size_t count) -> voi
 	}
 }
 
-template <typename T> requires std::is_trivial_v<T> static
+template <concepts::is_pod T> static
 auto deserialize(std::span<const std::byte>* bytes, T* out) -> void {
 	require_bytes(*bytes, sizeof(T));
 	std::memcpy(out, bytes->data(), sizeof(T));
 	*bytes = bytes->subspan(sizeof(T));
+}
+
+// A bool which isn't 0 or 1 is undefined behaviour, so it's read as a byte and checked.
+static
+auto deserialize(std::span<const std::byte>* bytes, bool* out) -> void {
+	uint8_t value;
+	deserialize(bytes, &value);
+	if (value > 1) {
+		throw std::runtime_error{"Invalid bool in message."};
+	}
+	*out = value == 1;
+}
+
+static
+auto serialize(bool value, std::vector<std::byte>* bytes) -> void {
+	bytes->push_back(std::byte{uint8_t(value ? 1 : 0)});
 }
 
 static
@@ -95,8 +117,11 @@ auto deserialize(std::span<const std::byte>* bytes, VariantT* out, std::string_v
 
 template <concepts::is_variant VariantT> static
 auto deserialize(const std::vector<std::byte>& bytes, VariantT* out, std::string_view desc) -> void {
-	auto span = std::span{bytes};
+	auto span = std::span<const std::byte>{bytes};
 	deserialize(&span, out, desc);
+	if (!span.empty()) {
+		throw std::runtime_error{std::format("{} is longer than it should be.", desc)};
+	}
 }
 
 template <concepts::is_pod T> static

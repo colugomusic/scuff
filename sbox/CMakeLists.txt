@@ -47,8 +47,8 @@ target_link_libraries(scuff-sbox PRIVATE
 	tga::tga-lib
 )
 target_compile_options(scuff-sbox PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W3 /WX>)
-set_target_properties(scuff-sbox-resources PROPERTIES CXX_STANDARD 20)
-set_target_properties(scuff-sbox PROPERTIES CXX_STANDARD 20 EXPORT_NAME sbox)
+set_target_properties(scuff-sbox-resources PROPERTIES CXX_STANDARD 23)
+set_target_properties(scuff-sbox PROPERTIES CXX_STANDARD 23 EXPORT_NAME sbox)
 target_compile_definitions(scuff-sbox PRIVATE
 	BOOST_INTERPROCESS_SHARED_DIR_FUNC 
 	LOGURU_WITH_STREAMS=1

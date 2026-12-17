@@ -9,22 +9,15 @@ namespace scuff::sbox {
 static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::close_all_editors& msg) -> void {
 	fu::debug_log("INFO: msg::in::close_all_editors");
-	const auto devices = app->model.read(ez::main).devices;
-	for (const auto& dev : devices) {
-		if (dev.ui.window) {
-			edwin::set(dev.ui.window, edwin::hide);
-			fu::debug_log("msg out -> device_editor_visible_changed");
-			app->msgs_out.lock()->push_back(scuff::msg::out::device_editor_visible_changed{dev.id.value, false, (int64_t)(edwin::get_native_handle(*dev.ui.window).value)});
-		}
-	}
+	gui::close_all_editors(ez::main, app);
 }
 
 static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::crash& msg) -> void {
 	fu::debug_log("INFO: msg::in::crash");
-	// Crash the process. This is used for testing the
-	// way the client responds to sandbox crashes.
-	double* x{}; 
+	// Crash the process. This is used for testing the way the client responds to sandbox crashes.
+	// (A write through a null pointer which isn't volatile is undefined behaviour that the optimizer may remove.)
+	volatile int* x = nullptr;
 	*x = 0;
 }
 
@@ -34,14 +27,17 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_cr
 	try {
 		const auto dev = op::device_create(ez::main, app, msg.type, id::device{msg.dev_id}, msg.plugfile_path, msg.plugin_id);
 		op::set_render_mode(ez::main, app, dev.id, app->render_mode);
-		fu::debug_log("msg out -> device_create_success");
 		fu::debug_log("msg out -> device_flags");
 		fu::debug_log("msg out -> device_port_info");
 		fu::debug_log("msg out -> device_param_info");
-		app->msgs_out.lock()->push_back(scuff::msg::out::device_create_success{msg.dev_id, dev.service->shm.seg.id.data(), msg.callback});
-		app->msgs_out.lock()->push_back(scuff::msg::out::device_flags{msg.dev_id, dev.flags.value});
-		app->msgs_out.lock()->push_back(scuff::msg::out::device_port_info{msg.dev_id, op::make_device_port_info(ez::main, *app, dev)});
-		app->msgs_out.lock()->push_back(scuff::msg::out::device_param_info{msg.dev_id, op::make_client_param_info(dev)});
+		fu::debug_log("msg out -> device_create_success");
+		// Success goes last. The client may read the stream part of the way through a batch, and as soon as it sees
+		// success the device is usable, so everything there is to know about it has to have arrived by then.
+		const auto msgs_out = app->msgs_out.lock();
+		msgs_out->push_back(scuff::msg::out::device_flags{msg.dev_id, dev.flags.value});
+		msgs_out->push_back(scuff::msg::out::device_port_info{msg.dev_id, op::make_device_port_info(ez::main, *app, dev)});
+		msgs_out->push_back(scuff::msg::out::device_param_info{msg.dev_id, op::make_client_param_info(dev)});
+		msgs_out->push_back(scuff::msg::out::device_create_success{msg.dev_id, dev.service->shm.seg.id.data(), msg.callback});
 		fu::debug_log(std::format("INFO: Passing flags to client: {}", dev.flags.value));
 	}
 	catch (const std::exception& err) {
@@ -71,9 +67,8 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_er
 static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_gui_hide& msg) -> void {
 	fu::debug_log("INFO: msg::in::device_gui_hide");
-	const auto devices = app->model.read(ez::main).devices;
-	auto device        = devices.at({msg.dev_id});
-	gui::hide(ez::main, app, device);
+	std::ignore = app->model.read(ez::main).devices.at({msg.dev_id}); // Throws if there's no such device.
+	gui::hide(ez::main, app, {msg.dev_id});
 }
 
 static
@@ -107,10 +102,10 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_re
 	fu::debug_log("INFO: msg::in::device_request_state");
 	auto state = op::save(ez::main, app, id::device{msg.dev_id});
 	if (state.empty()) {
-		// Whoever asked is waiting for an answer. An empty state is how they find out that there isn't one.
+		// Whoever asked is waiting for an answer.
 		fu::debug_log("msg out -> report_error");
 		app->msgs_out.lock()->push_back(scuff::msg::out::report_error{"Failed to save device state"});
-		app->msgs_out.lock()->push_back(scuff::msg::out::return_requested_state{{}, msg.callback});
+		app->msgs_out.lock()->push_back(scuff::msg::out::return_requested_state_fail{msg.callback});
 		return;
 	}
 	fu::debug_log("msg out -> return_requested_state");
@@ -152,12 +147,15 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::get_param
 	const auto type = op::get_device_type(*app, dev_id);
 	if (type == plugin_type::clap) {
 		const auto value = clap::get_param_value(ez::main, *app, dev_id, {msg.param_idx});
-		fu::debug_log("msg out -> return_param_value");
-		// If there's no value then whoever asked gets NaN, they must not be left waiting.
-		app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value{value.value_or(std::numeric_limits<double>::quiet_NaN()), msg.callback});
-		return;
+		if (value) {
+			fu::debug_log("msg out -> return_param_value");
+			app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value{*value, msg.callback});
+			return;
+		}
 	}
-	app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value{std::numeric_limits<double>::quiet_NaN(), msg.callback});
+	// Whoever asked must not be left waiting.
+	fu::debug_log("msg out -> return_param_value_fail");
+	app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_fail{msg.callback});
 }
 
 static
@@ -171,13 +169,14 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::get_param
 		app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_text{text, msg.callback});
 		return;
 	}
-	app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_text{{}, msg.callback});
+	fu::debug_log("msg out -> return_param_value_text_fail");
+	app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_text_fail{msg.callback});
 }
 
 static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::activate& msg) -> void {
 	fu::debug_log(std::format("INFO: msg::in::activate: {}", msg.sr));
-	op::activate(ez::main, app, msg.sr);
+	op::activate(ez::main, app, msg.sr, msg.activation);
 }
 
 static
@@ -236,9 +235,9 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::set_track
 // These are what the client gets instead, so that it isn't left waiting.
 static auto reply_failure(ez::main_t, sbox::app* app, const scuff::msg::in::device_create& msg, std::string_view error) -> void { app->msgs_out.lock()->push_back(scuff::msg::out::device_create_fail{msg.dev_id, std::string{error}, msg.callback}); }
 static auto reply_failure(ez::main_t, sbox::app* app, const scuff::msg::in::device_load& msg, std::string_view) -> void           { app->msgs_out.lock()->push_back(scuff::msg::out::device_load_fail{msg.dev_id, msg.callback}); }
-static auto reply_failure(ez::main_t, sbox::app* app, const scuff::msg::in::device_request_state& msg, std::string_view) -> void { app->msgs_out.lock()->push_back(scuff::msg::out::return_requested_state{{}, msg.callback}); }
-static auto reply_failure(ez::main_t, sbox::app* app, const scuff::msg::in::get_param_value& msg, std::string_view) -> void       { app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value{std::numeric_limits<double>::quiet_NaN(), msg.callback}); }
-static auto reply_failure(ez::main_t, sbox::app* app, const scuff::msg::in::get_param_value_text& msg, std::string_view) -> void  { app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_text{{}, msg.callback}); }
+static auto reply_failure(ez::main_t, sbox::app* app, const scuff::msg::in::device_request_state& msg, std::string_view) -> void { app->msgs_out.lock()->push_back(scuff::msg::out::return_requested_state_fail{msg.callback}); }
+static auto reply_failure(ez::main_t, sbox::app* app, const scuff::msg::in::get_param_value& msg, std::string_view) -> void       { app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_fail{msg.callback}); }
+static auto reply_failure(ez::main_t, sbox::app* app, const scuff::msg::in::get_param_value_text& msg, std::string_view) -> void  { app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_text_fail{msg.callback}); }
 template <typename Msg>
 static auto reply_failure(ez::main_t, sbox::app*, const Msg&, std::string_view) -> void {}
 
@@ -260,12 +259,29 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::msg& msg)
 }
 
 static
+auto send_queued_msgs_to_client(ez::main_t, sbox::app* app) -> void {
+	const auto send = [app](const std::byte* bytes, size_t count) -> size_t {
+		return shm::send_bytes_to_client(app->shm_sbox, bytes, count);
+	};
+	try {
+		app->client_msg_sender.send(send);
+	}
+	catch (const std::exception& err) {
+		fu::log(std::format("ERROR: {}", err.what()), std::source_location::current());
+	}
+}
+
+static
+auto report_bad_client_message(ez::main_t, sbox::app* app, std::string_view error) -> void {
+	fu::log(std::format("ERROR: {}", error), std::source_location::current());
+	fu::debug_log("msg out -> report_error");
+	app->msgs_out.lock()->push_back(scuff::msg::out::report_error{std::string{error}});
+}
+
+static
 auto process_client_messages(ez::main_t, sbox::app* app) -> void {
 	const auto receive = [app](std::byte* bytes, size_t count) -> size_t {
 		return shm::receive_bytes_from_client(app->shm_sbox, bytes, count);
-	};
-	const auto send = [app](const std::byte* bytes, size_t count) -> size_t {
-		return shm::send_bytes_to_client(app->shm_sbox, bytes, count);
 	};
 	try {
 		const auto& input_msgs = app->client_msg_receiver.receive(receive);
@@ -274,18 +290,16 @@ auto process_client_messages(ez::main_t, sbox::app* app) -> void {
 		}
 	}
 	catch (const std::exception& err) {
-		// The stream of messages from the client is broken. We have no idea what the client wants.
-		fu::log(std::format("ERROR: {}", err.what()), std::source_location::current());
-		fu::debug_log("msg out -> report_error");
-		app->msgs_out.lock()->push_back(scuff::msg::out::report_error{err.what()});
+		// The stream of messages from the client is broken (a message size which makes no sense.)
+		// We have no idea what the client wants.
+		report_bad_client_message(ez::main, app, err.what());
+	}
+	// Messages which arrived but didn't make sense were dropped. The ones around them were handled.
+	for (const auto& error : app->client_msg_receiver.take_errors()) {
+		report_bad_client_message(ez::main, app, error);
 	}
 	// Whatever happened, the replies still go out.
-	try {
-		app->client_msg_sender.send(send);
-	}
-	catch (const std::exception& err) {
-		fu::log(std::format("ERROR: {}", err.what()), std::source_location::current());
-	}
+	send_queued_msgs_to_client(ez::main, app);
 }
 
 } // scuff::sbox
