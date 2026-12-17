@@ -1237,6 +1237,7 @@ auto get_extensions(ez::main_t, clap::iface_plugin* iface) -> void {
 	iface->latency      = scuff::get_plugin_ext<clap_plugin_latency_t>(*iface->plugin, CLAP_EXT_LATENCY);
 	iface->params       = scuff::get_plugin_ext<clap_plugin_params_t>(*iface->plugin, CLAP_EXT_PARAMS);
 	iface->render       = scuff::get_plugin_ext<clap_plugin_render_t>(*iface->plugin, CLAP_EXT_RENDER);
+	iface->track_info   = scuff::get_plugin_ext<clap_plugin_track_info_t>(*iface->plugin, CLAP_EXT_TRACK_INFO, CLAP_EXT_TRACK_INFO_COMPAT);
 	iface->state        = scuff::get_plugin_ext<clap_plugin_state_t>(*iface->plugin, CLAP_EXT_STATE);
 	iface->tail         = scuff::get_plugin_ext<clap_plugin_tail_t>(*iface->plugin, CLAP_EXT_TAIL);
 }
@@ -1658,6 +1659,19 @@ auto set_render_mode(ez::main_t, sbox::app* app, id::device dev_id, scuff::rende
 	}
 	const auto clap_mode = mode == render_mode::offline ? CLAP_RENDER_OFFLINE : CLAP_RENDER_REALTIME;
 	iface.render->set(iface.plugin, clap_mode);
+}
+
+// The host must tell the plugin when the track info changes, so that it asks again.
+auto track_info_changed(ez::main_t, sbox::app* app, id::device dev_id) -> void {
+	const auto m        = app->model.read(ez::main);
+	const auto clap_dev = m.clap_devices.find(dev_id);
+	if (!clap_dev) {
+		return;
+	}
+	const auto iface = clap_dev->iface->plugin;
+	if (iface.track_info) {
+		iface.track_info->changed(iface.plugin);
+	}
 }
 
 } // scuff::sbox::clap

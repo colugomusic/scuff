@@ -11,50 +11,13 @@ static constexpr auto SLEEPY_PLUGIN = "scuff.test.sleepy";
 // The test plugin's read-only parameter which counts the times the host broke CLAP's threading rules.
 static constexpr auto PARAM_VIOLATIONS = scuff::idx::param{2};
 
-struct rig {
-	scuff::managed_group group;
-	std::vector<scuff::managed_sandbox> sboxes;
-	explicit rig(scuff::audio_config config = {}) {
-		test::ensure_scanned();
-		group = scuff::managed_group{scuff::create_group(nullptr, config)};
-	}
-	auto add_sandbox() -> scuff::id::sandbox {
-		sboxes.emplace_back(scuff::create_sandbox(group.id(), test::sbox_exe_path()));
-		return sboxes.back().id();
-	}
-};
+using test::rig;
+using test::make_device;
+using test::set_gain;
+using test::settles_at;
+using test::restart_and_wait;
+using test::kill_all_sandboxes;
 
-[[nodiscard]]
-auto make_device(scuff::id::sandbox sbox, const char* ext_id = test::GAIN_PLUGIN) -> scuff::id::device {
-	const auto result = scuff::create_device(sbox, scuff::plugin_type::clap, scuff::ext::id::plugin{ext_id});
-	REQUIRE(result.has_value());
-	return scuff::device_id(result);
-}
-
-auto set_gain(test::host* host, scuff::id::device dev, double gain) -> void {
-	host->events.push_back(test::make_param_event(dev, 0, gain));
-}
-
-[[nodiscard]]
-auto settles_at(test::host* host, scuff::id::device dev, float expected) -> bool {
-	return host->process_until([&] {
-		const auto& out = host->output(dev);
-		return !out.empty() && std::all_of(out.begin(), out.end(), [expected](float f) { return f == doctest::Approx(expected); });
-	});
-}
-
-auto kill_all_sandboxes() -> void {
-	std::ignore = std::system("pkill -9 -f scuff-sbox >/dev/null 2>&1");
-}
-
-// Restarts the sandbox, and waits for its devices to be created again.
-auto restart_and_wait(const rig& rig, scuff::id::sandbox sbox, int device_count) -> void {
-	int late_created = 0;
-	auto ui = test::make_group_ui();
-	ui.on_device_late_create = [&](scuff::create_device_result r) { if (r.has_value()) { late_created++; } };
-	REQUIRE_NOTHROW(scuff::restart(sbox, test::sbox_exe_path()));
-	REQUIRE(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return late_created == device_count; }, std::chrono::seconds(20)));
-}
 
 } // namespace
 

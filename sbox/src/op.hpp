@@ -281,6 +281,18 @@ auto panic(ez::main_t, sbox::app* app, id::device dev_id, double sr) -> void {
 	}
 }
 
+auto track_info_changed(ez::main_t, sbox::app* app, id::device dev_id) -> void {
+	const auto m   = app->model.read(ez::main);
+	const auto dev = m.devices.find(dev_id);
+	if (!dev) {
+		return;
+	}
+	switch (dev->type) {
+		case plugin_type::clap: { clap::track_info_changed(ez::main, app, dev_id); break; }
+		default:                { break; }
+	}
+}
+
 auto set_render_mode(ez::main_t, sbox::app* app, id::device dev_id, scuff::render_mode mode) -> void {
 	const auto m = app->model.read(ez::main);
 	const auto dev = m.devices.at(dev_id);

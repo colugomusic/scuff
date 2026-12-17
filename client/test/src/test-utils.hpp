@@ -1,13 +1,16 @@
 #pragma once
 
 #include "doctest.h"
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <scuff/client.hpp>
 #include <scuff/device-state.hpp>
 #include <scuff/managed.hpp>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace test {
@@ -96,6 +99,8 @@ struct host {
 	std::vector<port> ports;
 	std::vector<scuff::input_event> events;
 	size_t popped_events = 0;
+	// The events which came out of the devices.
+	std::vector<scuff::output_event> output_events;
 	explicit host(scuff::id::group group, scuff::audio_config config = {}) : group{group}, config{config} {}
 	auto add(scuff::id::device dev, float input) -> void { ports.push_back({dev, input, {}, true}); }
 	// A device whose input is not written by the host (because something else, like another device, feeds it.)
@@ -128,7 +133,7 @@ struct host {
 			popped_events += count;
 			return count;
 		};
-		gp.output_events.push = [](const scuff::output_event&) {};
+		gp.output_events.push = [this](const scuff::output_event& event) { output_events.push_back(event); };
 		const auto start = clock::now();
 		scuff::audio_process(gp);
 		return std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - start);
@@ -159,6 +164,58 @@ auto make_param_event(scuff::id::device dev, size_t param, double value) -> scuf
 	ev.channel = -1;
 	ev.key = -1;
 	return scuff::input_event{dev, ev};
+}
+
+// A group, some sandboxes in it, and a handle to each so they're cleaned up at the end of the test.
+struct rig {
+	scuff::managed_group group;
+	std::vector<scuff::managed_sandbox> sboxes;
+	explicit rig(scuff::audio_config config = {}) {
+		ensure_scanned();
+		group = scuff::managed_group{scuff::create_group(nullptr, config)};
+	}
+	auto add_sandbox() -> scuff::id::sandbox {
+		sboxes.emplace_back(scuff::create_sandbox(group.id(), sbox_exe_path()));
+		return sboxes.back().id();
+	}
+};
+
+[[nodiscard]] inline
+auto make_device(scuff::id::sandbox sbox, const char* ext_id = GAIN_PLUGIN) -> scuff::id::device {
+	const auto result = scuff::create_device(sbox, scuff::plugin_type::clap, scuff::ext::id::plugin{ext_id});
+	REQUIRE(result.has_value());
+	return scuff::device_id(result);
+}
+
+inline
+auto set_gain(host* host, scuff::id::device dev, double gain) -> void {
+	host->events.push_back(make_param_event(dev, 0, gain));
+}
+
+// Wait for a group's sandboxes to be running audio and for the output of the device to be what we expect.
+[[nodiscard]] inline
+auto settles_at(host* host, scuff::id::device dev, float expected) -> bool {
+	return host->process_until([&] {
+		const auto& out = host->output(dev);
+		return !out.empty() && std::all_of(out.begin(), out.end(), [expected](float f) { return f == doctest::Approx(expected); });
+	});
+}
+
+// Kills every sandbox process, the way a crash would. Only processes which are named scuff-sbox are matched, not
+// everything which mentions it on its command line (which would include a shell that's running these tests.)
+inline
+auto kill_all_sandboxes() -> void {
+	std::ignore = std::system("pkill -9 -x scuff-sbox >/dev/null 2>&1");
+}
+
+// Restarts the sandbox, and waits for its devices to be created again.
+inline
+auto restart_and_wait(const rig& rig, scuff::id::sandbox sbox, int device_count) -> void {
+	int late_created = 0;
+	auto ui = make_group_ui();
+	ui.on_device_late_create = [&](scuff::create_device_result r) { if (r.has_value()) { late_created++; } };
+	REQUIRE_NOTHROW(scuff::restart(sbox, sbox_exe_path()));
+	REQUIRE(wait_until([&] { scuff::ui_update(rig.group.id(), ui); return late_created == device_count; }, std::chrono::seconds(20)));
 }
 
 } // test

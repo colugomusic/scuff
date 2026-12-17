@@ -6,33 +6,9 @@
 
 namespace {
 
-struct rig {
-	scuff::managed_group group;
-	std::vector<scuff::managed_sandbox> sboxes;
-	explicit rig(scuff::audio_config config = {}) {
-		test::ensure_scanned();
-		group = scuff::managed_group{scuff::create_group(nullptr, config)};
-	}
-	auto add_sandbox() -> scuff::id::sandbox {
-		sboxes.emplace_back(scuff::create_sandbox(group.id(), test::sbox_exe_path()));
-		return sboxes.back().id();
-	}
-};
-
-[[nodiscard]]
-auto make_device(scuff::id::sandbox sbox, const char* ext_id = test::GAIN_PLUGIN) -> scuff::id::device {
-	const auto result = scuff::create_device(sbox, scuff::plugin_type::clap, scuff::ext::id::plugin{ext_id});
-	REQUIRE(result.has_value());
-	return scuff::device_id(result);
-}
-
-[[nodiscard]]
-auto settles_at(test::host* host, scuff::id::device dev, float expected) -> bool {
-	return host->process_until([&] {
-		const auto& out = host->output(dev);
-		return !out.empty() && std::all_of(out.begin(), out.end(), [expected](float f) { return f == doctest::Approx(expected); });
-	});
-}
+using test::rig;
+using test::make_device;
+using test::settles_at;
 
 // Calls to audio_process never take long, whatever the sandboxes are doing.
 static constexpr auto AUDIO_DEADLINE = std::chrono::seconds(3);

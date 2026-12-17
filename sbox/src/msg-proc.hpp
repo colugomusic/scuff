@@ -216,6 +216,7 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::set_track
 		});
 		return m;
 	});
+	op::track_info_changed(ez::main, app, dev_id);
 }
 
 static
@@ -229,6 +230,7 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::set_track
 		});
 		return m;
 	});
+	op::track_info_changed(ez::main, app, dev_id);
 }
 
 // If a request which has a callback fails then the client is still waiting for its reply.

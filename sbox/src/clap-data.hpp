@@ -29,6 +29,7 @@ struct iface_plugin {
 	const clap_plugin_render_t* render             = nullptr;
 	const clap_plugin_state_t* state               = nullptr;
 	const clap_plugin_tail_t* tail                 = nullptr;
+	const clap_plugin_track_info_t* track_info     = nullptr;
 };
 
 struct iface_host {

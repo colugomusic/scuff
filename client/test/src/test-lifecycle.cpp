@@ -7,39 +7,10 @@
 
 namespace {
 
-// A group, some sandboxes in it, and a handle to each so they're cleaned up at the end of the test.
-struct rig {
-	scuff::managed_group group;
-	std::vector<scuff::managed_sandbox> sboxes;
-	explicit rig(scuff::audio_config config = {}) {
-		test::ensure_scanned();
-		group = scuff::managed_group{scuff::create_group(nullptr, config)};
-	}
-	auto add_sandbox() -> scuff::id::sandbox {
-		sboxes.emplace_back(scuff::create_sandbox(group.id(), test::sbox_exe_path()));
-		return sboxes.back().id();
-	}
-};
-
-[[nodiscard]]
-auto make_device(scuff::id::sandbox sbox, const char* ext_id = test::GAIN_PLUGIN) -> scuff::id::device {
-	const auto result = scuff::create_device(sbox, scuff::plugin_type::clap, scuff::ext::id::plugin{ext_id});
-	REQUIRE(result.has_value());
-	return scuff::device_id(result);
-}
-
-auto set_gain(test::host* host, scuff::id::device dev, double gain) -> void {
-	host->events.push_back(test::make_param_event(dev, 0, gain));
-}
-
-// Wait for a group's sandboxes to be running audio and for the output of the device to be what we expect.
-[[nodiscard]]
-auto settles_at(test::host* host, scuff::id::device dev, float expected) -> bool {
-	return host->process_until([&] {
-		const auto& out = host->output(dev);
-		return !out.empty() && std::all_of(out.begin(), out.end(), [expected](float f) { return f == doctest::Approx(expected); });
-	});
-}
+using test::rig;
+using test::make_device;
+using test::set_gain;
+using test::settles_at;
 
 } // namespace
 
@@ -266,7 +237,7 @@ TEST_CASE("parameter values") {
 	rig rig;
 	const auto sbox = rig.add_sandbox();
 	const auto dev  = scuff::managed_device{make_device(sbox)};
-	CHECK(scuff::get_param_count(dev.id()) == 3);
+	CHECK(scuff::get_param_count(dev.id()) == 4);
 	CHECK(scuff::get_value(dev.id(), {0}) == doctest::Approx(1.0));
 	CHECK(scuff::find(dev.id(), scuff::ext::id::param{0}).value == 0);
 }
@@ -401,7 +372,7 @@ TEST_CASE("a sandbox which has crashed can be restarted") {
 	REQUIRE(settles_at(&host, dev.id(), 0.5f));
 	std::ignore = scuff::save(dev.id());
 	// Something goes wrong in the sandbox. Audio carries on (silently) while that's the case.
-	std::system("pkill -9 -f scuff-sbox >/dev/null 2>&1");
+	test::kill_all_sandboxes();
 	REQUIRE(test::wait_until([&] { return !scuff::is_running(sbox); }));
 	for (int i = 0; i < 5; i++) {
 		CHECK_NOTHROW(host.process());
