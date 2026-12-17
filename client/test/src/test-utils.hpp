@@ -95,19 +95,19 @@ struct host {
 	scuff::id::group group;
 	scuff::audio_config config;
 	// What to write to the input of each device, and what comes out of the output of each device (after the last process() call.)
-	struct port { scuff::id::device dev; float input = 0.0f; std::vector<float> output; bool has_input = true; };
+	struct port { scuff::id::device dev; float input = 0.0f; std::vector<float> output; bool has_input = true; size_t index = 0; };
 	std::vector<port> ports;
 	std::vector<scuff::input_event> events;
 	size_t popped_events = 0;
 	// The events which came out of the devices.
 	std::vector<scuff::output_event> output_events;
 	explicit host(scuff::id::group group, scuff::audio_config config = {}) : group{group}, config{config} {}
-	auto add(scuff::id::device dev, float input) -> void { ports.push_back({dev, input, {}, true}); }
+	auto add(scuff::id::device dev, float input, size_t index = 0) -> void { ports.push_back({dev, input, {}, true, index}); }
 	// A device whose input is not written by the host (because something else, like another device, feeds it.)
-	auto add_output_only(scuff::id::device dev) -> void { ports.push_back({dev, 0.0f, {}, false}); }
+	auto add_output_only(scuff::id::device dev, size_t index = 0) -> void { ports.push_back({dev, 0.0f, {}, false, index}); }
 	auto set_input(scuff::id::device dev, float value) -> void { for (auto& p : ports) { if (p.dev == dev) { p.input = value; } } }
-	[[nodiscard]] auto output(scuff::id::device dev) const -> const std::vector<float>& { for (const auto& p : ports) { if (p.dev == dev) { return p.output; } } throw std::runtime_error("no such port"); }
-	[[nodiscard]] auto first_output(scuff::id::device dev) const -> float { const auto& o = output(dev); return o.empty() ? 0.0f : o[0]; }
+	[[nodiscard]] auto output(scuff::id::device dev, size_t index = 0) const -> const std::vector<float>& { for (const auto& p : ports) { if (p.dev == dev && p.index == index) { return p.output; } } throw std::runtime_error("no such port"); }
+	[[nodiscard]] auto first_output(scuff::id::device dev, size_t index = 0) const -> float { const auto& o = output(dev, index); return o.empty() ? 0.0f : o[0]; }
 	// Runs one audio cycle. Returns how long it took.
 	auto process() -> std::chrono::microseconds {
 		scuff::group_process gp;
@@ -116,13 +116,13 @@ struct host {
 			if (p.has_input) {
 				scuff::audio_input in;
 				in.dev_id     = p.dev;
-				in.port_index = 0;
+				in.port_index = p.index;
 				in.write_to   = [&p, floats = scuff::floats_per_buffer(config)](float* data) { std::fill(data, data + floats, p.input); };
 				gp.audio_inputs.push_back(in);
 			}
 			scuff::audio_output out;
 			out.dev_id     = p.dev;
-			out.port_index = 0;
+			out.port_index = p.index;
 			out.read_from  = [&p, floats = scuff::floats_per_buffer(config)](const float* data) { p.output.assign(data, data + floats); };
 			gp.audio_outputs.push_back(out);
 		}
@@ -194,9 +194,9 @@ auto set_gain(host* host, scuff::id::device dev, double gain) -> void {
 
 // Wait for a group's sandboxes to be running audio and for the output of the device to be what we expect.
 [[nodiscard]] inline
-auto settles_at(host* host, scuff::id::device dev, float expected) -> bool {
+auto settles_at(host* host, scuff::id::device dev, float expected, size_t port = 0) -> bool {
 	return host->process_until([&] {
-		const auto& out = host->output(dev);
+		const auto& out = host->output(dev, port);
 		return !out.empty() && std::all_of(out.begin(), out.end(), [expected](float f) { return f == doctest::Approx(expected); });
 	});
 }

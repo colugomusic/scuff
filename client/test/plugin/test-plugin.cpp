@@ -18,6 +18,15 @@
 // A negative 'stall_ms' makes no sense. The plugin logs a warning about it, sets it to zero, and tells the host
 // with an output event, from whichever thread gave it the value.
 //
+// Every plugin can change its audio ports and its parameters, the way a real plugin has to:
+// - 'ports' is how many audio ports it has in each direction, and 'channels' how many channels each one has.
+// - 'extra_params' is how many more parameters it has, after the fixed ones. They have IDs from 100 (so the index of a
+//   parameter isn't its ID) and each one's value starts at its number.
+// When one of these changes while the plugin is inactive, on the main thread, it changes straight away and the plugin
+// asks the host to rescan. Otherwise the plugin asks the host to restart it, and changes in deactivate().
+// A negative 'ports' is a plugin which breaks the rules: it changes its ports in its next main thread callback, and
+// asks the host to rescan them, even though it's still active. The host has to refuse.
+//
 // The state is a small header, the parameter values, and then an arbitrary blob that the host can use
 // to make the state as large as it likes. Any state which doesn't start with the header is just kept as the blob.
 // A state which starts with "FAIL" can't be loaded. One which starts with "LOG" and a severity letter (I, W or E)
@@ -40,7 +49,17 @@
 namespace {
 
 constexpr uint32_t STATE_MAGIC = 0x50544353; // 'SCTP'
-enum param_id : clap_id { param_gain = 0, param_stall_ms = 1, param_violations = 2, param_track = 3, param_count = 4 };
+enum param_id : clap_id {
+	param_gain = 0, param_stall_ms = 1, param_violations = 2, param_track = 3, param_ports = 4, param_channels = 5, param_extra_params = 6,
+	param_count = 7,
+};
+constexpr clap_id EXTRA_PARAM_ID = 100;
+constexpr uint32_t MAX_EXTRA_PARAMS = 64;
+constexpr uint32_t MAX_PORTS        = 1000;
+constexpr uint32_t MAX_CHANNELS     = 64;
+// The state's header: the magic number, then gain, stall_ms, ports, channels and extra_params. Then the value of each
+// extra parameter.
+constexpr size_t STATE_HEADER_SIZE = sizeof(uint32_t) + 5 * sizeof(double);
 
 const char* const FEATURES[] = {CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, CLAP_PLUGIN_FEATURE_STEREO, nullptr};
 const clap_plugin_descriptor_t DESC_GAIN  = {CLAP_VERSION_INIT, "scuff.test.gain",  "Scuff Test Gain",  "scuff", "", "", "", "1.0.0", "Test plugin", FEATURES};
@@ -52,6 +71,18 @@ struct test_plugin {
 	const clap_host_t* host;
 	const clap_host_log_t* host_log               = nullptr;
 	const clap_host_track_info_t* host_track_info = nullptr;
+	const clap_host_audio_ports_t* host_audio_ports = nullptr;
+	const clap_host_params_t* host_params         = nullptr;
+	std::atomic_uint32_t ports        = 1;
+	std::atomic_uint32_t channels     = 2;
+	std::atomic_uint32_t extra_params = 0;
+	std::atomic<double> extra_values[MAX_EXTRA_PARAMS];
+	// A change which is waiting for the plugin to be deactivated (or -1.)
+	std::atomic_int pending_ports        = -1;
+	std::atomic_int pending_channels     = -1;
+	std::atomic_int pending_extra_params = -1;
+	// A change which the plugin is going to make in its next main thread callback, whether it's active or not (or -1.)
+	std::atomic_int rude_ports = -1;
 	std::mutex track_mutex;
 	std::string track;
 	size_t track_name_length = 0;
@@ -73,13 +104,64 @@ auto log(test_plugin* t, clap_log_severity severity, const char* msg) -> void {
 	if (t->host_log) { t->host_log->log(t->host, severity, msg); }
 }
 
+auto on_main_thread(test_plugin* t) -> bool { return std::this_thread::get_id() == t->main_thread; }
+
+auto apply_ports(test_plugin* t, uint32_t n) -> void {
+	t->ports = n;
+	if (t->host_audio_ports) { t->host_audio_ports->rescan(t->host, CLAP_AUDIO_PORTS_RESCAN_LIST); }
+}
+auto apply_channels(test_plugin* t, uint32_t n) -> void {
+	t->channels = n;
+	if (t->host_audio_ports) { t->host_audio_ports->rescan(t->host, CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT | CLAP_AUDIO_PORTS_RESCAN_PORT_TYPE); }
+}
+auto apply_extra_params(test_plugin* t, uint32_t n) -> void {
+	t->extra_params = n;
+	if (t->host_params) { t->host_params->rescan(t->host, CLAP_PARAM_RESCAN_ALL); }
+}
+
+// Changes which need the plugin to be inactive are made now if they can be, or else after the host restarts it.
+template <typename Apply>
+auto change(test_plugin* t, std::atomic_int* pending, uint32_t n, Apply apply) -> void {
+	if (on_main_thread(t) && !t->active) {
+		apply(t, n);
+		return;
+	}
+	*pending = int(n);
+	t->host->request_restart(t->host);
+}
+auto apply_pending(test_plugin* t) -> void {
+	if (const auto n = t->pending_ports.exchange(-1); n >= 0)        { apply_ports(t, uint32_t(n)); }
+	if (const auto n = t->pending_channels.exchange(-1); n >= 0)     { apply_channels(t, uint32_t(n)); }
+	if (const auto n = t->pending_extra_params.exchange(-1); n >= 0) { apply_extra_params(t, uint32_t(n)); }
+}
+auto change_ports(test_plugin* t, double value) -> void {
+	if (value < 0.0) {
+		t->rude_ports = int(std::min(-value, double(MAX_PORTS)));
+		t->host->request_callback(t->host);
+		return;
+	}
+	change(t, &t->pending_ports, uint32_t(std::min(value, double(MAX_PORTS))), apply_ports);
+}
+auto change_channels(test_plugin* t, double value) -> void {
+	change(t, &t->pending_channels, uint32_t(std::clamp(value, 1.0, double(MAX_CHANNELS))), apply_channels);
+}
+auto change_extra_params(test_plugin* t, double value) -> void {
+	change(t, &t->pending_extra_params, uint32_t(std::clamp(value, 0.0, double(MAX_EXTRA_PARAMS))), apply_extra_params);
+}
+
 auto handle_events(test_plugin* t, const clap_input_events_t* events, const clap_output_events_t* out) -> void {
 	if (!events) { return; }
 	for (uint32_t i = 0; i < events->size(events); i++) {
 		const auto hdr = events->get(events, i);
 		if (hdr->space_id != CLAP_CORE_EVENT_SPACE_ID || hdr->type != CLAP_EVENT_PARAM_VALUE) { continue; }
 		const auto ev = reinterpret_cast<const clap_event_param_value_t*>(hdr);
-		if (ev->param_id == param_gain)     { t->gain     = ev->value; }
+		if (ev->param_id == param_gain)         { t->gain = ev->value; }
+		if (ev->param_id == param_ports)        { change_ports(t, ev->value); }
+		if (ev->param_id == param_channels)     { change_channels(t, ev->value); }
+		if (ev->param_id == param_extra_params) { change_extra_params(t, ev->value); }
+		if (ev->param_id >= EXTRA_PARAM_ID && ev->param_id < EXTRA_PARAM_ID + MAX_EXTRA_PARAMS) {
+			t->extra_values[ev->param_id - EXTRA_PARAM_ID] = ev->value;
+		}
 		if (ev->param_id == param_stall_ms) {
 			if (ev->value >= 0.0) {
 				t->stall_ms = ev->value;
@@ -103,30 +185,45 @@ auto handle_events(test_plugin* t, const clap_input_events_t* events, const clap
 }
 
 // Audio ports
-auto ports_count(const clap_plugin_t*, bool) -> uint32_t { return 1; }
-auto ports_get(const clap_plugin_t*, uint32_t index, bool is_input, clap_audio_port_info_t* info) -> bool {
-	if (index != 0) { return false; }
-	info->id            = 0;
-	std::strcpy(info->name, is_input ? "in" : "out");
-	info->flags         = CLAP_AUDIO_PORT_IS_MAIN;
-	info->channel_count = 2;
-	info->port_type     = CLAP_PORT_STEREO;
+auto ports_count(const clap_plugin_t* p, bool) -> uint32_t { return self(p)->ports; }
+auto ports_get(const clap_plugin_t* p, uint32_t index, bool is_input, clap_audio_port_info_t* info) -> bool {
+	const auto t = self(p);
+	if (index >= t->ports) { return false; }
+	const auto channels = t->channels.load();
+	info->id            = index;
+	std::snprintf(info->name, sizeof(info->name), "%s %u", is_input ? "in" : "out", index);
+	info->flags         = index == 0 ? CLAP_AUDIO_PORT_IS_MAIN : 0;
+	info->channel_count = channels;
+	info->port_type     = channels == 2 ? CLAP_PORT_STEREO : channels == 1 ? CLAP_PORT_MONO : nullptr;
 	info->in_place_pair = CLAP_INVALID_ID;
 	return true;
 }
 const clap_plugin_audio_ports_t EXT_AUDIO_PORTS = {ports_count, ports_get};
 
 // Params
-auto params_count(const clap_plugin_t*) -> uint32_t { return param_count; }
-auto params_get_info(const clap_plugin_t*, uint32_t index, clap_param_info_t* info) -> bool {
-	if (index >= param_count) { return false; }
+auto params_count(const clap_plugin_t* p) -> uint32_t { return param_count + self(p)->extra_params; }
+auto params_get_info(const clap_plugin_t* p, uint32_t index, clap_param_info_t* info) -> bool {
+	if (index >= params_count(p)) { return false; }
 	*info = {};
+	if (index >= param_count) {
+		const auto i = index - param_count;
+		info->id            = EXTRA_PARAM_ID + i;
+		info->flags         = CLAP_PARAM_IS_AUTOMATABLE;
+		info->min_value     = 0.0;
+		info->max_value     = 1000.0;
+		info->default_value = double(i);
+		std::snprintf(info->name, sizeof(info->name), "extra %u", i);
+		return true;
+	}
 	info->id    = index;
 	info->flags = CLAP_PARAM_IS_AUTOMATABLE;
 	if (index == param_gain)     { std::strcpy(info->name, "gain");     info->min_value = 0.0; info->max_value = 2.0;      info->default_value = 1.0; }
 	if (index == param_stall_ms) { std::strcpy(info->name, "stall_ms"); info->min_value = 0.0; info->max_value = 100000.0; info->default_value = 0.0; }
 	if (index == param_violations) { std::strcpy(info->name, "violations"); info->flags = CLAP_PARAM_IS_READONLY; info->min_value = 0.0; info->max_value = 1e9; info->default_value = 0.0; }
 	if (index == param_track)      { std::strcpy(info->name, "track");      info->flags = CLAP_PARAM_IS_READONLY; }
+	if (index == param_ports)        { std::strcpy(info->name, "ports");        info->min_value = 0.0; info->max_value = MAX_PORTS;        info->default_value = 1.0; }
+	if (index == param_channels)     { std::strcpy(info->name, "channels");     info->min_value = 1.0; info->max_value = MAX_CHANNELS;     info->default_value = 2.0; }
+	if (index == param_extra_params) { std::strcpy(info->name, "extra_params"); info->min_value = 0.0; info->max_value = MAX_EXTRA_PARAMS; info->default_value = 0.0; }
 	return true;
 }
 auto params_get_value(const clap_plugin_t* p, clap_id id, double* out) -> bool {
@@ -134,6 +231,10 @@ auto params_get_value(const clap_plugin_t* p, clap_id id, double* out) -> bool {
 	if (id == param_stall_ms)   { *out = self(p)->stall_ms; return true; }
 	if (id == param_violations) { *out = self(p)->violations.load(); return true; }
 	if (id == param_track)      { *out = 0.0; return true; }
+	if (id == param_ports)        { *out = self(p)->ports;        return true; }
+	if (id == param_channels)     { *out = self(p)->channels;     return true; }
+	if (id == param_extra_params) { *out = self(p)->extra_params; return true; }
+	if (id >= EXTRA_PARAM_ID && id < EXTRA_PARAM_ID + self(p)->extra_params) { *out = self(p)->extra_values[id - EXTRA_PARAM_ID]; return true; }
 	return false;
 }
 auto params_value_to_text(const clap_plugin_t* p, clap_id id, double value, char* out, uint32_t size) -> bool {
@@ -156,10 +257,12 @@ const clap_plugin_params_t EXT_PARAMS = {params_count, params_get_info, params_g
 // State
 auto state_save(const clap_plugin_t* p, const clap_ostream_t* stream) -> bool {
 	const auto t = self(p);
-	std::vector<std::byte> bytes(sizeof(uint32_t) + 2 * sizeof(double));
+	const auto extra = t->extra_params.load();
+	std::vector<double> values = {t->gain, t->stall_ms, double(t->ports), double(t->channels), double(extra)};
+	for (uint32_t i = 0; i < extra; i++) { values.push_back(t->extra_values[i]); }
+	std::vector<std::byte> bytes(sizeof(uint32_t) + values.size() * sizeof(double));
 	std::memcpy(bytes.data(), &STATE_MAGIC, sizeof(uint32_t));
-	std::memcpy(bytes.data() + sizeof(uint32_t), &t->gain, sizeof(double));
-	std::memcpy(bytes.data() + sizeof(uint32_t) + sizeof(double), &t->stall_ms, sizeof(double));
+	std::memcpy(bytes.data() + sizeof(uint32_t), values.data(), values.size() * sizeof(double));
 	bytes.insert(bytes.end(), t->blob.begin(), t->blob.end());
 	size_t offset = 0;
 	while (offset < bytes.size()) {
@@ -180,7 +283,7 @@ auto state_load(const clap_plugin_t* p, const clap_istream_t* stream) -> bool {
 		bytes.insert(bytes.end(), chunk, chunk + n);
 	}
 	uint32_t magic = 0;
-	if (bytes.size() >= sizeof(uint32_t) + 2 * sizeof(double)) { std::memcpy(&magic, bytes.data(), sizeof(uint32_t)); }
+	if (bytes.size() >= STATE_HEADER_SIZE) { std::memcpy(&magic, bytes.data(), sizeof(uint32_t)); }
 	const auto starts_with = [&bytes](std::string_view prefix) {
 		return bytes.size() >= prefix.size() && std::memcmp(bytes.data(), prefix.data(), prefix.size()) == 0;
 	};
@@ -193,9 +296,24 @@ auto state_load(const clap_plugin_t* p, const clap_istream_t* stream) -> bool {
 		log(t, severity, text.c_str());
 	}
 	if (magic == STATE_MAGIC) {
-		std::memcpy(&t->gain, bytes.data() + sizeof(uint32_t), sizeof(double));
-		std::memcpy(&t->stall_ms, bytes.data() + sizeof(uint32_t) + sizeof(double), sizeof(double));
-		t->blob.assign(bytes.begin() + sizeof(uint32_t) + 2 * sizeof(double), bytes.end());
+		double header[5];
+		std::memcpy(header, bytes.data() + sizeof(uint32_t), sizeof(header));
+		const auto extra = uint32_t(std::clamp(header[4], 0.0, double(MAX_EXTRA_PARAMS)));
+		auto offset      = STATE_HEADER_SIZE;
+		if (bytes.size() < offset + extra * sizeof(double)) { return false; }
+		t->gain     = header[0];
+		t->stall_ms = header[1];
+		for (uint32_t i = 0; i < extra; i++) {
+			double v;
+			std::memcpy(&v, bytes.data() + offset, sizeof(double));
+			t->extra_values[i] = v;
+			offset += sizeof(double);
+		}
+		// Only what's different, so that loading a state doesn't restart the plugin for nothing.
+		if (uint32_t(header[2]) != t->ports)    { change_ports(t, header[2]); }
+		if (uint32_t(header[3]) != t->channels) { change_channels(t, header[3]); }
+		if (extra != t->extra_params)           { change_extra_params(t, double(extra)); }
+		t->blob.assign(bytes.begin() + offset, bytes.end());
 	}
 	else {
 		t->blob = std::move(bytes);
@@ -206,7 +324,6 @@ const clap_plugin_state_t EXT_STATE = {state_save, state_load};
 
 // Plugin
 auto violation(test_plugin* t) -> void { t->violations++; }
-auto on_main_thread(test_plugin* t) -> bool { return std::this_thread::get_id() == t->main_thread; }
 // Ask the host about the track, as "<name>|<rrggbbaa>".
 auto fetch_track_info(test_plugin* t) -> void {
 	std::string text;
@@ -239,6 +356,8 @@ auto init(const clap_plugin_t* p) -> bool {
 	const auto t       = self(p);
 	t->host_log        = static_cast<const clap_host_log_t*>(t->host->get_extension(t->host, CLAP_EXT_LOG));
 	t->host_track_info = static_cast<const clap_host_track_info_t*>(t->host->get_extension(t->host, CLAP_EXT_TRACK_INFO));
+	t->host_audio_ports = static_cast<const clap_host_audio_ports_t*>(t->host->get_extension(t->host, CLAP_EXT_AUDIO_PORTS));
+	t->host_params      = static_cast<const clap_host_params_t*>(t->host->get_extension(t->host, CLAP_EXT_PARAMS));
 	fetch_track_info(t);
 	return true;
 }
@@ -253,6 +372,8 @@ auto deactivate(const clap_plugin_t* p) -> void {
 	const auto t = self(p);
 	if (!on_main_thread(t) || !t->active || t->processing) { violation(t); }
 	t->active = false;
+	// The changes which were waiting for this.
+	apply_pending(t);
 }
 auto start_processing(const clap_plugin_t* p) -> bool {
 	const auto t = self(p);
@@ -273,6 +394,16 @@ auto process(const clap_plugin_t* p, const clap_process_t* proc) -> clap_process
 	if (t->can_stall && t->stall_ms > 0.0) {
 		std::this_thread::sleep_for(std::chrono::microseconds(int64_t(t->stall_ms * 1000.0)));
 	}
+	// Every port is its input times the gain.
+	for (uint32_t port = 1; port < std::min(proc->audio_inputs_count, proc->audio_outputs_count); port++) {
+		const auto& in  = proc->audio_inputs[port];
+		const auto& out = proc->audio_outputs[port];
+		for (uint32_t c = 0; c < std::min(in.channel_count, out.channel_count); c++) {
+			for (uint32_t i = 0; i < proc->frames_count; i++) {
+				out.data32[c][i] = in.data32[c][i] * float(t->gain);
+			}
+		}
+	}
 	if (proc->audio_inputs_count < 1 || proc->audio_outputs_count < 1) { return CLAP_PROCESS_CONTINUE; }
 	const auto& in  = proc->audio_inputs[0];
 	const auto& out = proc->audio_outputs[0];
@@ -291,7 +422,14 @@ auto get_extension(const clap_plugin_t*, const char* id) -> const void* {
 	if (!std::strcmp(id, CLAP_EXT_TRACK_INFO))  { return &EXT_TRACK_INFO; }
 	return nullptr;
 }
-auto on_main_thread_callback(const clap_plugin_t*) -> void {}
+auto on_main_thread_callback(const clap_plugin_t* p) -> void {
+	const auto t = self(p);
+	if (!on_main_thread(t)) { violation(t); }
+	if (const auto n = t->rude_ports.exchange(-1); n >= 0) {
+		// Breaking the rules: the plugin may still be active.
+		apply_ports(t, uint32_t(n));
+	}
+}
 
 // Factory
 const clap_plugin_descriptor_t* const DESCRIPTORS[] = {&DESC_GAIN, &DESC_STALL, &DESC_SLEEPY};
@@ -305,6 +443,7 @@ auto factory_create(const clap_plugin_factory_t*, const clap_host_t* host, const
 	t->host      = host;
 	t->can_stall = desc == &DESC_STALL;
 	t->sleepy    = desc == &DESC_SLEEPY;
+	for (uint32_t i = 0; i < MAX_EXTRA_PARAMS; i++) { t->extra_values[i] = double(i); }
 	t->plugin    = {desc, t, init, destroy, activate, deactivate, start_processing, stop_processing, reset, process, get_extension, on_main_thread_callback};
 	return &t->plugin;
 }

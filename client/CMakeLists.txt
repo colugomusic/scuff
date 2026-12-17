@@ -94,6 +94,7 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 		test/src/test-lifecycle.cpp
 		test/src/test-regressions.cpp
 		test/src/test-features.cpp
+		test/src/test-rescan.cpp
 		test/src/test-signaling.cpp
 		test/src/test-utils.hpp
 	)

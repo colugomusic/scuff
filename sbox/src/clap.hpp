@@ -652,6 +652,10 @@ auto make_audio_buffers(ez::main_t, const shm::audio_buffers_view& shm_buffers, 
 			for (uint32_t c = 0; c < info.channel_count; c++) {
 				arr[c] = shm_span.data() + (size_t(config.vector_size) * c);
 			}
+			// The plugin doesn't write to the channels it doesn't have, so they have to be silent. Otherwise, if it used
+			// to have more channels, they would go on playing the last thing it wrote to them.
+			const auto used = std::min(size_t(config.vector_size) * info.channel_count, shm_span.size());
+			std::fill(shm_span.begin() + used, shm_span.end(), 0.0f);
 		}
 		else {
 			// The port has more channels than the shared memory buffer, so the plugin gets a private buffer
