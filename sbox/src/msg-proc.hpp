@@ -30,7 +30,6 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_cr
 	try {
 		const auto dev = op::device_create(ez::main, app, msg.type, id::device{msg.dev_id}, msg.plugfile_path, msg.plugin_id);
 		created = true;
-		op::set_render_mode(ez::main, app, dev.id, app->render_mode);
 		fu::debug_log("msg out -> device_flags");
 		fu::debug_log("msg out -> device_port_info");
 		fu::debug_log("msg out -> device_param_info");
@@ -102,20 +101,14 @@ static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_load& msg) -> void {
 	fu::debug_log("INFO: msg::in::device_load");
 	const auto dev_id = id::device{msg.dev_id};
-	const auto type = op::get_device_type(*app, dev_id);
-	if (type == plugin_type::clap) {
-		if (clap::load(ez::main, app, dev_id, msg.state)) {
-			fu::debug_log("msg out -> device_load_success");
-			app->msgs_out.lock()->push_back(scuff::msg::out::device_load_success{dev_id.value, msg.callback});
-		}
-		else {
-			fu::debug_log("msg out -> device_load_fail");
-			app->msgs_out.lock()->push_back(scuff::msg::out::device_load_fail{dev_id.value, msg.callback});
-		}
-		return;
+	if (op::load(ez::main, app, dev_id, msg.state)) {
+		fu::debug_log("msg out -> device_load_success");
+		app->msgs_out.lock()->push_back(scuff::msg::out::device_load_success{dev_id.value, msg.callback});
 	}
-	// Not a kind of device we can load.
-	app->msgs_out.lock()->push_back(scuff::msg::out::device_load_fail{dev_id.value, msg.callback});
+	else {
+		fu::debug_log("msg out -> device_load_fail");
+		app->msgs_out.lock()->push_back(scuff::msg::out::device_load_fail{dev_id.value, msg.callback});
+	}
 }
 
 static
@@ -173,14 +166,10 @@ static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::get_param_value& msg) -> void {
 	fu::debug_log("INFO: msg::in::get_param_value");
 	const auto dev_id = id::device{msg.dev_id};
-	const auto type = op::get_device_type(*app, dev_id);
-	if (type == plugin_type::clap) {
-		const auto value = clap::get_param_value(ez::main, *app, dev_id, {msg.param_idx});
-		if (value) {
-			fu::debug_log("msg out -> return_param_value");
-			app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value{*value, msg.callback});
-			return;
-		}
+	if (const auto value = op::get_param_value(ez::main, *app, dev_id, {msg.param_idx})) {
+		fu::debug_log("msg out -> return_param_value");
+		app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value{*value, msg.callback});
+		return;
 	}
 	// Whoever asked must not be left waiting.
 	fu::debug_log("msg out -> return_param_value_fail");
@@ -191,13 +180,10 @@ static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::get_param_value_text& msg) -> void {
 	fu::debug_log("INFO: msg::in::get_param_value_text");
 	const auto dev_id = id::device{msg.dev_id};
-	const auto type = op::get_device_type(*app, dev_id);
-	if (type == plugin_type::clap) {
-		if (auto text = clap::get_param_value_text(ez::main, *app, dev_id, {msg.param_idx}, msg.value)) {
-			fu::debug_log("msg out -> return_param_value_text");
-			app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_text{std::move(*text), msg.callback});
-			return;
-		}
+	if (auto text = op::get_param_value_text(ez::main, *app, dev_id, {msg.param_idx}, msg.value)) {
+		fu::debug_log("msg out -> return_param_value_text");
+		app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_text{std::move(*text), msg.callback});
+		return;
 	}
 	fu::debug_log("msg out -> return_param_value_text_fail");
 	app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_text_fail{msg.callback});

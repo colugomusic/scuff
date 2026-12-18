@@ -65,6 +65,7 @@ auto make_empty_group_reporter() -> scuff::group_ui {
 	ui.on_device_late_create = [](scuff::create_device_result result) {};
 	ui.on_device_flags_changed = [](scuff::id::device dev) {};
 	ui.on_device_ports_changed = [](scuff::id::device dev) {};
+	ui.on_device_latency_changed = [](scuff::id::device dev) {};
 	ui.on_device_params_changed = [](scuff::id::device dev) {};
 	ui.on_error = [](std::string_view err) {};
 	ui.on_sbox_crashed = [](scuff::id::sandbox sbox, std::string_view error) {};

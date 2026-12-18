@@ -156,6 +156,7 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 		test/src/test-clap-rescan.cpp
 		test/src/test-signaling.cpp
 		test/src/test-vst3-plugin.cpp
+		test/src/test-vst3-scan.cpp
 		test/src/test-utils.hpp
 		test/src/test-os.hpp
 		$<$<BOOL:${WIN32}>:test/src/test-os-win.cpp>

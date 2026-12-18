@@ -41,7 +41,7 @@ auto check_complete(const general_ui& ui) -> void {
 
 static
 auto check_complete(const group_ui& ui) -> void {
-	if (!ui.on_device_editor_visible_changed || !ui.on_device_flags_changed || !ui.on_device_ports_changed || !ui.on_device_params_changed ||
+	if (!ui.on_device_editor_visible_changed || !ui.on_device_flags_changed || !ui.on_device_ports_changed || !ui.on_device_latency_changed || !ui.on_device_params_changed ||
 	    !ui.on_device_late_create || !ui.on_error || !ui.on_sbox_crashed || !ui.on_sbox_error || !ui.on_sbox_info ||
 	    !ui.on_sbox_started || !ui.on_sbox_warning) {
 		throw std::runtime_error("ui_update: Not all of the callbacks were provided.");
@@ -159,6 +159,13 @@ static
 auto on_device_params_changed(ez::nort_t, const sandbox& sbox, id::device dev_id) -> void {
 	enqueue(ez::nort, sbox, [dev_id](const group_ui& ui) {
 		invoke_if_not_null(ui, &group_ui::on_device_params_changed, dev_id);
+	});
+}
+
+static
+auto on_device_latency_changed(ez::nort_t, const sandbox& sbox, id::device dev_id) -> void {
+	enqueue(ez::nort, sbox, [dev_id](const group_ui& ui) {
+		invoke_if_not_null(ui, &group_ui::on_device_latency_changed, dev_id);
 	});
 }
 

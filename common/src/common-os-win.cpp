@@ -127,16 +127,32 @@ auto get_env_search_paths(char path_delimiter) -> std::vector<std::filesystem::p
 	return paths;
 }
 
-auto get_system_search_paths() -> std::vector<std::filesystem::path> {
+auto get_system_search_paths(plugin_type type) -> std::vector<std::filesystem::path> {
 	std::vector<std::filesystem::path> paths;
-	if (auto p = get_known_folder(FOLDERID_ProgramFilesCommon)) {
-		paths.push_back(*p / "CLAP");
+	// The user's (%LOCALAPPDATA%\Programs\Common) first, then everyone's (Program Files\Common Files.)
+	const auto add = [&paths](std::string_view folder) {
+		if (auto p = get_known_folder(FOLDERID_UserProgramFiles)) {
+			paths.push_back(*p / "Common" / folder);
+		}
+		if (auto p = get_known_folder(FOLDERID_ProgramFilesCommon)) {
+			paths.push_back(*p / folder);
+		}
+	};
+	switch (type) {
+		case plugin_type::clap: {
+			add("CLAP");
+			auto env_paths = get_env_search_paths(';');
+			paths.insert(paths.end(), env_paths.begin(), env_paths.end());
+			break;
+		}
+		case plugin_type::vst3: {
+			add("VST3");
+			break;
+		}
+		default: {
+			break;
+		}
 	}
-	if (auto p = get_known_folder(FOLDERID_UserProgramFiles)) {
-		paths.push_back(*p / "Common" / "CLAP");
-	}
-	auto env_paths = get_env_search_paths(';');
-	paths.insert(paths.end(), env_paths.begin(), env_paths.end());
 	return paths;
 }
 

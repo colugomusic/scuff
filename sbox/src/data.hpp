@@ -3,6 +3,7 @@
 #include <atomic>
 
 #include "clap-data.hpp"
+#include "device-data.hpp"
 #include "common-message-send-rcv.hpp"
 #include "common-os.hpp"
 #include "common-param-info.hpp"
@@ -65,6 +66,19 @@ struct device_service {
 	std::atomic<uint64_t> autosave_marker = 0;
 	bool autosave_failure_reported = false; // Main thread only.
 	std::atomic_bool audio_error_reported = false; // Whether an error while processing this device has been reported.
+	device_atomic_flags atomic_flags;
+	// What the device (or the host, about the device) logged, for the main thread, which reports it to the client. It can
+	// be logged from any thread, the audio thread included, and the queue only has one producer, so producers take
+	// turns (see log_q_lock.) The queue is big enough that a producer never has to allocate. If it is full then the
+	// message is dropped.
+	rwq<log_msg::msg> log_q{256};
+	std::atomic_flag log_q_lock;
+	device_log_collector log_collector; // Main thread only.
+	// The timers and file descriptors which the plugin registered. The main loop calls the plugin back for them.
+	// Main thread only.
+	std::vector<device_timer> timers;
+	uint64_t next_timer_id = 0;
+	std::vector<device_fd> fds;
 };
 
 struct device {
@@ -79,9 +93,9 @@ struct device {
 	immer::box<std::string> name;
 	immer::flex_vector<port_conn> output_conns;
 	immer::vector<scuff::sbox_param_info> param_info;
-	// The index in param_info of each parameter, by its CLAP ID. (Looking up a parameter by ID mustn't be a search,
-	// because the audio thread does it for every parameter event a plugin outputs.)
-	immer::map<clap_id, size_t> param_index;
+	// The index in param_info of each parameter, by the plugin's ID for it (a clap_id, or a VST3 ParamID.) Looking up a
+	// parameter by ID mustn't be a search, because the audio thread does it for every parameter event a plugin outputs.
+	immer::map<uint32_t, size_t> param_index;
 	std::shared_ptr<device_service> service = std::make_shared<device_service>();
 };
 

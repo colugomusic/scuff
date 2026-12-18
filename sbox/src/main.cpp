@@ -5,6 +5,8 @@
 #include "doctest.h"
 #include "main.hpp"
 #include "msg-proc.hpp"
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmrc/cmrc.hpp>
 #include <filesystem>
@@ -190,7 +192,7 @@ auto sandbox(sbox::app* app) -> int {
 		frame_step(app, "Resizing windows",           [app] { do_scheduled_window_resizes(app); });
 		frame_step(app, "Processing window messages", [] { edwin::process_messages(); });
 		frame_step(app, "Checking the heartbeat",     [app] { check_heartbeat(app); });
-		frame_step(app, "Updating devices",           [app] { clap::update(ez::main, app); });
+		frame_step(app, "Updating devices",           [app] { op::update(ez::main, app); });
 		frame_step(app, "Autosave",                   [app] { autosave(ez::main, app); });
 		frame_step(app, "Garbage collection",         [app] { collect_garbage(app); });
 		frame_step(app, "Sending messages",           [app] { send_msgs_out(app); });
@@ -212,13 +214,17 @@ auto gui_test(sbox::app* app) -> int {
 	auto on_window_closed = [app]{
 		app->schedule_terminate = true;
 	};
-	op::device_create(ez::main, app, plugin_type::clap, id::device{1}, app->options.gui_file, app->options.gui_id);
+	// The kind of plugin it is goes by the file's extension.
+	auto extension = scuff::util::path_to_utf8(app->options.gui_file.extension());
+	std::ranges::transform(extension, extension.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	const auto type = extension == ".vst3" ? plugin_type::vst3 : plugin_type::clap;
+	op::device_create(ez::main, app, type, id::device{1}, app->options.gui_file, app->options.gui_id);
 	gui::show(ez::main, app, id::device{1}, {on_window_closed});
 	auto frame = [app]{
 		frame_step(app, "Destroying closed windows",  [app] { gui::destroy_closed_windows(ez::main, app); });
 		frame_step(app, "Resizing windows",           [app] { do_scheduled_window_resizes(app); });
 		frame_step(app, "Processing window messages", [] { edwin::process_messages(); });
-		frame_step(app, "Updating devices",           [app] { clap::update(ez::main, app); });
+		frame_step(app, "Updating devices",           [app] { op::update(ez::main, app); });
 		frame_step(app, "Garbage collection",         [app] { collect_garbage(app); });
 		frame_step(app, "Sending messages",           [app] { send_msgs_out(app); });
 		if (app->schedule_terminate) {

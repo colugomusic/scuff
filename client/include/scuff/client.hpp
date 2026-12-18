@@ -142,6 +142,7 @@ using on_device_editor_visible_changed = std::function<auto (id::device dev, boo
 using on_device_late_create            = std::function<auto (create_device_result result) -> void>;
 using on_device_flags_changed          = std::function<auto (id::device dev) -> void>;
 using on_device_ports_changed          = std::function<auto (id::device dev) -> void>;
+using on_device_latency_changed        = std::function<auto (id::device dev) -> void>;
 using on_device_params_changed         = std::function<auto (id::device dev) -> void>;
 using on_error                         = std::function<auto (std::string_view error) -> void>;
 using on_plugfile_broken               = std::function<auto (id::plugfile plugfile) -> void>;
@@ -218,6 +219,8 @@ struct group_ui {
 	scuff::on_device_editor_visible_changed on_device_editor_visible_changed;
 	scuff::on_device_flags_changed on_device_flags_changed;
 	scuff::on_device_ports_changed on_device_ports_changed;
+	// The device's latency (get_latency) has changed. It can change whenever the device is activated or restarted.
+	scuff::on_device_latency_changed on_device_latency_changed;
 	scuff::on_device_params_changed on_device_params_changed;
 	scuff::on_device_late_create on_device_late_create;
 	scuff::on_error on_error;
@@ -406,8 +409,8 @@ auto get_broken_plugins() -> std::vector<id::plugin>;
 
 // Return the category of the plugin.
 // For CLAP plugins this is one of the CLAP_PLUGIN_FEATURE_* strings.
-// If the plugin has multiple category strings then the first one is used.
-// For VST3 I have no idea yet.
+// For VST3 plugins it's the main category of its subcategories: "Fx", "Instrument", "Spatial", "Analyzer" or "Up-Downmix".
+// If the plugin has more than one then the first one is used. Empty if it has none.
 [[nodiscard]]
 auto get_category(id::plugin plugin) -> std::string;
 
@@ -435,11 +438,15 @@ auto get_ext_id(id::plugin plugin) -> ext::id::plugin;
 [[nodiscard]]
 auto get_port_info(id::device dev) -> device_port_info;
 
-// Return the parameter info.
+// Return the parameter info. The value range is the same whatever the plugin's format, so code which sets a value
+// doesn't need to know it: use min_value, max_value and default_value. (A VST3 parameter's value is normalized, so it
+// goes from 0 to 1, or from 0 to step_count if it's stepped.) step_count is how many whole steps a stepped parameter
+// has (param_is_stepped), and zero for a continuous one.
 [[nodiscard]]
 auto get_info(id::device dev, idx::param param) -> client_param_info;
 
-// Return the device latency in samples.
+// Return the device latency in samples. It's zero until the device has been activated (see
+// group_ui::on_device_latency_changed.)
 [[nodiscard]]
 auto get_latency(id::device dev) -> uint32_t;
 
@@ -474,9 +481,8 @@ auto get_vendor(id::plugin plugin) -> std::string;
 [[nodiscard]]
 auto get_version(id::plugin plugin) -> std::string;
 
-// For CLAP plugins, return the list of feature strings.
-// Not sure how this will look for VST yet.
-// This might change.
+// For CLAP plugins, return the list of feature strings. For VST3 plugins, return its subcategories, which it gives as
+// one string separated by '|' (e.g. "Fx|Delay" is "Fx", "Delay".)
 [[nodiscard]]
 auto get_features(id::plugin plugin) -> std::vector<std::string>;
 
@@ -494,8 +500,9 @@ auto get_plugin_ext_id(id::device dev) -> ext::id::plugin;
 
 // Return the subcategory of the plugin.
 // For CLAP plugins this is one of the CLAP_PLUGIN_FEATURE_* strings.
-// If the plugin has multiple subcategory strings then the first one is used.
-// For VST3 I have no idea yet.
+// For VST3 plugins it's the subcategory which follows the main one (e.g. "Delay" for "Fx|Delay", "Synth" for
+// "Instrument|Synth"), leaving out the ones which only say what the plugin supports ("Mono", "Stereo", "OnlyRT"...)
+// If the plugin has more than one then the first one is used. Empty if it has none.
 [[nodiscard]]
 auto get_subcategory(id::plugin plugin) -> std::string;
 
@@ -535,7 +542,7 @@ auto has_gui(id::plugin plugin) -> bool;
 
 // Return true if this plugin is suitable for use as an "instrument". Generally speaking
 // this means it produces sounds without any input audio.
-// For CLAP this is going to check the plugin features for "instrument".
+// For CLAP this checks the plugin features for "instrument". For VST3 it checks the subcategories for "Instrument".
 [[nodiscard]]
 auto has_instrument_features(id::plugin plugin) -> bool;
 
@@ -545,7 +552,8 @@ auto has_params(id::device dev) -> bool;
 
 // Return true if this plugin is suitable for use in a "rack", for example it is an audio
 // effect or analyzer of some kind.
-// For CLAP this is going to check the plugin features for "audio-effect" or "analyzer".
+// For CLAP this checks the plugin features for "audio-effect" or "analyzer". For VST3 it checks the subcategories for
+// "Fx", "Analyzer" or "Spatial".
 [[nodiscard]]
 auto has_rack_features(id::plugin plugin) -> bool;
 
@@ -597,7 +605,11 @@ auto save_async_direct(id::device dev, return_state fn) -> void;
 
 // Scan the system for plugins. If the scanner process is already
 // running, it is restarted.
-auto scan(const std::filesystem::path& scan_exe_path, scan_flags flags) -> void;
+// Plugins are looked for where each format's documentation says they're installed (and, for CLAP, in CLAP_PATH), and
+// then in the additional search paths, in that order. When the same VST3 plugin is found more than once, the first one
+// found is the one which is used, as the VST3 documentation says. (When the same CLAP plugin is found more than once,
+// the newest version is used.)
+auto scan(const std::filesystem::path& scan_exe_path, scan_flags flags, const std::vector<std::filesystem::path>& additional_search_paths = {}) -> void;
 
 // Set a function to call each time the device is autosaved.
 // The function is called on the next call to ui_update(group).

@@ -35,6 +35,7 @@ auto make_group_ui() -> scuff::group_ui {
 	ui.on_device_late_create            = [](scuff::create_device_result) {};
 	ui.on_device_params_changed         = [](scuff::id::device) {};
 	ui.on_device_ports_changed          = [](scuff::id::device) {};
+	ui.on_device_latency_changed        = [](scuff::id::device) {};
 	ui.on_error                         = [](std::string_view) {};
 	ui.on_sbox_crashed                  = [](scuff::id::sandbox, std::string_view) {};
 	ui.on_sbox_error                    = [](scuff::id::sandbox, std::string_view) {};

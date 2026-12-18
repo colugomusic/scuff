@@ -361,7 +361,8 @@ struct plugin {
 	id::plugfile plugfile;
 	plugin_type type;
 	ext::id::plugin ext_id;
-	immer::vector<std::string> clap_features;
+	// CLAP's feature strings, or VST3's subcategories (e.g. "Fx", "Delay"), as the plugin gave them.
+	immer::vector<std::string> features;
 	immer::box<std::string> error;
 	immer::box<std::string> name;
 	immer::box<std::string> vendor;

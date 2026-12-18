@@ -17,6 +17,8 @@ target_sources(scuff-sbox PRIVATE
 	src/clap-data.hpp
 	src/cmdline.hpp
 	src/data.hpp
+	src/device.hpp
+	src/device-data.hpp
 	src/gui.hpp
 	src/main.cpp
 	src/main.hpp

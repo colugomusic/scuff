@@ -10,8 +10,8 @@
 namespace scuff::sbox::os::posix {
 
 [[nodiscard]] inline
-auto poll_fds(const std::vector<clap::device_service_data::fd_registration>& fds) -> std::vector<clap::device_service_data::fd_registration> {
-	std::vector<clap::device_service_data::fd_registration> ready;
+auto poll_fds(const std::vector<sbox::fd_watch>& fds) -> std::vector<sbox::fd_watch> {
+	std::vector<sbox::fd_watch> ready;
 	if (fds.empty()) {
 		return ready;
 	}
@@ -19,8 +19,8 @@ auto poll_fds(const std::vector<clap::device_service_data::fd_registration>& fds
 	pfds.reserve(fds.size());
 	for (const auto& r : fds) {
 		short events = 0;
-		if (r.flags & CLAP_POSIX_FD_READ)  { events |= POLLIN; }
-		if (r.flags & CLAP_POSIX_FD_WRITE) { events |= POLLOUT; }
+		if (r.flags & sbox::fd_flags::read)  { events |= POLLIN; }
+		if (r.flags & sbox::fd_flags::write) { events |= POLLOUT; }
 		pfds.push_back({r.fd, events, 0});
 	}
 	if (::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 0) <= 0) {
@@ -31,10 +31,10 @@ auto poll_fds(const std::vector<clap::device_service_data::fd_registration>& fds
 		if (revents == 0) {
 			continue;
 		}
-		clap_posix_fd_flags_t flags = 0;
-		if (revents & POLLIN)                         { flags |= CLAP_POSIX_FD_READ; }
-		if (revents & POLLOUT)                        { flags |= CLAP_POSIX_FD_WRITE; }
-		if (revents & (POLLERR | POLLHUP | POLLNVAL)) { flags |= CLAP_POSIX_FD_ERROR; }
+		uint32_t flags = 0;
+		if (revents & POLLIN)                         { flags |= sbox::fd_flags::read; }
+		if (revents & POLLOUT)                        { flags |= sbox::fd_flags::write; }
+		if (revents & (POLLERR | POLLHUP | POLLNVAL)) { flags |= sbox::fd_flags::error; }
 		flags &= fds[i].flags;
 		if (flags) {
 			ready.push_back({fds[i].fd, flags});

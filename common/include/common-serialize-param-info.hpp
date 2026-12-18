@@ -11,6 +11,7 @@ auto deserialize<scuff::client_param_info>(std::span<const std::byte>* bytes, sc
 	deserialize(bytes, &e->min_value);
 	deserialize(bytes, &e->max_value);
 	deserialize(bytes, &e->default_value);
+	deserialize(bytes, &e->step_count);
 }
 
 template <> inline
@@ -21,4 +22,5 @@ auto serialize<scuff::client_param_info>(const scuff::client_param_info& info, s
 	serialize(info.min_value, bytes);
 	serialize(info.max_value, bytes);
 	serialize(info.default_value, bytes);
+	serialize(info.step_count, bytes);
 }

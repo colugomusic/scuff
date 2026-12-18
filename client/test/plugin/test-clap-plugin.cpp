@@ -41,6 +41,10 @@
 // 'voices' parameter is the number of notes being held, and 'last_dialect' is the dialect of the last note event it
 // was given. Notes are only played in process(): a note event which is given to params.flush is ignored.
 //
+// Every plugin has a 'latency' parameter (in samples, the latency extension.) Like a real plugin, it can only change its
+// latency while it's being activated, so a change waits for that: if the plugin is active it asks the host to restart
+// it. When it's activated with a new latency it tells the host (latency.changed.)
+//
 // Every plugin has a read-only 'instances' parameter whose value is the number of plugin instances which are alive in
 // the process (created and not yet destroyed.) This is how the tests find out whether the host leaked one.
 //
@@ -88,8 +92,8 @@ std::atomic_int live_instances = 0;
 constexpr uint32_t STATE_MAGIC = 0x50544353; // 'SCTP'
 enum param_id : clap_id {
 	param_gain = 0, param_stall_ms = 1, param_violations = 2, param_track = 3, param_ports = 4, param_channels = 5, param_extra_params = 6,
-	param_instances = 7, param_note_dialects = 8, param_voices = 9, param_last_dialect = 10,
-	param_count = 11,
+	param_instances = 7, param_note_dialects = 8, param_voices = 9, param_last_dialect = 10, param_latency = 11,
+	param_count = 12,
 };
 constexpr clap_id EXTRA_PARAM_ID = 100;
 constexpr uint32_t MAX_EXTRA_PARAMS = 64;
@@ -126,6 +130,9 @@ struct test_plugin {
 	const clap_host_params_t* host_params         = nullptr;
 	const clap_host_note_ports_t* host_note_ports = nullptr;
 	const clap_host_timer_support_t* host_timer_support = nullptr;
+	const clap_host_latency_t* host_latency       = nullptr;
+	std::atomic_uint32_t latency         = 0;
+	std::atomic_int pending_latency      = -1; // A latency which is waiting for the plugin to be activated (or -1.)
 	bool timer_reported = false;
 	std::atomic_uint32_t ports        = 1;
 	std::atomic_uint32_t channels     = 2;
@@ -350,6 +357,10 @@ auto handle_events(test_plugin* t, const clap_input_events_t* events, const clap
 		if (ev->param_id == param_channels)     { change_channels(t, ev->value); }
 		if (ev->param_id == param_extra_params) { change_extra_params(t, ev->value); }
 		if (ev->param_id == param_note_dialects) { change_note_dialects(t, ev->value); }
+		if (ev->param_id == param_latency && uint32_t(ev->value) != t->latency) {
+			t->pending_latency = int(ev->value);
+			if (t->active) { t->host->request_restart(t->host); }
+		}
 		if (ev->param_id >= EXTRA_PARAM_ID && ev->param_id < EXTRA_PARAM_ID + MAX_EXTRA_PARAMS) {
 			t->extra_values[ev->param_id - EXTRA_PARAM_ID] = ev->value;
 		}
@@ -431,12 +442,15 @@ auto params_get_info(const clap_plugin_t* p, uint32_t index, clap_param_info_t* 
 	if (index == param_stall_ms) { std::strcpy(info->name, "stall_ms"); info->min_value = 0.0; info->max_value = 100000.0; info->default_value = 0.0; }
 	if (index == param_violations) { std::strcpy(info->name, "violations"); info->flags = CLAP_PARAM_IS_READONLY; info->min_value = 0.0; info->max_value = 1e9; info->default_value = 0.0; }
 	if (index == param_track)      { std::strcpy(info->name, "track");      info->flags = CLAP_PARAM_IS_READONLY; }
+	// ports, channels and extra_params only take whole numbers, so they're stepped.
+	if (index == param_ports || index == param_channels || index == param_extra_params) { info->flags |= CLAP_PARAM_IS_STEPPED; }
 	if (index == param_ports)        { std::strcpy(info->name, "ports");        info->min_value = 0.0; info->max_value = MAX_PORTS;        info->default_value = 1.0; }
 	if (index == param_channels)     { std::strcpy(info->name, "channels");     info->min_value = 1.0; info->max_value = MAX_CHANNELS;     info->default_value = 2.0; }
 	if (index == param_extra_params) { std::strcpy(info->name, "extra_params"); info->min_value = 0.0; info->max_value = MAX_EXTRA_PARAMS; info->default_value = 0.0; }
 	if (index == param_instances)    { std::strcpy(info->name, "instances");    info->flags = CLAP_PARAM_IS_READONLY; info->min_value = 0.0; info->max_value = 1e9; info->default_value = 0.0; }
 	if (index == param_note_dialects) { std::strcpy(info->name, "note_dialects"); info->min_value = 0.0; info->max_value = ALL_NOTE_DIALECTS; info->default_value = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI; }
 	if (index == param_voices)        { std::strcpy(info->name, "voices");        info->flags = CLAP_PARAM_IS_READONLY; info->min_value = 0.0; info->max_value = MAX_VOICES; info->default_value = 0.0; }
+	if (index == param_latency)       { std::strcpy(info->name, "latency"); info->flags |= CLAP_PARAM_IS_STEPPED; info->min_value = 0.0; info->max_value = 100000.0; info->default_value = 0.0; }
 	if (index == param_last_dialect)  { std::strcpy(info->name, "last_dialect");  info->flags = CLAP_PARAM_IS_READONLY; info->min_value = 0.0; info->max_value = ALL_NOTE_DIALECTS; info->default_value = 0.0; }
 	return true;
 }
@@ -452,6 +466,7 @@ auto params_get_value(const clap_plugin_t* p, clap_id id, double* out) -> bool {
 	if (id == param_note_dialects) { *out = self(p)->note_dialects; return true; }
 	if (id == param_voices)        { *out = self(p)->voices_held;   return true; }
 	if (id == param_last_dialect)  { *out = self(p)->last_dialect;  return true; }
+	if (id == param_latency)       { *out = self(p)->latency;       return true; }
 	if (id >= EXTRA_PARAM_ID && id < EXTRA_PARAM_ID + self(p)->extra_params) { *out = self(p)->extra_values[id - EXTRA_PARAM_ID]; return true; }
 	return false;
 }
@@ -591,6 +606,7 @@ auto init(const clap_plugin_t* p) -> bool {
 	t->host_audio_ports = static_cast<const clap_host_audio_ports_t*>(t->host->get_extension(t->host, CLAP_EXT_AUDIO_PORTS));
 	t->host_params      = static_cast<const clap_host_params_t*>(t->host->get_extension(t->host, CLAP_EXT_PARAMS));
 	t->host_note_ports  = static_cast<const clap_host_note_ports_t*>(t->host->get_extension(t->host, CLAP_EXT_NOTE_PORTS));
+	t->host_latency     = static_cast<const clap_host_latency_t*>(t->host->get_extension(t->host, CLAP_EXT_LATENCY));
 	// A host which has the extension has to support at least one dialect.
 	if (t->host_note_ports && t->host_note_ports->supported_dialects(t->host) == 0) { violation(t); }
 	fetch_track_info(t);
@@ -623,6 +639,11 @@ auto activate(const clap_plugin_t* p, double, uint32_t, uint32_t) -> bool {
 	const auto t = self(p);
 	if (!on_main_thread(t) || t->active) { violation(t); }
 	t->active = true;
+	// The latency can only change while the plugin is being activated.
+	if (const auto n = t->pending_latency.exchange(-1); n >= 0 && uint32_t(n) != t->latency) {
+		t->latency = uint32_t(n);
+		if (t->host_latency) { t->host_latency->changed(t->host); }
+	}
 	return true;
 }
 auto deactivate(const clap_plugin_t* p) -> void {
@@ -697,8 +718,15 @@ auto timer_on_timer(const clap_plugin_t* p, clap_id) -> void {
 	}
 }
 const clap_plugin_timer_support_t EXT_TIMER_SUPPORT = {timer_on_timer};
+auto latency_get(const clap_plugin_t* p) -> uint32_t {
+	const auto t = self(p);
+	if (!on_main_thread(t)) { violation(t); }
+	return t->latency;
+}
+const clap_plugin_latency_t EXT_LATENCY = {latency_get};
 auto get_extension(const clap_plugin_t*, const char* id) -> const void* {
 	if (!std::strcmp(id, CLAP_EXT_TIMER_SUPPORT)) { return &EXT_TIMER_SUPPORT; }
+	if (!std::strcmp(id, CLAP_EXT_LATENCY))     { return &EXT_LATENCY; }
 	if (!std::strcmp(id, CLAP_EXT_AUDIO_PORTS)) { return &EXT_AUDIO_PORTS; }
 	if (!std::strcmp(id, CLAP_EXT_NOTE_PORTS))  { return &EXT_NOTE_PORTS; }
 	if (!std::strcmp(id, CLAP_EXT_PARAMS))      { return &EXT_PARAMS; }

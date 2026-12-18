@@ -78,23 +78,31 @@ auto get_env_search_paths(char path_delimiter) -> std::vector<std::filesystem::p
 	return paths;
 }
 
-auto get_system_search_paths() -> std::vector<std::filesystem::path> {
+auto get_system_search_paths(plugin_type type) -> std::vector<std::filesystem::path> {
 	std::vector<std::filesystem::path> paths;
+	if (type != plugin_type::clap && type != plugin_type::vst3) {
+		return paths;
+	}
+	const auto folder = type == plugin_type::clap ? "CLAP" : "VST3";
+	// The user's Library first, then the computer's (and, for VST3, the network's.)
 	auto *fileManager = [NSFileManager defaultManager];
 	auto *userLibURLs = [fileManager URLsForDirectory:NSLibraryDirectory inDomains:NSUserDomainMask];
 	auto *sysLibURLs = [fileManager URLsForDirectory:NSLibraryDirectory inDomains:NSLocalDomainMask];
-	if (userLibURLs) {
+	if (userLibURLs && [userLibURLs count] > 0) {
 		auto *u = [userLibURLs objectAtIndex:0];
-		auto p = std::filesystem::path{[u fileSystemRepresentation]} / "Audio" / "Plug-Ins" / "CLAP";
-		paths.push_back(p);
+		paths.push_back(std::filesystem::path{[u fileSystemRepresentation]} / "Audio" / "Plug-Ins" / folder);
 	}
-	if (sysLibURLs) {
+	if (sysLibURLs && [sysLibURLs count] > 0) {
 		auto *u = [sysLibURLs objectAtIndex:0];
-		auto p = std::filesystem::path{[u fileSystemRepresentation]} / "Audio" / "Plug-Ins" / "CLAP";
-		paths.push_back(p);
+		paths.push_back(std::filesystem::path{[u fileSystemRepresentation]} / "Audio" / "Plug-Ins" / folder);
 	}
-	auto env_paths = get_env_search_paths(':');
-	paths.insert(paths.end(), env_paths.begin(), env_paths.end());
+	if (type == plugin_type::vst3) {
+		paths.push_back("/Network/Library/Audio/Plug-Ins/VST3");
+	}
+	if (type == plugin_type::clap) {
+		auto env_paths = get_env_search_paths(':');
+		paths.insert(paths.end(), env_paths.begin(), env_paths.end());
+	}
 	return paths;
 }
 

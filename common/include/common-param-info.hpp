@@ -5,12 +5,11 @@
 
 namespace scuff {
 
-// This should be a superset of CLAP and VST3 parameter functionality.
-// I haven't started VST3 implementation yet and AFAIK VST3 doesn't have
-// parameter flags so this is basically just the CLAP parameter flags at
-// the moment. So look at the clap headers for documentation. When we get
-// to implementing VST3 this will probably change to better accommodate
-// both formats.
+// A superset of the CLAP and VST3 parameter flags. Most of them are CLAP's, so see the CLAP headers for what they
+// mean. VST3's ParameterInfo flags map onto these: kCanAutomate -> automatable, kIsReadOnly -> readonly,
+// kIsWrapAround -> periodic, kIsList -> enum, kIsHidden -> hidden, kIsBypass -> bypass, kIsProgramChange ->
+// program_change, and a stepCount above zero -> stepped. VST3 has no per-note, per-key, per-channel or per-port
+// automation or modulation, so those flags are never set for a VST3 parameter.
 enum param_flags {
 	param_is_stepped                 = 1 << 0,
 	param_is_periodic                = 1 << 1,
@@ -29,6 +28,8 @@ enum param_flags {
 	param_is_modulatable_per_port    = 1 << 14,
 	param_requires_process           = 1 << 15,
 	param_is_enum                    = 1 << 16,
+	// VST3 only: the parameter selects a program (preset.)
+	param_is_program_change          = 1 << 17,
 };
 
 struct param_info {
@@ -38,14 +39,14 @@ struct param_info {
 	double min_value;
 	double max_value;
 	double default_value;
+	// How many steps there are between min_value and max_value, for a parameter which only has whole steps (it's
+	// param_is_stepped), so a host can quantize. Zero for a continuous parameter. (A VST3 parameter's value is
+	// normalized, so a continuous one goes from 0 to 1 and a stepped one from 0 to step_count.)
+	uint32_t step_count = 0;
 };
 
 struct client_param_info : param_info {};
 
-struct sbox_param_info : param_info {
-	struct {
-		void* cookie;
-	} clap;
-};
+struct sbox_param_info : param_info {};
 
 } // scuff

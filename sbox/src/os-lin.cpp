@@ -21,7 +21,7 @@ auto has_posix_fd_support() -> bool {
 	return true;
 }
 
-auto poll_fds(const std::vector<clap::device_service_data::fd_registration>& fds) -> std::vector<clap::device_service_data::fd_registration> {
+auto poll_fds(const std::vector<sbox::fd_watch>& fds) -> std::vector<sbox::fd_watch> {
 	return posix::poll_fds(fds);
 }
 

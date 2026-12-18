@@ -11,6 +11,7 @@
 #include <cctype>
 #include <chrono>
 #include <deque>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -79,6 +80,9 @@ struct scanner {
 	// Plugins which were skipped because a newer version of them (by ID) was already known, keyed by the ID of the one
 	// which was known. If that one turns out to have gone (it isn't reported by this scan), the best of these replaces it.
 	std::map<id::plugin, scuff::plugin> skipped_duplicates;
+	std::vector<std::filesystem::path> additional_search_paths;
+	// The plugin files in the order the scanner listed them, which is their order of priority (see better_than.)
+	std::map<std::filesystem::path, size_t> plugfile_priority;
 };
 
 using respond_fn = auto(*)(scan_::scanner* scanner, const nlohmann::json& j) -> void;
@@ -102,8 +106,17 @@ auto start_scanner_process(scan_::scanner* scanner, std::vector<std::string> arg
 }
 
 [[nodiscard]] static
-auto make_exe_args_for_plugin_listing() -> std::vector<std::string> {
-	return {};
+auto make_exe_args_for_plugin_listing(const std::vector<std::filesystem::path>& additional_search_paths) -> std::vector<std::string> {
+	if (additional_search_paths.empty()) {
+		return {};
+	}
+	std::string list;
+	for (const auto& path : additional_search_paths) {
+		if (!list.empty()) { list += ';'; }
+		// Command line arguments are UTF-8 (see os::start_child_process.)
+		list += util::path_to_utf8(path);
+	}
+	return {"--search-paths", list};
 }
 
 [[nodiscard]] static
@@ -160,7 +173,7 @@ auto read_broken_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> voi
 	const auto path                 = json_path(j);
 	const std::string error         = j.at("error");
 	const auto type = scuff::plugin_type_from_string(plugfile_type);
-	if (type == scuff::plugin_type::clap) {
+	if (type == scuff::plugin_type::clap || type == scuff::plugin_type::vst3) {
 		const std::string name    = j.at("name");
 		const std::string id      = j.at("id");
 		const std::string url     = j.at("url");
@@ -363,6 +376,7 @@ auto read_plugfile(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 	});
 	ui::on_plugfile_scanned(ez::nort, pf.id);
 	scanner->seen_plugfiles.insert(path);
+	scanner->plugfile_priority.try_emplace(path, scanner->plugfile_priority.size());
 	scanner->pending_files.push_back(path);
 }
 
@@ -444,79 +458,96 @@ auto retry_failed_devices(effects& fx, model&& m, const scuff::plugin& plugin, s
 	return std::move(m);
 }
 
+[[nodiscard]] static
+auto get_priority(const scan_::scanner& scanner, const std::filesystem::path& path) -> size_t {
+	const auto pos = scanner.plugfile_priority.find(path);
+	return pos == scanner.plugfile_priority.end() ? std::numeric_limits<size_t>::max() : pos->second;
+}
+
+// Of two working copies of the same plugin, in different files, whether the candidate is the one to use.
+// - CLAP: the newer version. (If they're the same, the one which was there first.)
+// - VST3: the one in the file which comes first in the search paths' order of priority, as the VST3 documentation says.
+//   The scanner lists the files in that order. (A file which wasn't listed by this scan comes last: if it's still
+//   there after all, and comes first, then it replaces the candidate again when its own scan reports it.)
+[[nodiscard]] static
+auto better_than(const scan_::scanner& scanner, const model& m, const scuff::plugin& candidate, const std::filesystem::path& candidate_path, const scuff::plugin& existing) -> bool {
+	switch (candidate.type) {
+		case plugin_type::vst3: {
+			const auto existing_file = m.plugfiles.find(existing.plugfile);
+			const auto existing_priority = existing_file ? get_priority(scanner, *existing_file->path) : std::numeric_limits<size_t>::max();
+			return get_priority(scanner, candidate_path) < existing_priority;
+		}
+		default: {
+			return compare_versions(*candidate.version, *existing.version) > 0;
+		}
+	}
+}
+
 static
 auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 	const std::string plugfile_type = j.at("plugfile-type");
-	const auto path                 = json_path(j);
 	const auto type = scuff::plugin_type_from_string(plugfile_type);
-	switch (type) {
-		case scuff::plugin_type::clap: {
-			const std::string name                  = j.at("name");
-			const std::string id                    = j.at("id");
-			const std::string url                   = j.at("url");
-			const std::string vendor                = j.at("vendor");
-			const std::string version               = j.at("version");
-			const auto path                         = json_path(j);
-			const std::vector<std::string> features = j.at("features");
-			const bool has_gui                      = j.at("has-gui");
-			scuff::plugin plugin;
-			plugin.ext_id        = ext::id::plugin{id};
-			plugin.name          = name;
-			plugin.type          = type;
-			plugin.vendor        = vendor;
-			plugin.version       = version;
-			plugin.clap_features = to_immer(features);
-			plugin.has_gui       = has_gui;
-			bool duplicate  = false;
-			id::plugin duplicate_of;
-			const auto candidate_id = id::plugin{id_gen_++};
-			transact([&](model&& m, effects& fx) {
-				plugin.plugfile = find_plugfile_from_path(m, path);
-				plugin.id       = candidate_id;
-				duplicate       = false;
-				for (const auto& existing : m.plugins) {
-					if (existing.ext_id != plugin.ext_id || existing.type != plugin.type) {
-						continue;
-					}
-					if (existing.plugfile != plugin.plugfile) {
-						if (!existing.error->empty()) {
-							// The same plugin in a different file, which is broken. A working one wins, whatever the
-							// versions. (They are both kept, and find() prefers the working one.)
-							continue;
-						}
-						// The same plugin in a different file. The newer version wins.
-						// (And if they're the same, the one which was here first wins.)
-						if (compare_versions(version, *existing.version) <= 0) {
-							duplicate    = true;
-							duplicate_of = existing.id;
-							return m;
-						}
-					}
-					// Update the plugin that's already there instead of making a second one, so its ID stays the same.
-					plugin.id = existing.id;
-					break;
-				}
-				m.plugins = m.plugins.insert(plugin);
-				return retry_failed_devices(fx, std::move(m), plugin, scanner->flags);
-			});
-			if (duplicate) {
-				// Kept in case the one which won has gone (see the end of the scan.) The newest of them, if there are several.
-				const auto pos = scanner->skipped_duplicates.find(duplicate_of);
-				if (pos == scanner->skipped_duplicates.end() || compare_versions(version, *pos->second.version) > 0) {
-					scanner->skipped_duplicates.insert_or_assign(duplicate_of, plugin);
-				}
-				ui::scan_warning(ez::nort, std::format("The scanner found multiple plugins with the same id: '{}'", id));
-				return;
-			}
-			scanner->seen_plugins.insert(plugin.id);
-			ui::on_plugin_scanned(ez::nort, plugin.id);
-			return;
-		}
-		case scuff::plugin_type::vst3: {
-			// Not implemented
-			return;
-		}
+	if (type != scuff::plugin_type::clap && type != scuff::plugin_type::vst3) {
+		return;
 	}
+	// Every format gives the same fields. (For VST3, the ID is the class ID, and the features are its subcategories.)
+	const std::string name                  = j.at("name");
+	const std::string id                    = j.at("id");
+	const std::string vendor                = j.at("vendor");
+	const std::string version               = j.at("version");
+	const auto path                         = json_path(j);
+	const std::vector<std::string> features = j.at("features");
+	const bool has_gui                      = j.at("has-gui");
+	scuff::plugin plugin;
+	plugin.ext_id   = ext::id::plugin{id};
+	plugin.name     = name;
+	plugin.type     = type;
+	plugin.vendor   = vendor;
+	plugin.version  = version;
+	plugin.features = to_immer(features);
+	plugin.has_gui  = has_gui;
+	bool duplicate  = false;
+	id::plugin duplicate_of;
+	const auto candidate_id = id::plugin{id_gen_++};
+	transact([&](model&& m, effects& fx) {
+		plugin.plugfile = find_plugfile_from_path(m, path);
+		plugin.id       = candidate_id;
+		duplicate       = false;
+		for (const auto& existing : m.plugins) {
+			if (existing.ext_id != plugin.ext_id || existing.type != plugin.type) {
+				continue;
+			}
+			if (existing.plugfile != plugin.plugfile) {
+				if (!existing.error->empty()) {
+					// The same plugin in a different file, which is broken. A working one wins, whatever the
+					// versions. (They are both kept, and find() prefers the working one.)
+					continue;
+				}
+				// The same plugin in a different file. Only one of them is used (see better_than.)
+				if (!better_than(*scanner, m, plugin, path, existing)) {
+					duplicate    = true;
+					duplicate_of = existing.id;
+					return m;
+				}
+			}
+			// Update the plugin that's already there instead of making a second one, so its ID stays the same.
+			plugin.id = existing.id;
+			break;
+		}
+		m.plugins = m.plugins.insert(plugin);
+		return retry_failed_devices(fx, std::move(m), plugin, scanner->flags);
+	});
+	if (duplicate) {
+		// Kept in case the one which won has gone (see the end of the scan.) The best of them, if there are several.
+		const auto pos = scanner->skipped_duplicates.find(duplicate_of);
+		if (pos == scanner->skipped_duplicates.end() || better_than(*scanner, DATA_->model.read(ez::nort), plugin, path, pos->second)) {
+			scanner->skipped_duplicates.insert_or_assign(duplicate_of, plugin);
+		}
+		ui::scan_warning(ez::nort, std::format("The scanner found multiple plugins with the same id: '{}'", id));
+		return;
+	}
+	scanner->seen_plugins.insert(plugin.id);
+	ui::on_plugin_scanned(ez::nort, plugin.id);
 }
 
 static
@@ -602,7 +633,7 @@ auto scan_system_for_installed_plugins(scan_::scanner* scanner) -> void {
 		return;
 	}
 	try {
-		scanner->listing = start_scanner_process(scanner, make_exe_args_for_plugin_listing(), {});
+		scanner->listing = start_scanner_process(scanner, make_exe_args_for_plugin_listing(scanner->additional_search_paths), {});
 	}
 	catch (const std::exception& err) {
 		ui::scan_error(ez::nort, std::format("Failed to start the scanner: {}", err.what()));
@@ -610,11 +641,12 @@ auto scan_system_for_installed_plugins(scan_::scanner* scanner) -> void {
 }
 
 static
-auto thread(scuff::stop_token token, std::filesystem::path scan_exe_path, scan_flags flags) -> void {
+auto thread(scuff::stop_token token, std::filesystem::path scan_exe_path, scan_flags flags, std::vector<std::filesystem::path> additional_search_paths) -> void {
 	struct scope_exit_t { ~scope_exit_t() { DATA_->scanning = false; } } scope_exit;
 	scan_::scanner scanner;
-	scanner.exe_path = scan_exe_path;
-	scanner.flags    = flags;
+	scanner.exe_path                = scan_exe_path;
+	scanner.flags                   = flags;
+	scanner.additional_search_paths = std::move(additional_search_paths);
 	ui::scan_started(ez::nort);
 	try {
 		basio::post(scanner.context, [&scanner] { scan_system_for_installed_plugins(&scanner); });
@@ -646,9 +678,9 @@ auto thread(scuff::stop_token token, std::filesystem::path scan_exe_path, scan_f
 
 // The caller has to hold DATA_->scan_mutex.
 static
-auto start(const std::filesystem::path& scan_exe_path, scan_flags flags) -> void {
+auto start(const std::filesystem::path& scan_exe_path, scan_flags flags, const std::vector<std::filesystem::path>& additional_search_paths) -> void {
 	DATA_->scanning    = true;
-	DATA_->scan_thread = scuff::jthread{scan_::thread, scan_exe_path, flags};
+	DATA_->scan_thread = scuff::jthread{scan_::thread, scan_exe_path, flags, additional_search_paths};
 }
 
 // The caller has to hold DATA_->scan_mutex.

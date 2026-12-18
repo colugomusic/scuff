@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common-plugin-type.hpp"
 #include "jthread.hpp"
 #include <clap/entry.h>
 #include <clap/ext/gui.h>
@@ -88,9 +89,13 @@ private:
 // it (which the Windows debug CRT does when abort() is called, or an assertion fails.)
 auto disable_crash_dialogs() -> void;
 [[nodiscard]] auto get_clap_window_api() -> const char*;
+// The CLAP_PATH environment variable's paths. (VST3 has no environment variable.)
 [[nodiscard]] auto get_env_search_paths(char path_delimiter) -> std::vector<std::filesystem::path>;
 [[nodiscard]] auto get_process_id() -> int;
-[[nodiscard]] auto get_system_search_paths() -> std::vector<std::filesystem::path>;
+// Where plugins of the type are installed, in order of priority, as each format's documentation says: the user's own
+// folder comes before the system's. When the same VST3 plugin is installed in more than one, the first one found is
+// the one which is used. (CLAP_PATH's paths come last, for CLAP.)
+[[nodiscard]] auto get_system_search_paths(plugin_type type) -> std::vector<std::filesystem::path>;
 [[nodiscard]] auto is_clap_file(const std::filesystem::path& path) -> bool;
 [[nodiscard]] auto is_vst3_file(const std::filesystem::path& path) -> bool;
 // Forcibly kills every child process of this one with this executable name (without any extension), the way a crash

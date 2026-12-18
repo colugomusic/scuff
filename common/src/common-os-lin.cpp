@@ -69,14 +69,30 @@ auto get_env_search_paths(char path_delimiter) -> std::vector<std::filesystem::p
 	return paths;
 }
 
-auto get_system_search_paths() -> std::vector<std::filesystem::path> {
+auto get_system_search_paths(plugin_type type) -> std::vector<std::filesystem::path> {
 	std::vector<std::filesystem::path> paths;
-	paths.push_back("/usr/lib/clap");
-	if (const auto home = getenv("HOME")) {
-		paths.push_back(std::filesystem::path(home) / std::filesystem::path(".clap"));
+	const auto home = getenv("HOME");
+	switch (type) {
+		case plugin_type::clap: {
+			if (home) { paths.push_back(std::filesystem::path(home) / ".clap"); }
+			paths.push_back("/usr/lib/clap");
+			auto env_paths = get_env_search_paths(':');
+			paths.insert(paths.end(), env_paths.begin(), env_paths.end());
+			break;
+		}
+		case plugin_type::vst3: {
+			// The VST3 documentation's "Plugin Locations", in its order.
+			if (home) { paths.push_back(std::filesystem::path(home) / ".vst3"); }
+			paths.push_back("/usr/lib64/vst3");
+			paths.push_back("/usr/lib/vst3");
+			paths.push_back("/usr/local/lib64/vst3");
+			paths.push_back("/usr/local/lib/vst3");
+			break;
+		}
+		default: {
+			break;
+		}
 	}
-	auto env_paths = get_env_search_paths(':');
-	paths.insert(paths.end(), env_paths.begin(), env_paths.end());
 	return paths;
 }
 

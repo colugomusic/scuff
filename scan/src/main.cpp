@@ -7,13 +7,21 @@
 #include <boost/program_options.hpp>
 #include <clap/factory/plugin-factory.h>
 #include <clap/string-sizes.h>
-#include <flux.hpp>
 #include <iostream>
 #include <fstream>
 #include <format>
 #include <string>
 #include <nlohmann/json.hpp>
+#include <pluginterfaces/base/funknownimpl.h>
+#include <pluginterfaces/gui/iplugview.h>
+#include <pluginterfaces/vst/ivstaudioprocessor.h>
+#include <pluginterfaces/vst/ivstcomponent.h>
+#include <pluginterfaces/vst/ivsteditcontroller.h>
+#include <pluginterfaces/vst/ivstmessage.h>
+#include <public.sdk/source/vst/hosting/hostclasses.h>
+#include <public.sdk/source/vst/hosting/module.h>
 #include <optional>
+#include <set>
 #include <vector>
 
 namespace po = boost::program_options;
@@ -95,16 +103,18 @@ auto parse_options(int argc, const char* argv[]) -> options {
 }
 
 [[nodiscard]] static
-auto get_plugfile_search_paths(const options& opts) -> std::vector<std::filesystem::path> {
-	auto system_search_paths     = scuff::os::get_system_search_paths();
-	auto additional_search_paths = opts.additional_search_paths;
-	auto paths =
-		flux::chain(flux::ref(system_search_paths), flux::ref(additional_search_paths))
-			.to<std::vector<std::filesystem::path>>();
-	flux::sort(paths, std::less{});
-	return flux::ref(paths)
-		.dedup()
-		.to<std::vector<std::filesystem::path>>();
+// Where to look for plugins of the type, in order of priority: the system's places (see os::get_system_search_paths),
+// then the additional ones. A path which is there more than once keeps its first place.
+auto get_plugfile_search_paths(scuff::plugin_type type, const options& opts) -> std::vector<std::filesystem::path> {
+	auto paths = scuff::os::get_system_search_paths(type);
+	paths.insert(paths.end(), opts.additional_search_paths.begin(), opts.additional_search_paths.end());
+	std::vector<std::filesystem::path> out;
+	for (const auto& path : paths) {
+		if (std::ranges::find(out, path) == out.end()) {
+			out.push_back(path);
+		}
+	}
+	return out;
 }
 
 [[nodiscard]] static
@@ -115,19 +125,70 @@ auto to_plugfile(const std::filesystem::path& path) -> std::optional<plugfile> {
 }
 
 [[nodiscard]] static
-auto find_plugfiles(const std::filesystem::path& search_path) -> std::vector<plugfile> {
-	std::vector<plugfile> plugfiles;
-	// A directory which can't be read is skipped, it doesn't stop the rest of the search.
+// Where the path really is, so that the same place reached by two routes (a symbolic link, or overlapping search paths)
+// is only counted once. The path itself if that can't be worked out.
+auto real_path(const std::filesystem::path& path) -> std::filesystem::path {
 	std::error_code ec;
-	auto pos = std::filesystem::recursive_directory_iterator(search_path, std::filesystem::directory_options::skip_permission_denied, ec);
+	auto canonical = std::filesystem::canonical(path, ec);
+	return ec ? path : canonical;
+}
+
+// The plugin files of the type in the search path, and the folders below it, in a fixed order (the order of their
+// paths.) Symbolic links to folders are followed, because the VST3 documentation says plugins can be installed with
+// them. A folder which has already been searched (seen through another link, or in an earlier search path) isn't
+// searched again, which also stops a link which points back up the tree from going round for ever.
+[[nodiscard]] static
+auto find_plugfiles(scuff::plugin_type type, const std::filesystem::path& search_path, std::set<std::filesystem::path>* searched_dirs) -> std::vector<plugfile> {
+	std::vector<plugfile> plugfiles;
+	if (!searched_dirs->insert(real_path(search_path)).second) {
+		return plugfiles;
+	}
+	// A directory which can't be read is skipped, it doesn't stop the rest of the search.
+	static constexpr auto opts = std::filesystem::directory_options::skip_permission_denied | std::filesystem::directory_options::follow_directory_symlink;
+	std::error_code ec;
+	auto pos = std::filesystem::recursive_directory_iterator(search_path, opts, ec);
 	for (; !ec && pos != std::filesystem::recursive_directory_iterator{}; pos.increment(ec)) {
 		try {
+			std::error_code dir_ec;
+			const auto is_dir = pos->is_directory(dir_ec);
 			if (const auto pf = to_plugfile(pos->path())) {
-				plugfiles.push_back(*pf);
+				// A plugin which is a folder (a bundle) isn't looked inside: on Windows, a VST3 bundle has a file with the
+				// same extension in it, the plugin's binary, which isn't another plugin.
+				if (is_dir) {
+					pos.disable_recursion_pending();
+				}
+				if (pf->type == type) {
+					plugfiles.push_back(*pf);
+				}
+				continue;
+			}
+			if (is_dir && !searched_dirs->insert(real_path(pos->path())).second) {
+				pos.disable_recursion_pending();
 			}
 		} catch (...) {}
 	}
+	std::ranges::sort(plugfiles, [](const plugfile& a, const plugfile& b) { return a.path < b.path; });
 	return plugfiles;
+}
+
+// Every plugin file there is, the most important first: each type's search paths in order of priority (see
+// get_plugfile_search_paths.) The client relies on the order, because when there are two copies of the same VST3 plugin,
+// the first one found is the one to use. A file which is found twice (through a link) is only listed the first time.
+[[nodiscard]] static
+auto find_all_plugfiles(const options& opts) -> std::vector<plugfile> {
+	std::vector<plugfile> out;
+	std::set<std::filesystem::path> seen_files;
+	for (const auto type : {scuff::plugin_type::clap, scuff::plugin_type::vst3}) {
+		std::set<std::filesystem::path> searched_dirs;
+		for (const auto& search_path : get_plugfile_search_paths(type, opts)) {
+			for (const auto& pf : find_plugfiles(type, search_path, &searched_dirs)) {
+				if (seen_files.insert(real_path(pf.path)).second) {
+					out.push_back(pf);
+				}
+			}
+		}
+	}
+	return out;
 }
 
 static
@@ -169,14 +230,29 @@ auto str(const char* s) -> std::string {
 	return s ? std::string{s} : std::string{};
 }
 
+// What the client is told about a plugin, whatever its format.
+struct plugin_desc {
+	std::string name;
+	std::string id;
+	std::string url;
+	std::string vendor;
+	std::string version;
+	std::vector<std::string> features; // CLAP's features, or VST3's subcategories (e.g. "Fx", "Delay".)
+};
+
+[[nodiscard]] static
+auto to_plugin_desc(const clap_plugin_descriptor& desc) -> plugin_desc {
+	return {str(desc.name), str(desc.id), str(desc.url), str(desc.vendor), str(desc.version), get_features(desc)};
+}
+
 static
-auto add(nlohmann::json* j, const clap_plugin_descriptor& desc) -> void {
-	(*j)["name"]     = str(desc.name);
-	(*j)["id"]       = str(desc.id);
-	(*j)["url"]      = str(desc.url);
-	(*j)["vendor"]   = str(desc.vendor);
-	(*j)["version"]  = str(desc.version);
-	(*j)["features"] = get_features(desc);
+auto add(nlohmann::json* j, const plugin_desc& desc) -> void {
+	(*j)["name"]     = desc.name;
+	(*j)["id"]       = desc.id;
+	(*j)["url"]      = desc.url;
+	(*j)["vendor"]   = desc.vendor;
+	(*j)["version"]  = desc.version;
+	(*j)["features"] = desc.features;
 }
 
 // One line of output for the client.
@@ -202,7 +278,7 @@ auto report_broken_plugfile(const plugfile& pf, std::string_view err) -> void {
 }
 
 static
-auto report_broken_plugin(const plugfile& pf, const clap_plugin_descriptor& desc, std::string_view err) -> void {
+auto report_broken_plugin(const plugfile& pf, const plugin_desc& desc, std::string_view err) -> void {
 	nlohmann::json j;
 	j["type"]  = "broken-plugin";
 	j["error"] = err;
@@ -220,7 +296,7 @@ auto report_plugfile(const plugfile& pf) -> void {
 }
 
 static
-auto report_plugin(const plugfile& pf, const clap_plugin_descriptor& desc, bool has_gui, bool has_params) -> void {
+auto report_plugin(const plugfile& pf, const plugin_desc& desc, bool has_gui, bool has_params) -> void {
 	nlohmann::json j;
 	j["type"]       = "plugin";
 	j["has-gui"]    = has_gui;
@@ -240,7 +316,7 @@ auto scan_clap_plugfile_safe(const plugfile& pf) -> void {
 
 static
 auto scan_vst3_plugfile_safe(const plugfile& pf) -> void {
-	// Not implemented
+	report_plugfile(pf);
 }
 
 static auto clap_host_get_extension(const clap_host* host, const char* id) -> const void* { return nullptr; }
@@ -266,12 +342,12 @@ auto scan_clap_plugin(const plugfile& pf, const clap_plugin_factory_t& factory, 
 	host.version          = "0.0.0";
 	if (!desc->id || !has_null_within_allowed_size(desc->id, CLAP_NAME_SIZE)) {
 		// Without an ID the plugin can't be created, or found again.
-		report_broken_plugin(pf, *desc, "The plugin's descriptor has no ID.");
+		report_broken_plugin(pf, to_plugin_desc(*desc), "The plugin's descriptor has no ID.");
 		return;
 	}
 	const auto device = stream_redirector::invoke(factory, &clap_plugin_factory_t::create_plugin, &factory, &host, desc->id);
 	if (!device) {
-		report_broken_plugin(pf, *desc, "clap_plugin_factory.create_plugin failed");
+		report_broken_plugin(pf, to_plugin_desc(*desc), "clap_plugin_factory.create_plugin failed");
 		return;
 	}
 	// Whatever happens from here on (e.g. something throws), the plugin is deactivated if it was activated, and then
@@ -288,17 +364,17 @@ auto scan_clap_plugin(const plugfile& pf, const clap_plugin_factory_t& factory, 
 		}
 	} guard{device};
 	if (!stream_redirector::invoke(*device, &clap_plugin_t::init, device)) {
-		report_broken_plugin(pf, *desc, "clap_plugin.init failed");
+		report_broken_plugin(pf, to_plugin_desc(*desc), "clap_plugin.init failed");
 		return;
 	}
 	if (!stream_redirector::invoke(*device, &clap_plugin_t::activate, device, 48000, 32, 4096)) {
-		report_broken_plugin(pf, *desc, "clap_plugin.activate failed");
+		report_broken_plugin(pf, to_plugin_desc(*desc), "clap_plugin.activate failed");
 		return;
 	}
 	guard.activated = true;
 	const auto has_gui    = stream_redirector::call([device] { return scuff::has_gui(*device); });
 	const auto has_params = stream_redirector::call([device] { return scuff::has_params(*device); });
-	report_plugin(pf, *desc, has_gui, has_params);
+	report_plugin(pf, to_plugin_desc(*desc), has_gui, has_params);
 }	
 
 static
@@ -332,9 +408,153 @@ auto scan_clap_plugfile_full(const plugfile& pf) -> void {
 	}
 }
 
+// VST3 ///////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// The window type which scuff gives a plugin's editor on this platform.
+static const auto VST3_PLATFORM_TYPE =
+#if SMTG_OS_WINDOWS
+	Steinberg::kPlatformTypeHWND;
+#elif SMTG_OS_MACOS
+	Steinberg::kPlatformTypeNSView;
+#else
+	Steinberg::kPlatformTypeX11EmbedWindowID;
+#endif
+
+[[nodiscard]] static
+auto split_subcategories(const std::string& str) -> std::vector<std::string> {
+	std::vector<std::string> out;
+	for (const auto part : scuff::util::split_list(std::string_view{str}, '|')) {
+		if (!part.empty()) {
+			out.emplace_back(part);
+		}
+	}
+	return out;
+}
+
+[[nodiscard]] static
+auto to_plugin_desc(const VST3::Hosting::FactoryInfo& factory_info, const VST3::Hosting::ClassInfo& info) -> plugin_desc {
+	plugin_desc desc;
+	desc.name     = info.name();
+	desc.id       = info.ID().toString();
+	desc.url      = factory_info.url();
+	desc.vendor   = info.vendor().empty() ? factory_info.vendor() : info.vendor();
+	desc.version  = info.version();
+	desc.features = split_subcategories(info.subCategoriesString());
+	return desc;
+}
+
+// A VST3 plugin is a processor (the component) and an edit controller, which can be one object or two. The scanner makes
+// both, the way the sandbox will, and connects them, so that a plugin which can't be made is found out now.
+static
+auto scan_vst3_plugin(const plugfile& pf, const VST3::Hosting::PluginFactory& factory, Steinberg::FUnknown* host, const VST3::Hosting::ClassInfo& info) -> void {
+	using namespace Steinberg;
+	using namespace Steinberg::Vst;
+	const auto desc = to_plugin_desc(factory.info(), info);
+	const auto component = stream_redirector::call([&] { return factory.createInstance<IComponent>(info.ID()); });
+	if (!component) {
+		report_broken_plugin(pf, desc, "The plugin's component couldn't be created.");
+		return;
+	}
+	// Whatever happens from here on, everything which was set up is taken down again, in the opposite order.
+	struct guard {
+		IPtr<IComponent> component;
+		IPtr<IEditController> controller;
+		IPtr<IConnectionPoint> component_cp, controller_cp;
+		bool component_initialized = false, controller_initialized = false, separate_controller = false, active = false;
+		~guard() {
+			try {
+				stream_redirector::call([this] {
+					if (active)                                      { component->setActive(false); }
+					if (component_cp && controller_cp)               { component_cp->disconnect(controller_cp); controller_cp->disconnect(component_cp); }
+					if (separate_controller && controller_initialized) { controller->terminate(); }
+					controller = nullptr;
+					if (component_initialized)                       { component->terminate(); }
+				});
+			}
+			catch (...) {}
+		}
+	} g{component};
+	if (stream_redirector::call([&] { return component->initialize(host); }) != kResultOk) {
+		report_broken_plugin(pf, desc, "IComponent::initialize failed");
+		return;
+	}
+	g.component_initialized = true;
+	// The controller is a class of its own, or the component is its own controller.
+	TUID controller_cid;
+	if (stream_redirector::call([&] { return component->getControllerClassId(controller_cid); }) == kResultOk) {
+		g.controller          = stream_redirector::call([&] { return factory.createInstance<IEditController>(VST3::UID{controller_cid}); });
+		g.separate_controller = g.controller != nullptr;
+	}
+	if (!g.controller) {
+		g.controller = U::cast<IEditController>(component);
+	}
+	if (!g.controller) {
+		report_broken_plugin(pf, desc, "The plugin's edit controller couldn't be created.");
+		return;
+	}
+	if (g.separate_controller) {
+		if (stream_redirector::call([&] { return g.controller->initialize(host); }) != kResultOk) {
+			report_broken_plugin(pf, desc, "IEditController::initialize failed");
+			return;
+		}
+		g.controller_initialized = true;
+		g.component_cp  = U::cast<IConnectionPoint>(component);
+		g.controller_cp = U::cast<IConnectionPoint>(g.controller);
+		if (g.component_cp && g.controller_cp) {
+			stream_redirector::call([&] { g.component_cp->connect(g.controller_cp); g.controller_cp->connect(g.component_cp); });
+		}
+	}
+	// scuff only processes 32-bit audio.
+	const auto processor = U::cast<IAudioProcessor>(component);
+	if (!processor) {
+		report_broken_plugin(pf, desc, "The plugin has no audio processor.");
+		return;
+	}
+	if (stream_redirector::call([&] { return processor->canProcessSampleSize(kSample32); }) != kResultTrue) {
+		report_broken_plugin(pf, desc, "The plugin can't process 32-bit audio.");
+		return;
+	}
+	auto setup = ProcessSetup{kRealtime, kSample32, 4096, 48000.0};
+	if (stream_redirector::call([&] { return processor->setupProcessing(setup); }) != kResultOk) {
+		report_broken_plugin(pf, desc, "IAudioProcessor::setupProcessing failed");
+		return;
+	}
+	if (stream_redirector::call([&] { return component->setActive(true); }) != kResultOk) {
+		report_broken_plugin(pf, desc, "IComponent::setActive failed");
+		return;
+	}
+	g.active = true;
+	const auto has_params = stream_redirector::call([&] { return g.controller->getParameterCount() > 0; });
+	// It has a GUI if it makes an editor view which can go in this platform's windows. (The view is only made to find
+	// out, and let go of straight away.)
+	const auto has_gui = stream_redirector::call([&] {
+		const auto view = owned(g.controller->createView(ViewType::kEditor));
+		return view && view->isPlatformTypeSupported(VST3_PLATFORM_TYPE) == kResultTrue;
+	});
+	report_plugin(pf, desc, has_gui, has_params);
+}
+
 static
 auto scan_vst3_plugfile_full(const plugfile& pf) -> void {
-	// Not implemented
+	using namespace Steinberg;
+	// Loading the module calls its entry function (ModuleEntry, InitDll or bundleEntry), which can print things too.
+	std::string error;
+	const auto module = stream_redirector::call([&] { return VST3::Hosting::Module::create(scuff::util::path_to_utf8(pf.path), error); });
+	if (!module) {
+		report_broken_plugfile(pf, error.empty() ? "The VST3 module couldn't be loaded." : error);
+		return;
+	}
+	const auto& factory = module->getFactory();
+	const auto host     = owned(new Vst::HostApplication);
+	stream_redirector::call([&] { factory.setHostContext(host); });
+	const auto infos = stream_redirector::call([&] { return factory.classInfos(); });
+	for (const auto& info : infos) {
+		// Only the processors are plugins. (The controllers, and any other classes in the module, aren't.)
+		if (info.category() != kVstAudioEffectClass) {
+			continue;
+		}
+		scan_vst3_plugin(pf, factory, host, info);
+	}
 }
 
 static
@@ -367,10 +587,9 @@ auto scan_plugfile_safe(const plugfile& pf) -> void {
 static
 auto scan_system_for_plugfiles(const options& opts) -> int {
 	try {
-		flux::from(get_plugfile_search_paths(opts))
-			.map(find_plugfiles)
-			.flatten()
-			.for_each(scan_plugfile_safe);
+		for (const auto& pf : find_all_plugfiles(opts)) {
+			scan_plugfile_safe(pf);
+		}
 		return 0;
 	}
 	catch (const std::exception& e) {

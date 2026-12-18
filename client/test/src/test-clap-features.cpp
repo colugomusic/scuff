@@ -17,6 +17,9 @@ static constexpr auto PARAM_GAIN       = scuff::idx::param{0};
 static constexpr auto PARAM_STALL_MS   = scuff::idx::param{1};
 static constexpr auto PARAM_VIOLATIONS = scuff::idx::param{2};
 static constexpr auto PARAM_TRACK      = scuff::idx::param{3};
+static constexpr auto PARAM_PORTS      = scuff::idx::param{4};
+static constexpr auto PARAM_CHANNELS   = scuff::idx::param{5};
+static constexpr auto PARAM_LATENCY    = scuff::idx::param{11};
 // CLAP's limit on the length of a name, including the terminator. (The CLAP headers aren't available here.)
 static constexpr auto CLAP_NAME_SIZE   = size_t{256};
 
@@ -347,6 +350,50 @@ TEST_CASE("there is no text for a parameter which doesn't exist") {
 	// It used to be the value, formatted as a number, as if the plugin had said so.
 	CHECK_THROWS(std::ignore = scuff::get_value_text(dev.id(), {9999}, 1.0));
 	CHECK(scuff::get_value_text(dev.id(), PARAM_STALL_MS, 5.0) == "5.000000");
+}
+
+TEST_CASE("a stepped parameter says how many steps it has, and a continuous one says zero") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	const auto gain = scuff::get_info(dev.id(), PARAM_GAIN);
+	CHECK((gain.flags & scuff::param_is_stepped) == 0);
+	CHECK(gain.step_count == 0);
+	// 'ports' goes from 0 to 1000, and 'channels' from 1 to 64, in whole steps.
+	const auto ports = scuff::get_info(dev.id(), PARAM_PORTS);
+	CHECK((ports.flags & scuff::param_is_stepped) != 0);
+	CHECK(ports.step_count == 1000);
+	const auto channels = scuff::get_info(dev.id(), PARAM_CHANNELS);
+	CHECK((channels.flags & scuff::param_is_stepped) != 0);
+	CHECK(channels.step_count == 63);
+}
+
+TEST_CASE("a plugin's latency change reaches the host, after the restart which the plugin asks for") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	auto changes    = 0;
+	auto ui         = test::make_group_ui();
+	ui.on_device_latency_changed = [&](scuff::id::device d) { if (d == dev.id()) { changes++; } };
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	REQUIRE(host.process_until([&] { return host.first_output(dev.id()) == 1.0f; }));
+	scuff::ui_update(rig.group.id(), ui);
+	CHECK(scuff::get_latency(dev.id()) == 0);
+	CHECK(changes == 0); // Activated with the latency it already had.
+	// While the plugin is active it can only change its latency by being restarted, which it asks the host for.
+	host.events.push_back(test::make_param_event(dev.id(), PARAM_LATENCY.value, 256.0));
+	REQUIRE(host.process_until([&] { scuff::ui_update(rig.group.id(), ui); return changes == 1; }));
+	CHECK(scuff::get_latency(dev.id()) == 256);
+	// While it's inactive, the change is made when it's activated again.
+	scuff::deactivate(rig.group.id());
+	scuff::push_event(dev.id(), test::make_param_event(dev.id(), PARAM_LATENCY.value, 512.0).event);
+	REQUIRE(test::wait_until([&] { return scuff::get_value(dev.id(), PARAM_LATENCY) == 256.0; }));
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	REQUIRE(host.process_until([&] { scuff::ui_update(rig.group.id(), ui); return changes == 2; }));
+	CHECK(scuff::get_latency(dev.id()) == 512);
+	CHECK(scuff::get_value(dev.id(), PARAM_VIOLATIONS) == 0.0);
 }
 
 TEST_CASE("the callback of an async function can be null") {

@@ -3,6 +3,7 @@ project(scuff-scan)
 include(../common/util.cmake)
 find_package(Boost REQUIRED COMPONENTS headers program_options CONFIG)
 find_package(nlohmann_json REQUIRED CONFIG)
+find_package(vst3sdk 3.8 REQUIRED CONFIG)
 add_subdirectory_if_target_doesnt_already_exist(common scuff::common::sources)
 add_executable(scuff-scan WIN32 ${src})
 add_executable(scuff::scan ALIAS scuff-scan)
@@ -18,6 +19,7 @@ target_link_libraries(scuff-scan
 	Boost::headers
 	Boost::program_options
 	nlohmann_json::nlohmann_json
+	vst3sdk::sdk_hosting
 	scuff::common::headers
 	scuff::common::sources
 )

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "clap.hpp"
+#include "device.hpp"
+#include <variant>
 #include <format>
 #include <array>
 #include <map>
@@ -9,6 +11,17 @@
 #pragma warning(push, 0)
 #include <immer/vector_transient.hpp>
 #pragma warning(pop)
+
+// op.hpp and gui.hpp are the only places which look at a device's plugin type and call the format's code (clap::, and
+// later vst3::.) Everything else calls these.
+
+namespace scuff::sbox {
+
+// In audio.hpp, which includes this.
+static auto start_audio(ez::main_t, sbox::app* app, double sr) -> void;
+static auto stop_audio(ez::main_t, sbox::app* app) -> void;
+
+} // scuff::sbox
 
 namespace scuff::sbox::op {
 
@@ -85,6 +98,130 @@ auto make_device_processing_order(immer::table<device> devices) -> immer::vector
 	return order.persistent();
 }
 
+// Audio thread ///////////////////////////////////////////////////////////////////////////////////////////////////
+
+static
+auto process(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void {
+	switch (dev.type) {
+		case plugin_type::clap: { clap::process(ez::audio, app, dev); break; }
+		case plugin_type::vst3: { /* Not implemented yet. */ break; }
+		default:                { break; }
+	}
+}
+
+static
+// Calls stop_processing on every device which isn't active (the main thread asked for it.)
+auto stop_processing_inactive(ez::audio_t, const sbox::app& app) -> void {
+	clap::stop_processing_inactive(ez::audio, app);
+}
+
+static
+// Called by the audio thread just before it stops, so that stop_processing is called on the audio thread.
+auto stop_processing_all(ez::audio_t, const sbox::app& app) -> void {
+	clap::stop_processing_all(ez::audio, app);
+}
+
+// Main thread //////////////////////////////////////////////////////////////////////////////////////////////////////
+
+[[nodiscard]] static
+// Whether the audio thread may process the device.
+auto is_active(ez::main_t, const sbox::app& app, const sbox::device& dev) -> bool {
+	switch (dev.type) {
+		case plugin_type::clap: { return clap::is_active(ez::main, app, dev.id); }
+		default:                { return false; }
+	}
+}
+
+[[nodiscard]] static auto get_latency(ez::main_t, const app& app, const device& dev) -> uint32_t;
+[[nodiscard]] static auto activate(ez::main_t, sbox::app* app, const sbox::device& dev, double sr) -> bool;
+static auto deactivate(ez::main_t, sbox::app* app, const sbox::device& dev) -> void;
+
+static
+// The client is told the device's latency whenever it may have changed: when the device is activated (or restarted),
+// and when the plugin says it has changed.
+auto report_latency(ez::main_t, sbox::app* app, const sbox::device& dev) -> void {
+	fu::debug_log("msg out -> device_latency");
+	app->msgs_out.lock()->push_back(msg::out::device_latency{dev.id.value, get_latency(ez::main, *app, dev)});
+}
+
+static
+// Deactivates the device and activates it again with the same sample rate, if it's active. (A plugin asks for this when
+// it has changed something which it can only change while it's inactive: its ports, or its latency.)
+auto restart(ez::main_t, sbox::app* app, id::device dev_id) -> void {
+	const auto found = app->model.read(ez::main).devices.find(dev_id);
+	if (!found || !is_active(ez::main, *app, *found)) {
+		return;
+	}
+	const auto dev = *found;
+	deactivate(ez::main, app, dev);
+	// The sample rate of the device as it was before it was deactivated.
+	if (!activate(ez::main, app, dev, dev.sample_rate)) {
+		return; // activate reported it.
+	}
+	report_latency(ez::main, app, dev);
+}
+
+static
+// Once a frame. Looks after every device: reports what it logged, calls back its timers and file descriptors, and
+// does whatever its format needs done on the main thread.
+auto update(ez::main_t, sbox::app* app) -> void {
+	const auto m = app->model.read(ez::main);
+	for (const auto& dev : m.devices) {
+		// Whatever goes wrong with one device doesn't stop the others from being looked after.
+		try {
+			process_log_msgs(ez::main, app, dev.service.get());
+			run_timers(ez::main, dev.service.get());
+			run_fds(ez::main, dev.service.get());
+			switch (dev.type) {
+				case plugin_type::clap: { clap::update(ez::main, app, dev); break; }
+				case plugin_type::vst3: { /* Not implemented yet. */ break; }
+				default:                { break; }
+			}
+			auto& flags = dev.service->atomic_flags;
+			// The plugin asked to be deactivated and activated again (CLAP's request_restart, VST3's restartComponent.)
+			if (is_flag_set(flags, device_atomic_flags::schedule_restart)) {
+				unset_flags(&flags, device_atomic_flags::schedule_restart);
+				restart(ez::main, app, dev.id);
+			}
+			if (is_flag_set(flags, device_atomic_flags::schedule_latency_report)) {
+				unset_flags(&flags, device_atomic_flags::schedule_latency_report);
+				if (is_active(ez::main, *app, dev)) {
+					report_latency(ez::main, app, dev);
+				}
+			}
+		}
+		catch (const std::exception& err) {
+			app->msgs_out.lock()->push_back(scuff::msg::out::report_error{std::format("Device {}: {}", dev.id.value, err.what())});
+		}
+	}
+}
+
+[[nodiscard]] static
+// Returns false if the state couldn't be loaded.
+auto load(ez::main_t, sbox::app* app, id::device dev_id, const std::vector<std::byte>& state) -> bool {
+	switch (get_device_type(*app, dev_id)) {
+		case plugin_type::clap: { return clap::load(ez::main, app, dev_id, state); }
+		default:                { return false; }
+	}
+}
+
+[[nodiscard]] static
+auto get_param_value(ez::main_t, const sbox::app& app, id::device dev_id, idx::param param_idx) -> std::optional<double> {
+	switch (get_device_type(app, dev_id)) {
+		case plugin_type::clap: { return clap::get_param_value(ez::main, app, dev_id, param_idx); }
+		default:                { return std::nullopt; }
+	}
+}
+
+[[nodiscard]] static
+// Nothing if the plugin can't say. (The host can format the value itself.)
+auto get_param_value_text(ez::main_t, const sbox::app& app, id::device dev_id, idx::param param_idx, double value) -> std::optional<std::string> {
+	switch (get_device_type(app, dev_id)) {
+		case plugin_type::clap: { return clap::get_param_value_text(ez::main, app, dev_id, param_idx, value); }
+		default:                { return std::nullopt; }
+	}
+}
+
 [[nodiscard]] static
 auto get_latency(ez::main_t, const app& app, const device& dev) -> uint32_t {
 	if (dev.type == plugin_type::clap) {
@@ -96,7 +233,7 @@ auto get_latency(ez::main_t, const app& app, const device& dev) -> uint32_t {
 [[nodiscard]] static
 auto activate(ez::main_t, sbox::app* app, const sbox::device& dev, double sr) -> bool {
 	if (dev.type == plugin_type::clap) {
-		if (!clap::activate(ez::main, app, dev.id, sr)) {
+		if (!clap::activate(ez::main, app, dev.id, sr, app->render_mode)) {
 			fu::debug_log("msg out -> report_error");
 			app->msgs_out.lock()->push_back(scuff::msg::out::report_error{std::format("Failed to activate device {}", dev.id.value)});
 			return false;
@@ -112,8 +249,7 @@ auto activate(ez::main_t, sbox::app* app, double sr, uint64_t activation) -> voi
 	const auto m = app->model.read(ez::main);
 	for (const auto& dev : m.devices) {
 		if (activate(ez::main, app, dev, sr)) {
-			fu::debug_log("msg out -> device_latency");
-			app->msgs_out.lock()->push_back(msg::out::device_latency{dev.id.value, get_latency(ez::main, *app, dev)});
+			report_latency(ez::main, app, dev);
 		}
 	}
 	fu::debug_log("msg out -> confirm_activated");
@@ -214,13 +350,42 @@ auto device_create(ez::main_t, sbox::app* app, plugin_type type, id::device dev_
 		const auto dev = app->model.read(ez::main).devices.at(dev_id);
 		if (app->active) {
 			if (activate(ez::main, app, dev, app->sample_rate)) {
-				fu::debug_log("msg out -> device_latency");
-				app->msgs_out.lock()->push_back(msg::out::device_latency{dev.id.value, get_latency(ez::main, *app, dev)});
+				report_latency(ez::main, app, dev);
 			}
 		}
 		return dev;
 	}
 	throw std::runtime_error("Unsupported device type");
+}
+
+// The format's part of a device which is being erased, taken out of the model with it. It's destroyed once the audio
+// thread has let go of it.
+using erased_format_device = std::variant<std::monostate, clap::device>;
+
+[[nodiscard]] static
+// Takes the format's part of the device out of the model.
+auto erase_format_device(sbox::model* m, const sbox::device& dev) -> erased_format_device {
+	switch (dev.type) {
+		case plugin_type::clap: {
+			const auto found = m->clap_devices.find(dev.id);
+			if (!found) {
+				return {};
+			}
+			auto copy       = *found;
+			m->clap_devices = m->clap_devices.erase(dev.id);
+			return copy;
+		}
+		default: {
+			return {};
+		}
+	}
+}
+
+static
+auto destroy(ez::main_t, sbox::app* app, const erased_format_device& format_dev) -> void {
+	if (const auto clap_dev = std::get_if<clap::device>(&format_dev)) {
+		clap::destroy(ez::main, app, *clap_dev);
+	}
 }
 
 static
@@ -229,10 +394,10 @@ auto device_erase(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 	gui::hide(ez::main, app, dev_id);
 	// Deactivate it while it's still in the model. stop_processing has to be called on the audio thread, and the audio
 	// thread only does that for devices which it can see. (Once the device is out of the model it never would, and
-	// destroy() would have to call stop_processing on this thread, which breaks the CLAP threading rules.)
-	if (const auto found = app->model.read(ez::main).devices.find(dev_id); found && found->type == plugin_type::clap) {
+	// destroy() would have to call stop_processing on this thread, which breaks the plugin threading rules.)
+	if (const auto found = app->model.read(ez::main).devices.find(dev_id)) {
 		try {
-			clap::deactivate(ez::main, app, dev_id);
+			deactivate(ez::main, app, *found);
 		}
 		catch (const std::exception& err) {
 			// The device is erased anyway. destroy() makes sure that the plugin has stopped.
@@ -240,17 +405,15 @@ auto device_erase(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 		}
 	}
 	// Take the device out of the model, so it's out of the processing order, and nothing refers to it.
-	std::optional<clap::device> clap_dev;
+	erased_format_device format_dev;
 	std::optional<sbox::device> dev;
 	app->model.update_publish(ez::main, [&](model&& m){
 		const auto found = m.devices.find(dev_id);
 		if (!found) {
 			throw std::runtime_error(std::format("Device {} doesn't exist in this sandbox!", dev_id.value));
 		}
-		dev = *found;
-		if (const auto found_clap = m.clap_devices.find(dev_id)) {
-			clap_dev = *found_clap;
-		}
+		dev        = *found;
+		format_dev = erase_format_device(&m, *dev);
 		// Remove any internal connections to this device
 		const auto devices = m.devices;
 		for (auto other : devices) {
@@ -266,17 +429,14 @@ auto device_erase(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 			}
 		}
 		m.devices                 = m.devices.erase({dev_id});
-		m.clap_devices            = m.clap_devices.erase({dev_id});
 		m.device_processing_order = make_device_processing_order(m.devices);
 		return m;
 	});
 	// The audio thread may still be using the device. When it's done with the cycle it's in, it never will again.
-	if (!clap::wait_for_audio_cycle(ez::main, app)) {
+	if (!wait_for_audio_cycle(ez::main, app)) {
 		throw std::runtime_error(std::format("Timed out waiting for the audio thread to let go of device {}.", dev_id.value));
 	}
-	if (clap_dev) {
-		clap::destroy(ez::main, app, *clap_dev);
-	}
+	destroy(ez::main, app, format_dev);
 }
 
 static
@@ -327,6 +487,8 @@ auto track_info_changed(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 	}
 }
 
+// Changes the render mode of a device, active or not. (A device which is activated gets the sandbox's render mode as part
+// of its activation anyway.) For some formats, changing it while the device is active will mean restarting it.
 auto set_render_mode(ez::main_t, sbox::app* app, id::device dev_id, scuff::render_mode mode) -> void {
 	const auto m = app->model.read(ez::main);
 	const auto dev = m.devices.at(dev_id);
@@ -347,6 +509,7 @@ auto make_client_param_info(const sbox::device& dev) -> std::vector<client_param
 		client_info.name          = info.name;
 		client_info.max_value     = info.max_value;
 		client_info.min_value     = info.min_value;
+		client_info.step_count    = info.step_count;
 		client_infos.push_back(client_info);
 	}
 	return client_infos;

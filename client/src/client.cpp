@@ -625,14 +625,20 @@ auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_flags
 
 static
 auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_latency& msg) -> void {
-	transact([msg, &sbox](model&& m, effects&) {
+	transact([msg, &sbox](model&& m, effects& fx) {
 		if (!is_current(m, sbox, {msg.dev_id})) {
 			return m;
 		}
-		m.devices = m.devices.update_if_exists({msg.dev_id}, [msg](device dev) {
+		const auto dev = m.devices.find({msg.dev_id});
+		// The sandbox reports it every time the device is activated, which is mostly the same as before.
+		if (!dev || dev->latency == msg.latency) {
+			return m;
+		}
+		m.devices = m.devices.update({msg.dev_id}, [msg](device dev) {
 			dev.latency = msg.latency;
 			return dev;
 		});
+		fx.add([&sbox, dev_id = id::device{msg.dev_id}] { ui::on_device_latency_changed(poll, sbox, dev_id); });
 		return m;
 	});
 }
@@ -1555,7 +1561,7 @@ auto find(ez::nort_t, id::device dev_id, ext::id::param param_id) -> idx::param 
 
 [[nodiscard]] static
 auto get_features(ez::nort_t, id::plugin plugin) -> std::vector<std::string> {
-	const auto list = DATA_->model.read(ez::nort).plugins.at(plugin).clap_features;
+	const auto list = DATA_->model.read(ez::nort).plugins.at(plugin).features;
 	std::vector<std::string> out;
 	for (const auto& feature : list) {
 		out.push_back(feature);
@@ -1597,6 +1603,41 @@ auto has_params(ez::nort_t, id::device dev) -> bool {
 }
 
 [[nodiscard]] static
+auto vst3_has_subcategory(const immer::vector<std::string>& subcategories, std::string_view subcategory) -> bool {
+	return std::ranges::find(subcategories, subcategory) != subcategories.end();
+}
+
+// VST3's main categories (Steinberg::Vst::PlugType.)
+[[nodiscard]] static
+auto is_vst3_category(std::string_view str) -> bool {
+	return str == "Fx" || str == "Instrument" || str == "Spatial" || str == "Analyzer" || str == "Up-Downmix";
+}
+
+// VST3 subcategories which say what the plugin supports, rather than what kind of plugin it is.
+[[nodiscard]] static
+auto is_vst3_capability(std::string_view str) -> bool {
+	return str == "Mono" || str == "Stereo" || str == "Surround" || str == "Ambisonics" || str == "OnlyRT" ||
+	       str == "OnlyOfflineProcess" || str == "NoOfflineProcess" || str == "OnlyARA";
+}
+
+[[nodiscard]] static
+auto get_vst3_category(const immer::vector<std::string>& subcategories) -> std::string_view {
+	for (const auto& sub : subcategories) {
+		if (is_vst3_category(sub)) { return sub; }
+	}
+	return "";
+}
+
+[[nodiscard]] static
+auto get_vst3_subcategory(const immer::vector<std::string>& subcategories) -> std::string_view {
+	for (const auto& sub : subcategories) {
+		if (is_vst3_category(sub) || is_vst3_capability(sub)) { continue; }
+		return sub;
+	}
+	return "";
+}
+
+[[nodiscard]] static
 auto has_instrument_features(const immer::vector<std::string>& features) -> bool {
 	for (const auto& feature : features) {
 		if (feature == CLAP_PLUGIN_FEATURE_INSTRUMENT) { return true; }
@@ -1618,8 +1659,8 @@ auto has_instrument_features(ez::nort_t, id::plugin id) -> bool {
 	const auto m = DATA_->model.read(ez::nort);
 	const auto& plugin = m.plugins.at(id);
 	switch (plugin.type) {
-		case plugin_type::clap: { return has_instrument_features(plugin.clap_features); }
-		case plugin_type::vst3: { /* Not implemented yet */ return false; }
+		case plugin_type::clap: { return has_instrument_features(plugin.features); }
+		case plugin_type::vst3: { return vst3_has_subcategory(plugin.features, "Instrument"); }
 		default:                { return false; }
 	}
 }
@@ -1629,8 +1670,8 @@ auto has_rack_features(ez::nort_t, id::plugin id) -> bool {
 	const auto m       = DATA_->model.read(ez::nort);
 	const auto& plugin = m.plugins.at(id);
 	switch (plugin.type) {
-		case plugin_type::clap: { return has_rack_features(plugin.clap_features); }
-		case plugin_type::vst3: { /* Not implemented yet */ return false; }
+		case plugin_type::clap: { return has_rack_features(plugin.features); }
+		case plugin_type::vst3: { return vst3_has_subcategory(plugin.features, "Fx") || vst3_has_subcategory(plugin.features, "Analyzer") || vst3_has_subcategory(plugin.features, "Spatial"); }
 		default:                { return false; }
 	}
 }
@@ -1779,8 +1820,8 @@ auto get_category(ez::nort_t, id::plugin id) -> std::string {
 	const auto m = DATA_->model.read(ez::nort);
 	const auto& plugin = m.plugins.at(id);
 	switch (plugin.type) {
-		case plugin_type::clap: { return std::string{get_category(plugin.clap_features)}; }
-		case plugin_type::vst3: { throw std::runtime_error("VST3 plugins not implemented yet."); }
+		case plugin_type::clap: { return std::string{get_category(plugin.features)}; }
+		case plugin_type::vst3: { return std::string{get_vst3_category(plugin.features)}; }
 		default:                { throw std::runtime_error("Unknown plugin type."); }
 	}
 }
@@ -1790,8 +1831,8 @@ auto get_subcategory(ez::nort_t, id::plugin id) -> std::string {
 	const auto m = DATA_->model.read(ez::nort);
 	const auto& plugin = m.plugins.at(id);
 	switch (plugin.type) {
-		case plugin_type::clap: { return std::string{get_subcategory(plugin.clap_features)}; }
-		case plugin_type::vst3: { throw std::runtime_error("VST3 plugins not implemented yet."); }
+		case plugin_type::clap: { return std::string{get_subcategory(plugin.features)}; }
+		case plugin_type::vst3: { return std::string{get_vst3_subcategory(plugin.features)}; }
 		default:                { throw std::runtime_error("Unknown plugin type."); }
 	}
 }
@@ -2243,10 +2284,10 @@ auto save(ez::nort_t, id::device dev_id) -> scuff::bytes {
 }
 
 static
-auto do_scan(ez::nort_t, const std::filesystem::path& scan_exe_path, scan_flags flags) -> void {
+auto do_scan(ez::nort_t, const std::filesystem::path& scan_exe_path, scan_flags flags, const std::vector<std::filesystem::path>& additional_search_paths) -> void {
 	auto lock = std::lock_guard{DATA_->scan_mutex};
 	scan_::stop_if_it_is_already_running();
-	scan_::start(scan_exe_path, flags);
+	scan_::start(scan_exe_path, flags, additional_search_paths);
 }
 
 [[nodiscard]] static
@@ -2983,8 +3024,8 @@ auto save_async_direct(id::device dev, return_state fn) -> void {
 	try { const auto api = api_scope{}; impl::save_async(ez::nort, dev, or_noop(fn), false); } SCUFF_EXCEPTION_WRAPPER;
 }
 
-auto scan(const std::filesystem::path& scan_exe_path, scan_flags flags) -> void {
-	try { const auto api = api_scope{}; impl::do_scan(ez::nort, scan_exe_path, flags); } SCUFF_EXCEPTION_WRAPPER;
+auto scan(const std::filesystem::path& scan_exe_path, scan_flags flags, const std::vector<std::filesystem::path>& additional_search_paths) -> void {
+	try { const auto api = api_scope{}; impl::do_scan(ez::nort, scan_exe_path, flags, additional_search_paths); } SCUFF_EXCEPTION_WRAPPER;
 }
 
 auto set_autosave_callback(id::device dev, return_bytes bytes) -> void {

@@ -1,8 +1,9 @@
 #pragma once
 
-#include "clap.hpp"
 #include "common-shm.hpp"
 #include "data.hpp"
+#include "device.hpp"
+#include "op.hpp"
 #include <fulog.hpp>
 #include <array>
 #include <format>
@@ -58,16 +59,7 @@ auto transfer_input_events_from_main(ez::audio_t, const sbox::app& app, const sb
 static
 auto do_processing(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void {
 	transfer_input_events_from_main(ez::audio, app, dev);
-	switch (dev.type) {
-		case plugin_type::clap: {
-			scuff::sbox::clap::process(ez::audio, app, dev);
-			break;
-		}
-		case plugin_type::vst3: {
-			// Not implemented yet.
-			break;
-		}
-	}
+	op::process(ez::audio, app, dev);
 	// The device has used what was in its input buffers. If they weren't cleared, then a buffer which nothing is writing
 	// to any more (because the connection to it was removed) would play the last thing that was written to it forever.
 	for (const auto buffer : shm::audio_in(dev.service->shm)) {
@@ -83,14 +75,10 @@ auto report_device_processing_error(ez::audio_t, const sbox::app& app, const sbo
 	if (dev.service->audio_error_reported.exchange(true)) {
 		return;
 	}
-	const auto clap_dev = app.audio_model->clap_devices.find(dev.id);
-	if (!clap_dev || !clap_dev->service.data) {
-		return;
-	}
 	std::array<char, 256> text;
 	const auto end = std::format_to_n(text.data(), text.size() - 1, "Device '{}' failed while processing, so its output is silent: {}", dev.id.value, what).out;
 	*end = '\0';
-	clap::log(ez::safe, clap_dev->service.data.get(), CLAP_LOG_ERROR, text.data());
+	sbox::log(ez::safe, &app, dev.service.get(), log_severity::error, text.data());
 }
 
 // Whatever goes wrong with one device is that device's problem. The others in the sandbox carry on.
@@ -101,7 +89,7 @@ auto do_processing_guarded(ez::audio_t, const sbox::app& app, const sbox::device
 	catch (...)                       { report_device_processing_error(ez::audio, app, dev, "unknown error"); }
 	// Whatever it was in the middle of, it doesn't get to play (or replay) any of it.
 	try {
-		clap::zero_outputs(ez::audio, dev.service->shm);
+		zero_outputs(ez::audio, dev.service->shm);
 		for (const auto buffer : shm::audio_in(dev.service->shm)) {
 			std::fill(buffer.begin(), buffer.end(), 0.0f);
 		}
@@ -142,14 +130,14 @@ auto do_requested_stop_processing(ez::audio_t, sbox::app* app) -> void {
 	if (app->stop_processing_done.load(std::memory_order_acquire) == requests) {
 		return;
 	}
-	clap::stop_processing_inactive(ez::audio, *app);
+	op::stop_processing_inactive(ez::audio, *app);
 	app->stop_processing_done.store(requests, std::memory_order_release);
 }
 
 static
 auto on_audio_thread_stopping(ez::audio_t, sbox::app* app) -> void {
 	// stop_processing has to be called on the audio thread, so this is the last chance to do it.
-	clap::stop_processing_all(ez::audio, *app);
+	op::stop_processing_all(ez::audio, *app);
 	app->audio_thread_id = std::thread::id{};
 	signaling::notify_sandbox_stopped(app->group_signaler, app->sandbox_signaler);
 }

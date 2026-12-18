@@ -52,5 +52,5 @@
   cmake-options: -DFLUX_BUILD_EXAMPLES=OFF -DFLUX_BUILD_TESTS=OFF
 -
   name: vst3sdk
-  path: extra-dependencies/vst3sdk
+  path: extern/vst3sdk
   cmake-options: -DVST3SDK_BUILD_VALIDATOR=ON

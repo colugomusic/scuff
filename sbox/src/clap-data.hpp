@@ -3,9 +3,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <vector>
 
 #include "common-event-buffer.hpp"
+#include "device-data.hpp"
 #include "common-events-clap.hpp"
 #include "window-size.hpp"
 #include <boost/container/static_vector.hpp>
@@ -17,11 +19,7 @@
 #include <immer/vector.hpp>
 #pragma warning(pop)
 
-namespace bc = boost::container;
-
-namespace scuff::sbox { struct app; };
-
-template <typename T> using rwq = moodycamel::ReaderWriterQueue<T>;
+namespace scuff::sbox { struct device_service; }
 
 namespace scuff::sbox::clap {
 
@@ -96,22 +94,6 @@ struct device_flags {
 	int value = 0;
 };
 
-struct device_atomic_flags {
-	enum e {
-		processing           = 1 << 0,
-		schedule_callback    = 1 << 1,
-		schedule_restart     = 1 << 2,
-		schedule_param_flush = 1 << 3,
-		schedule_process     = 1 << 4,
-		schedule_panic       = 1 << 5,
-		// The plugin has been activated and not deactivated since. Main thread only. (Not the same as device_flags::active,
-		// which says whether the audio thread may process it. A deactivation which couldn't get the audio thread out of
-		// the plugin clears that, but leaves the plugin activated, so it has to be deactivated later.)
-		plugin_activated     = 1 << 6,
-	};
-	std::atomic<int> value = 0;
-};
-
 struct audio_port_info {
 	std::vector<clap_audio_port_info_t> inputs;
 	std::vector<clap_audio_port_info_t> outputs;
@@ -127,10 +109,8 @@ struct note_port_info {
 };
 
 struct audio_buffers_detail {
-	std::vector<std::vector<float*>> arrays;
-	std::vector<clap_audio_buffer_t> buffers;
-	std::vector<std::vector<float>> scratch;      // Private buffers, for ports that are wider than the shared memory buffers. Empty for all other ports.
-	std::vector<std::span<float>> shm_buffers;    // The shared memory buffer of each port.
+	sbox::channel_buffers channels;
+	std::vector<clap_audio_buffer_t> buffers; // Point into channels.
 };
 
 struct audio_buffers {
@@ -145,9 +125,6 @@ struct gui_request_hide {};
 struct gui_request_resize { window_size_u32 size; };
 struct gui_request_show {};
 struct gui_resize_hints_changed {};
-struct log_begin{clap_log_severity severity;};
-struct log_end{};
-struct log_text{ static constexpr size_t MAX = 64; boost::static_string<MAX> text;};
 struct params_rescan{ clap_param_rescan_flags flags; };
 
 using msg = std::variant<
@@ -156,9 +133,6 @@ using msg = std::variant<
 	gui_request_resize,
 	gui_request_show,
 	gui_resize_hints_changed,
-	log_begin,
-	log_end,
-	log_text,
 	params_rescan
 >;
 
@@ -179,19 +153,17 @@ struct device_service_audio {
 	clap_process_t process;
 };
 
-struct device_log_collector {
-	std::optional<clap_log_severity> severity;
-	std::vector<boost::static_string<device_msg::log_text::MAX>> chunks;
-};
-
 struct device_service_data {
-	device_atomic_flags atomic_flags;
+	// The device's generic service, which has its log queue, timers, fds and atomic flags. It's made before the plugin
+	// is, because the plugin can log and register timers while it's being created.
+	std::shared_ptr<sbox::device_service> sbox_service;
+	// sbox_service->atomic_flags.
+	device_atomic_flags* atomic_flags = nullptr;
 	device_host_data host_data;
 	// Plugins call into the host from any thread, and the queue only has one producer, so producers take turns.
 	// The queue is big enough that a producer never has to allocate. If it is full then the message is dropped.
 	device_msg::q msg_q{256};
 	std::atomic_flag msg_q_lock;
-	device_log_collector log_collector;
 	scuff::events::clap::event_buffer input_event_buffer;
 	// The events which the audio thread copied out of the shared memory for this cycle. The converted sysex events in
 	// input_event_buffer point into these, so they have to last until the plugin has processed them. Audio thread only.
@@ -203,20 +175,6 @@ struct device_service_data {
 	size_t output_sysex_bytes_used = 0;
 	event_queue_context input_events_context;
 	event_queue_context output_events_context;
-	// The timers and file descriptors which the plugin registered (timer-support and posix-fd-support.) The main loop
-	// calls the plugin back for them. Main thread only.
-	struct timer {
-		clap_id id;
-		std::chrono::steady_clock::duration period;
-		std::chrono::steady_clock::time_point next;
-	};
-	struct fd_registration {
-		int fd;
-		clap_posix_fd_flags_t flags;
-	};
-	std::vector<timer> timers;
-	clap_id next_timer_id = 0;
-	std::vector<fd_registration> fds;
 	// Hashes of the extensions which the plugin asked for and we don't support, which have been reported, so that each
 	// one is only reported once. (Plugins can ask for the same one many times, from any thread, so this doesn't lock or
 	// allocate.) Zero is an empty slot.
