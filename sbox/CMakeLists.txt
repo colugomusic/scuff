@@ -19,12 +19,14 @@ target_sources(scuff-sbox PRIVATE
 	src/data.hpp
 	src/gui.hpp
 	src/main.cpp
+	src/main.hpp
 	src/msg-proc.hpp
 	src/op.hpp
 	src/options.hpp
 	src/os.hpp
 	$<$<BOOL:${APPLE}>:src/os-mac.mm>
 	$<$<BOOL:${LINUX}>:src/os-lin.cpp>
+	$<$<NOT:$<BOOL:${WIN32}>>:src/os-posix.hpp>
 	$<$<BOOL:${WIN32}>:src/os-win.cpp>
 )
 list (APPEND scuff-sbox-res

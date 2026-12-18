@@ -1,4 +1,5 @@
 #define DOCTEST_CONFIG_IMPLEMENT
+#include "common-os.hpp"
 #include "doctest.h"
 #include "test-utils.hpp"
 #include <boost/program_options.hpp>
@@ -35,11 +36,7 @@ auto setup(int argc, const char* argv[]) -> void {
 	po::store(parsed_options, vm);
 	po::notify(vm);
 	// Make the test plugin discoverable by the scanner.
-#ifdef _WIN32
-	_putenv_s("CLAP_PATH", TEST_PLUGIN_DIR);
-#else
-	setenv("CLAP_PATH", TEST_PLUGIN_DIR, 1);
-#endif
+	scuff::os::set_env("CLAP_PATH", TEST_PLUGIN_DIR);
 	scuff::init();
 }
 

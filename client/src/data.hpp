@@ -402,6 +402,7 @@ struct data {
 	std::atomic_bool       scanning = false;
 	ui::general_q          ui;
 	ez::sync<scuff::model> model;
+	std::recursive_mutex   transact_mutex; // See transact.
 	std::mutex                    stopping_mutex;
 	std::vector<stopping_sandbox> stopping;
 };
@@ -457,8 +458,15 @@ private:
 // fn can be called while the model is locked so it must not do anything which has side effects, it should queue them
 // with effects::add.
 // The read-modify-write happens under the model's lock so no concurrent change can ever be lost.
+// Whole transactions (the change, its publication and its effects) also happen one at a time, under transact_mutex, so
+// the messages which effects send to the sandboxes are in the same order as the changes to the model. Otherwise two
+// threads could change the model in one order and send their messages in the other (e.g. a connect and a disconnect of
+// the same ports), and a sandbox would end up disagreeing with the model. The mutex is recursive because an effect can
+// start a transaction of its own (e.g. a request to a sandbox which has gone fails, and its callback is called, right
+// away.) Effects must not wait for another thread which might want to start a transaction.
 template <typename Fn>
 auto transact(Fn fn) -> void {
+	const auto lock = std::lock_guard{DATA_->transact_mutex};
 	effects fx;
 	DATA_->model.update(ez::nort, [&fn, &fx](model&& current) {
 		effects local;

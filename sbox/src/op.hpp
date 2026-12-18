@@ -108,7 +108,7 @@ auto activate(ez::main_t, sbox::app* app, const sbox::device& dev, double sr) ->
 
 static
 auto activate(ez::main_t, sbox::app* app, double sr, uint64_t activation) -> void {
-	start_audio(ez::main, app);
+	start_audio(ez::main, app, sr);
 	const auto m = app->model.read(ez::main);
 	for (const auto& dev : m.devices) {
 		if (activate(ez::main, app, dev, sr)) {

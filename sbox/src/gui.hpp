@@ -65,13 +65,11 @@ auto close_editor(ez::main_t, sbox::app* app, id::device dev_id, close_reason re
 		edwin::destroy(window);
 	}
 	else {
-#if defined(__APPLE__)
-		// Edwin leaves the window object alone when the user closes it on macOS. It's destroyed on the next frame,
-		// not in the middle of the platform's handling of the close.
-		app->windows_to_destroy.push_back(window);
-#else
-		// Edwin destroys the window as soon as we return.
-#endif
+		// Where edwin destroys the window itself (as soon as we return), there's nothing to do. Where it doesn't, the
+		// window is destroyed on the next frame, not in the middle of the platform's handling of the close.
+		if (!os::edwin_destroys_windows_closed_by_user()) {
+			app->windows_to_destroy.push_back(window);
+		}
 	}
 	fu::debug_log("msg out -> device_editor_visible_changed");
 	app->msgs_out.lock()->push_back(scuff::msg::out::device_editor_visible_changed{dev_id.value, false, native_handle});
@@ -108,6 +106,11 @@ auto on_native_window_resize_impl(sbox::app* app, const sbox::device& dev, edwin
 
 static
 auto show(ez::main_t, sbox::app* app, scuff::id::device dev_id, edwin::fn::on_window_closed on_closed) -> void {
+	// A failure is reported to the client too. Otherwise all the host would see is that the editor never appears.
+	const auto fail = [app](std::string message) {
+		fu::log(std::format("ERROR: {}", message));
+		app->msgs_out.lock()->push_back(scuff::msg::out::report_error{std::move(message)});
+	};
 	const auto devices   = app->model.read(ez::main).devices;
 	auto device          = devices.at({dev_id});
 	const auto has_gui   = device.flags.value & device_flags::has_gui;
@@ -122,7 +125,7 @@ auto show(ez::main_t, sbox::app* app, scuff::id::device dev_id, edwin::fn::on_wi
 	}
 	const auto result = create_gui(ez::main, app, device);
 	if (!result.success) {
-		fu::log(std::format("ERROR: Failed to create GUI for device '{}'", dev_id.value));
+		fail(std::format("Failed to create the GUI of device '{}'", dev_id.value));
 		return;
 	}
 	edwin::window_config cfg;
@@ -147,7 +150,7 @@ auto show(ez::main_t, sbox::app* app, scuff::id::device dev_id, edwin::fn::on_wi
 	cfg.visible     = {true};
 	const auto wnd = edwin::create(cfg);
 	if (!wnd) {
-		fu::log(std::format("ERROR: Failed to create window for device '{}'", dev_id.value));
+		fail(std::format("Failed to create a window for device '{}'", dev_id.value));
 		destroy_plugin_gui(ez::main, app, device);
 		return;
 	}
@@ -160,7 +163,7 @@ auto show(ez::main_t, sbox::app* app, scuff::id::device dev_id, edwin::fn::on_wi
 		return m;
 	});
 	if (!setup_editor_window(ez::main, app, device)) {
-		fu::log(std::format("ERROR: Failed to setup clap editor window for device '{}'", dev_id.value));
+		fail(std::format("Failed to set up the editor window of device '{}'", dev_id.value));
 		close_editor(ez::main, app, dev_id, close_reason::host);
 		return;
 	}

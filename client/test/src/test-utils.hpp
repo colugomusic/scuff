@@ -207,19 +207,15 @@ auto settles_at(host* host, scuff::id::device dev, float expected, size_t port =
 // Sets (or, given nullptr, removes) an environment variable. Sandboxes which are started after this inherit it.
 inline
 auto set_env(const char* name, const char* value) -> void {
-#if defined(_WIN32)
-	_putenv_s(name, value ? value : "");
-#else
-	if (value) { setenv(name, value, 1); }
-	else       { unsetenv(name); }
-#endif
+	scuff::os::set_env(name, value);
 }
 
-// Kills every sandbox process, the way a crash would. Only processes which are named scuff-sbox are matched, not
-// everything which mentions it on its command line (which would include a shell that's running these tests.)
+// Kills every sandbox process which this test process started, the way a crash would. Only processes which are named
+// scuff-sbox are matched, not everything which mentions it on its command line (which would include a shell that's
+// running these tests), and only our own children, not any other program's sandboxes.
 inline
 auto kill_all_sandboxes() -> void {
-	scuff::os::kill_processes_named("scuff-sbox");
+	scuff::os::kill_child_processes_named("scuff-sbox");
 }
 
 // Restarts the sandbox, and waits for its devices to be created again.

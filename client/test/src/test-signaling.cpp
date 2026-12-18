@@ -18,9 +18,6 @@
 #include <limits>
 #include <set>
 #include <tuple>
-#if !defined(_WIN32)
-#include <unistd.h>
-#endif
 
 TEST_CASE("slot_buffer: every pending item gets its own slot") {
 	slot_buffer<std::function<void(int)>> buffer;
@@ -640,13 +637,10 @@ TEST_CASE("instance lock: another process can tell whether its holder is alive")
 
 TEST_CASE("parent process: this process's parent is alive") {
 	// The test runner was started by something which is still waiting for it.
-#if defined(_WIN32)
-	// There's no getppid() on Windows. This process is alive, which is the same kind of question.
-	const auto process = scuff::os::watch_parent_process(scuff::os::get_process_id());
-#else
-	const auto process = scuff::os::watch_parent_process(int(getppid()));
+	const auto parent = scuff::os::get_parent_process_id();
+	REQUIRE(parent.has_value());
+	const auto process = scuff::os::watch_parent_process(*parent);
 	CHECK(process.is_parent);
-#endif
 	CHECK(scuff::os::is_alive(process));
 }
 

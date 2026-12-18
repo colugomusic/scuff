@@ -113,11 +113,11 @@ auto is_valid(const segment_raii& seg) -> bool {
 // removed, or nobody would ever remove it. A segment which was already there isn't ours, so it's left alone.
 auto create_segment(std::string_view id, size_t segment_size) -> bip::managed_shared_memory {
 	try {
-		return bip::managed_shared_memory{bip::create_only, id.data(), segment_size};
+		return bip::managed_shared_memory{bip::create_only, std::string{id}.c_str(), segment_size};
 	}
 	catch (const bip::interprocess_exception& err) {
 		if (err.get_error_code() != bip::already_exists_error) {
-			bip::shared_memory_object::remove(id.data());
+			bip::shared_memory_object::remove(std::string{id}.c_str());
 		}
 		throw;
 	}
@@ -236,14 +236,14 @@ struct group_data {
 
 template <typename T> static
 auto find_shm_obj(bip::managed_shared_memory* seg, std::string_view id, T** out_ptr) -> size_t {
-	const auto [found_ptr, count] = seg->find<T>(id.data());
+	const auto [found_ptr, count] = seg->find<T>(std::string{id}.c_str());
 	*out_ptr = found_ptr;
 	return count;
 }
 
 template <typename T> [[nodiscard]] static
 auto find_shm_obj_value(bip::managed_shared_memory* seg, std::string_view id, T* out_value) -> size_t {
-	const auto [found_ptr, count] = seg->find<T>(id.data());
+	const auto [found_ptr, count] = seg->find<T>(std::string{id}.c_str());
 	if (!found_ptr) {
 		return 0;
 	}
@@ -321,7 +321,7 @@ auto create_group(std::string_view shmid, bool remove_when_done, const audio_con
 [[nodiscard]] static
 auto open_group(std::string_view shmid) -> group {
 	group shm;
-	shm.seg.seg             = bip::managed_shared_memory{bip::open_only, shmid.data()};
+	shm.seg.seg             = bip::managed_shared_memory{bip::open_only, std::string{shmid}.c_str()};
 	shm.seg.id              = shmid;
 	require_shm_obj<group_data>(&shm.seg.seg, OBJECT_DATA, 1, &shm.data);
 	signaling::init(signaling::sandboxside_group_init{shmid, {&shm.signaling, &shm.data->signaling}});
@@ -347,7 +347,7 @@ auto create_sandbox(std::string_view shmid, bool remove_when_done) -> sandbox {
 [[nodiscard]] static
 auto open_sandbox(std::string_view shmid) -> sandbox {
 	sandbox shm;
-	shm.seg.seg             = bip::managed_shared_memory{bip::open_only, shmid.data()};
+	shm.seg.seg             = bip::managed_shared_memory{bip::open_only, std::string{shmid}.c_str()};
 	shm.seg.id              = shmid;
 	require_shm_obj<sandbox_data>(&shm.seg.seg, OBJECT_DATA, 1, &shm.data);
 	signaling::init(signaling::sandboxside_sandbox_init{shmid, {&shm.signaling, &shm.data->signaling}});

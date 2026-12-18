@@ -9,6 +9,8 @@
 #include "data.hpp"
 #include "os.hpp"
 #include <fulog.hpp>
+#include <algorithm>
+#include <functional>
 #include <optional>
 #include <ranges>
 
@@ -181,6 +183,24 @@ auto log(ez::safe_t, clap::device_service_data* service, clap_log_severity sever
 	std::ignore = data.msg_q.try_enqueue(device_msg::log_end{});
 }
 
+// Returns true the first time it's called for each extension ID (as far as it can remember: if it has too many to keep
+// track of, every one is new.)
+[[nodiscard]] static
+auto first_request_for_unsupported_extension(clap::device_service_data* service, std::string_view extension_id) -> bool {
+	const auto hash = std::hash<std::string_view>{}(extension_id) | 1; // Never zero, which is an empty slot.
+	for (auto& slot : service->reported_unsupported_extensions) {
+		auto current = slot.load(std::memory_order_relaxed);
+		if (current == 0 && slot.compare_exchange_strong(current, hash, std::memory_order_relaxed)) {
+			return true;
+		}
+		// Either it was already there, or another thread has just put something in this slot (maybe this.)
+		if (current == hash) {
+			return false;
+		}
+	}
+	return true;
+}
+
 [[nodiscard]] static
 // CLAP allows this to be called from any thread, the audio thread included, so it doesn't lock or allocate.
 auto get_extension(ez::safe_t, const device_host_data& hd, std::string_view extension_id) -> const void* {
@@ -198,9 +218,14 @@ auto get_extension(ez::safe_t, const device_host_data& hd, std::string_view exte
 	if (extension_id == std::string_view{CLAP_EXT_THREAD_CHECK})        { return &iface_host.thread_check; }
 	if (extension_id == std::string_view{CLAP_EXT_TRACK_INFO})          { return &iface_host.track_info; }
 	if (extension_id == std::string_view{CLAP_EXT_TRACK_INFO_COMPAT})   { return &iface_host.track_info; }
+	if (extension_id == std::string_view{CLAP_EXT_TIMER_SUPPORT})       { return &iface_host.timer_support; }
+	if (extension_id == std::string_view{CLAP_EXT_POSIX_FD_SUPPORT} && os::has_posix_fd_support()) { return &iface_host.posix_fd_support; }
 	if (extension_id == std::string_view{CLAP_EXT_TAIL}) {
 		// Not supported at the moment because this extension is too under-specified
 		// https://github.com/free-audio/clap/blob/main/include/clap/ext/tail.h
+		return nullptr;
+	}
+	if (!hd.service || !first_request_for_unsupported_extension(hd.service, extension_id)) {
 		return nullptr;
 	}
 	// Reported like a warning which the plugin logged (through the device's message queue, which doesn't allocate.)
@@ -366,15 +391,19 @@ auto convert_shm_input_events(ez::audio_t, const sbox::device& dev, const clap::
 auto take_output_events(ez::safe_t, const sbox::device& dev, const clap::device& clap_dev) -> scuff::event_buffer {
 	// The plugin can tell us about any parameter. We only know the ones it has told us about,
 	// and if it has just changed them (a rescan) then we might not have seen the new ones yet.
-	auto find_param = [dev](clap_id id) -> idx::param {
-		auto has_id = [id](const scuff::sbox_param_info& info) -> bool {
-			return info.id.value == id;
-		};
-		const auto pos = std::ranges::find_if(dev.param_info, has_id);
-		if (pos == std::end(dev.param_info)) {
-			return {};
+	// (dev is a reference to a device in the audio thread's model, which outlives this.)
+	auto find_param = [&dev](clap_id id) -> idx::param {
+		if (const auto index = dev.param_index.find(id)) {
+			return {*index};
 		}
-		return {static_cast<size_t>(std::distance(std::begin(dev.param_info), pos))};
+		return {};
+	};
+	// The parameter which an event is about, if it is about one.
+	const auto event_param_id = [](const scuff::events::clap::event& event) -> std::optional<clap_id> {
+		if (const auto e = std::get_if<clap_event_param_value_t>(&event))   { return e->param_id; }
+		if (const auto e = std::get_if<clap_event_param_mod_t>(&event))     { return e->param_id; }
+		if (const auto e = std::get_if<clap_event_param_gesture_t>(&event)) { return e->param_id; }
+		return std::nullopt;
 	};
 	auto fns = scuff::events::clap::clap_to_scuff_conversion_fns{find_param};
 	scuff::event_buffer output_scuff_events;
@@ -382,9 +411,10 @@ auto take_output_events(ez::safe_t, const sbox::device& dev, const clap::device&
 		// If a parameter changed, mark the device state as dirty
 		if (std::holds_alternative<clap_event_param_value_t>(event)) {
 			dev.service->dirty_marker++;
-			if (!find_param(std::get<clap_event_param_value_t>(event).param_id)) {
-				continue;
-			}
+		}
+		// An event about a parameter we don't know couldn't be given an index, so it isn't passed on.
+		if (const auto param_id = event_param_id(event); param_id && !find_param(*param_id)) {
+			continue;
 		}
 		if (output_scuff_events.size() >= output_scuff_events.max_size()) {
 			break;
@@ -439,12 +469,13 @@ auto flush_shm_events(ez::audio_t, const sbox::device& dev, const clap::device& 
 }
 
 [[nodiscard]] static
+// A device doesn't need both inputs and outputs: an instrument has no audio inputs, and an analyser may have no audio
+// outputs. CLAP allows either count to be zero. But every port the device does have needs channels to be given. A
+// port with none is one whose info the plugin wouldn't give us (or gave nonsense for, see retrieve_audio_port_info),
+// and the plugin would expect channels there which we don't have.
 auto can_render_audio(ez::audio_t, const clap::audio_buffers& buffers) -> bool {
-	if (buffers.inputs.buffers.empty())                { return false; }
-	if (buffers.outputs.buffers.empty())               { return false; }
-	if (buffers.inputs.buffers[0].channel_count == 0)  { return false; }
-	if (buffers.outputs.buffers[0].channel_count == 0) { return false; }
-	return true;
+	const auto has_channels = [](const clap_audio_buffer_t& buffer) { return buffer.channel_count > 0; };
+	return std::ranges::all_of(buffers.inputs.buffers, has_channels) && std::ranges::all_of(buffers.outputs.buffers, has_channels);
 }
 
 [[nodiscard]] static
@@ -745,6 +776,9 @@ auto publish_audio_port_counts(ez::main_t, const shm::device& shm, const audio_p
 	shm.data->audio_out_count.store(static_cast<uint32_t>(std::min<size_t>(info.outputs.size(), MAX_AUDIO_PORTS)));
 }
 
+// The most channels which a plugin's audio port is believed to have.
+static constexpr uint32_t MAX_PLUGIN_PORT_CHANNELS = 256;
+
 [[nodiscard]] static
 auto retrieve_audio_port_info(ez::main_t, const iface_plugin& iface) -> audio_port_info {
 	auto out = audio_port_info{};
@@ -755,7 +789,9 @@ auto retrieve_audio_port_info(ez::main_t, const iface_plugin& iface) -> audio_po
 		// no channels.
 		const auto get = [&iface](uint32_t index, bool is_input) {
 			clap_audio_port_info_t info{};
-			if (!iface.audio_ports->get(iface.plugin, index, is_input, &info)) {
+			// A channel count which no real plugin would have is a bug in the plugin, and believing it would mean
+			// allocating gigabytes for its buffers. Such a port is treated like one whose info couldn't be had.
+			if (!iface.audio_ports->get(iface.plugin, index, is_input, &info) || info.channel_count > MAX_PLUGIN_PORT_CHANNELS) {
 				info               = {};
 				info.id            = CLAP_INVALID_ID;
 				info.in_place_pair = CLAP_INVALID_ID;
@@ -782,6 +818,10 @@ auto make_input_event_list(ez::main_t, const clap::device& dev) -> clap_input_ev
 	};
 	list.get = [](const clap_input_events_t* list, uint32_t index) -> const clap_event_header_t* {
 		const auto& ctx = *static_cast<const clap::event_queue_context*>(list->ctx);
+		// The plugin is supposed to stay below size(), but it's not trusted to.
+		if (index >= ctx.service_data->input_event_buffer.size()) {
+			return nullptr;
+		}
 		return &scuff::events::clap::to_header(ctx.service_data->input_event_buffer[index]);
 	};
 	return list;
@@ -997,7 +1037,8 @@ auto make_local_param_flags(uint32_t clap_flags) -> uint32_t {
 
 [[nodiscard]] static
 auto init_local_params(ez::main_t, sbox::device&& dev, const clap::device& clap_dev) -> sbox::device {
-	dev.param_info = {};
+	dev.param_info  = {};
+	dev.param_index = {};
 	for (size_t i = 0; i < clap_dev.params.size(); i++) {
 		const auto& param = clap_dev.params[i];
 		scuff::sbox_param_info info;
@@ -1008,7 +1049,11 @@ auto init_local_params(ez::main_t, sbox::device&& dev, const clap::device& clap_
 		info.clap.cookie   = param.info.cookie;
 		info.name          = param.info.name;
 		info.flags         = make_local_param_flags(param.info.flags);
-		dev.param_info = dev.param_info.push_back(info);
+		dev.param_info  = dev.param_info.push_back(info);
+		// If the plugin gives two parameters the same ID, the first one wins.
+		if (!dev.param_index.find(param.info.id)) {
+			dev.param_index = dev.param_index.set(param.info.id, i);
+		}
 	}
 	return dev;
 }
@@ -1029,7 +1074,8 @@ auto process_msg_(ez::main_t, sbox::app* app, const device& clap_dev, const clap
 
 static
 auto process_msg_(ez::main_t, sbox::app* app, const device& clap_dev, const clap::device_msg::gui_request_resize& msg) -> void {
-	const auto& dev = app->model.read(ez::main).devices.at(clap_dev.id);
+	// A copy, not a reference: read() returns the model by value, so a reference into it wouldn't outlive this line.
+	const auto dev = app->model.read(ez::main).devices.at(clap_dev.id);
 	dev.service->scheduled_window_resize = msg.size;
 }
 
@@ -1170,6 +1216,51 @@ auto flush_inactive_device_events(ez::main_t, sbox::app* app, const sbox::device
 	}
 }
 
+// Calls the plugin back for the timers it registered whose time has come. (Their resolution is the main loop's frame.)
+static
+auto run_timers(ez::main_t, const clap::device& dev) -> void {
+	auto& data        = *dev.service.data;
+	const auto& iface = dev.iface->plugin;
+	if (!iface.timer_support || data.timers.empty()) {
+		return;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	std::vector<clap_id> due;
+	for (auto& timer : data.timers) {
+		if (now >= timer.next) {
+			due.push_back(timer.id);
+			// A timer which is late (e.g. the main loop was held up) is called once, not once for every period it missed.
+			timer.next = std::max(timer.next + timer.period, now);
+		}
+	}
+	for (const auto id : due) {
+		// The plugin can register and unregister timers from on_timer. One which has gone isn't called.
+		if (std::ranges::any_of(data.timers, [id](const auto& t) { return t.id == id; })) {
+			iface.timer_support->on_timer(iface.plugin, id);
+		}
+	}
+}
+
+// Calls the plugin back for the file descriptors it registered which are ready. (Checked once a frame, without waiting.)
+static
+auto run_fds(ez::main_t, const clap::device& dev) -> void {
+	auto& data        = *dev.service.data;
+	const auto& iface = dev.iface->plugin;
+	if (!iface.posix_fd_support || data.fds.empty()) {
+		return;
+	}
+	for (const auto& ready : os::poll_fds(data.fds)) {
+		// It may have been unregistered (or changed) by an earlier callback. Only what it's still watching for is reported.
+		const auto pos = std::ranges::find_if(data.fds, [&ready](const auto& r) { return r.fd == ready.fd; });
+		if (pos == data.fds.end()) {
+			continue;
+		}
+		if (const auto flags = ready.flags & pos->flags) {
+			iface.posix_fd_support->on_fd(iface.plugin, ready.fd, flags);
+		}
+	}
+}
+
 static
 auto update(ez::main_t, sbox::app* app) -> void {
 	const auto m = app->model.read(ez::main);
@@ -1186,6 +1277,8 @@ auto update(ez::main_t, sbox::app* app) -> void {
 				unset_flags(&flags, device_atomic_flags::schedule_callback);
 				dev.iface->plugin.plugin->on_main_thread(dev.iface->plugin.plugin);
 			}
+			run_timers(ez::main, dev);
+			run_fds(ez::main, dev);
 			// The plugin asked to be deactivated and activated again (clap_host.request_restart.)
 			if (is_flag_set(flags, device_atomic_flags::schedule_restart)) {
 				unset_flags(&flags, device_atomic_flags::schedule_restart);
@@ -1365,6 +1458,68 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 		const auto& hd = get_host_data(host);
 		return hd.app->main_thread_id == std::this_thread::get_id();
 	};
+	// TIMER SUPPORT ____________________________________________________________
+	// These are main-thread functions, and the timers are only touched by the main thread.
+	host_data->iface.timer_support.register_timer = [](const clap_host* host, uint32_t period_ms, clap_id* timer_id) -> bool {
+		return guard_callback("timer_support.register_timer", false, [&]{
+			const auto& hd = get_host_data(host);
+			if (!timer_id || !hd.service || hd.app->main_thread_id != std::this_thread::get_id()) {
+				return false;
+			}
+			auto& data   = *hd.service;
+			// The main loop can't call it more often than once a frame anyway. (And a period of zero would mean every frame.)
+			const auto period = std::chrono::milliseconds{std::max<uint32_t>(period_ms, 1)};
+			const auto id     = data.next_timer_id++;
+			data.timers.push_back({id, period, std::chrono::steady_clock::now() + period});
+			*timer_id = id;
+			return true;
+		});
+	};
+	host_data->iface.timer_support.unregister_timer = [](const clap_host* host, clap_id timer_id) -> bool {
+		return guard_callback("timer_support.unregister_timer", false, [&]{
+			const auto& hd = get_host_data(host);
+			if (!hd.service || hd.app->main_thread_id != std::this_thread::get_id()) {
+				return false;
+			}
+			return std::erase_if(hd.service->timers, [timer_id](const auto& t) { return t.id == timer_id; }) > 0;
+		});
+	};
+	// POSIX FD SUPPORT _________________________________________________________
+	host_data->iface.posix_fd_support.register_fd = [](const clap_host* host, int fd, clap_posix_fd_flags_t flags) -> bool {
+		return guard_callback("posix_fd_support.register_fd", false, [&]{
+			const auto& hd = get_host_data(host);
+			if (!hd.service || hd.app->main_thread_id != std::this_thread::get_id() || fd < 0) {
+				return false;
+			}
+			auto& fds = hd.service->fds;
+			if (std::ranges::any_of(fds, [fd](const auto& r) { return r.fd == fd; })) {
+				return false; // Already registered. (modify_fd is for changing it.)
+			}
+			fds.push_back({fd, flags});
+			return true;
+		});
+	};
+	host_data->iface.posix_fd_support.modify_fd = [](const clap_host* host, int fd, clap_posix_fd_flags_t flags) -> bool {
+		return guard_callback("posix_fd_support.modify_fd", false, [&]{
+			const auto& hd = get_host_data(host);
+			if (!hd.service || hd.app->main_thread_id != std::this_thread::get_id()) {
+				return false;
+			}
+			for (auto& r : hd.service->fds) {
+				if (r.fd == fd) { r.flags = flags; return true; }
+			}
+			return false;
+		});
+	};
+	host_data->iface.posix_fd_support.unregister_fd = [](const clap_host* host, int fd) -> bool {
+		return guard_callback("posix_fd_support.unregister_fd", false, [&]{
+			const auto& hd = get_host_data(host);
+			if (!hd.service || hd.app->main_thread_id != std::this_thread::get_id()) {
+				return false;
+			}
+			return std::erase_if(hd.service->fds, [fd](const auto& r) { return r.fd == fd; }) > 0;
+		});
+	};
 	// TRACK INFO _______________________________________________________________
 	host_data->iface.track_info.get = [](const clap_host* host, clap_track_info_t* info) -> bool {
 		return guard_callback("track_info.get", false, [&]{
@@ -1386,6 +1541,10 @@ auto get_extensions(ez::main_t, clap::iface_plugin* iface) -> void {
 	iface->track_info   = scuff::get_plugin_ext<clap_plugin_track_info_t>(*iface->plugin, CLAP_EXT_TRACK_INFO, CLAP_EXT_TRACK_INFO_COMPAT);
 	iface->state        = scuff::get_plugin_ext<clap_plugin_state_t>(*iface->plugin, CLAP_EXT_STATE);
 	iface->tail         = scuff::get_plugin_ext<clap_plugin_tail_t>(*iface->plugin, CLAP_EXT_TAIL);
+	iface->timer_support = scuff::get_plugin_ext<clap_plugin_timer_support_t>(*iface->plugin, CLAP_EXT_TIMER_SUPPORT);
+	if (os::has_posix_fd_support()) {
+		iface->posix_fd_support = scuff::get_plugin_ext<clap_plugin_posix_fd_support_t>(*iface->plugin, CLAP_EXT_POSIX_FD_SUPPORT);
+	}
 }
 
 [[nodiscard]] static
@@ -1500,7 +1659,9 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::fil
 	clap_dev.id           = dev_id;
 	clap_dev.entry        = entry;
 	clap_dev.iface        = std::move(iface);
-	clap_dev.name         = clap_dev.iface->plugin.plugin->desc->name;
+	// The plugin's name is allowed to be null.
+	const auto desc       = clap_dev.iface->plugin.plugin->desc;
+	clap_dev.name         = desc && desc->name ? std::string{desc->name} : std::string{};
 	dev.name              = clap_dev.name;
 	clap_dev.service.data = std::move(ext_data);
 	dev                   = init_gui(ez::main, std::move(dev), clap_dev);
@@ -1536,19 +1697,21 @@ auto get_param_value(ez::main_t, const sbox::app& app, id::device dev_id, idx::p
 }
 
 [[nodiscard]] static
-auto get_param_value_text(ez::main_t, const sbox::app& app, id::device dev_id, idx::param param_idx, double value) -> std::string {
+auto get_param_value_text(ez::main_t, const sbox::app& app, id::device dev_id, idx::param param_idx, double value) -> std::optional<std::string> {
+	// Nothing is made up when the plugin can't say. The host is told that there's no text, so it can format the
+	// value itself.
 	static constexpr auto BUFFER_SIZE = 50;
 	const auto dev = app.model.read(ez::main).clap_devices.at(dev_id);
-	if (dev.iface->plugin.params && param_idx.value < dev.params.size()) {
-		const auto param = dev.params[param_idx.value];
-		char buffer[BUFFER_SIZE] = {};
-		if (!dev.iface->plugin.params->value_to_text(dev.iface->plugin.plugin, param.info.id, value, buffer, BUFFER_SIZE)) {
-			return std::to_string(value);
-		}
-		// The plugin might not have terminated it.
-		return std::string(buffer, strnlen(buffer, BUFFER_SIZE));
+	if (!dev.iface->plugin.params || param_idx.value >= dev.params.size()) {
+		return std::nullopt;
 	}
-	return std::to_string(value);
+	const auto param = dev.params[param_idx.value];
+	char buffer[BUFFER_SIZE] = {};
+	if (!dev.iface->plugin.params->value_to_text(dev.iface->plugin.plugin, param.info.id, value, buffer, BUFFER_SIZE)) {
+		return std::nullopt;
+	}
+	// The plugin might not have terminated it.
+	return std::string(buffer, strnlen(buffer, BUFFER_SIZE));
 }
 
 [[nodiscard]] static
@@ -1823,7 +1986,8 @@ auto on_native_window_resize(ez::main_t, const sbox::app* app, const sbox::devic
 }
 
 auto panic(ez::main_t, sbox::app* app, id::device dev_id, double sr) -> void {
-	const auto& device = app->model.read(ez::main).clap_devices.at(dev_id);
+	// A copy, not a reference: read() returns the model by value, so a reference into it wouldn't outlive this line.
+	const auto device = app->model.read(ez::main).clap_devices.at(dev_id);
 	set_flags(&device.service.data->atomic_flags, device_atomic_flags::schedule_panic);
 }
 

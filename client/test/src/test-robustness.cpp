@@ -1,6 +1,7 @@
 // Tests of how the client and the sandboxes cope when things happen in an awkward order, or go wrong: devices erased
 // before they exist, restarts, plugins which crash the scanner, states which are too big, and so on.
 
+#include "test-os.hpp"
 #include "test-utils.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -162,8 +163,8 @@ TEST_CASE("a plugin file which crashes the scanner is reported as broken") {
 	CHECK(std::ranges::find(working_again, plugin) != working_again.end());
 }
 
-#if !defined(_WIN32)
-TEST_CASE("a scan finishes even if a plugin leaves something behind which keeps the scanner's output open") {
+TEST_CASE("a scan finishes even if a plugin leaves something behind which keeps the scanner's output open"
+          * doctest::skip(!test::os::can_start_lingering_child())) {
 	test::ensure_scanned();
 	set_env(LINGERING_CHILD, "1");
 	const auto start = test::clock::now();
@@ -173,7 +174,6 @@ TEST_CASE("a scan finishes even if a plugin leaves something behind which keeps 
 	CHECK(test::clock::now() - start < std::chrono::seconds(15));
 	CHECK(bool(scuff::find(scuff::ext::id::plugin{test::GAIN_PLUGIN})));
 }
-#endif
 
 TEST_CASE("a state which is too big to send is refused straight away") {
 	rig rig;
@@ -229,4 +229,48 @@ TEST_CASE("the state of a duplicate survives a restart of its sandbox before it 
 	scuff::set_autosave_interval(dup_dev.id(), std::chrono::hours(1));
 	test::restart_and_wait(rig, sbox_b, 1);
 	CHECK(test::wait_until([&] { return scuff::get_value(dup_dev.id(), {0}) == 0.375; }));
+}
+
+TEST_CASE("a duplicate of a device whose sandbox is down gets the state the device last saved") {
+	rig rig;
+	const auto sbox_a = rig.add_sandbox();
+	const auto sbox_b = rig.add_sandbox();
+	const auto src    = scuff::managed_device{make_device(sbox_a)};
+	scuff::push_event(src.id(), test::make_param_event(src.id(), 0, 0.375).event);
+	REQUIRE(test::wait_until([&] { return scuff::get_value(src.id(), {0}) == 0.375; }));
+	// The client remembers the state.
+	std::ignore = scuff::save(src.id());
+	// Both sandboxes crash. Only the destination is restarted, so the source can't be asked for its state.
+	kill_all_sandboxes();
+	REQUIRE(test::wait_until([&] { return !scuff::is_running(sbox_a) && !scuff::is_running(sbox_b); }));
+	test::restart_and_wait(rig, sbox_b, 0);
+	REQUIRE(test::wait_until([&] { return scuff::is_running(sbox_b); }));
+	const auto dup = scuff::duplicate(src.id(), sbox_b);
+	INFO("request error ", int(dup ? -1 : int(dup.error().error)));
+	REQUIRE(dup.has_value());
+	const auto dup_dev = scuff::managed_device{*dup};
+	// It used to get the plugin's default (1.0.)
+	CHECK(test::wait_until([&] { return scuff::get_value(dup_dev.id(), {0}) == 0.375; }));
+}
+
+TEST_CASE("events for a device which the sandbox doesn't have aren't reported as errors") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	// A device whose plugin isn't known is never created in the sandbox.
+	const auto result = scuff::create_device(sbox, scuff::plugin_type::clap, scuff::ext::id::plugin{"scuff.test.no-such-plugin"});
+	const auto dev    = scuff::managed_device{scuff::device_id(result)};
+	REQUIRE(!result.has_value());
+	auto errors = std::vector<std::string>{};
+	auto ui     = test::make_group_ui();
+	ui.on_error     = [&errors](std::string_view e) { errors.emplace_back(e); };
+	ui.on_sbox_error = [&errors](scuff::id::sandbox, std::string_view e) { errors.emplace_back(e); };
+	for (int i = 0; i < 100; i++) {
+		CHECK_NOTHROW(scuff::push_event(dev.id(), test::make_param_event(dev.id(), 0, 0.5).event));
+	}
+	const auto start = test::clock::now();
+	while (test::clock::now() - start < std::chrono::milliseconds(300)) {
+		scuff::ui_update(rig.group.id(), ui);
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	CHECK(errors.empty());
 }

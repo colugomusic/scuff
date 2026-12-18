@@ -3,12 +3,15 @@
 #include "common-os-dso.hpp"
 #include "common-plugin-type.hpp"
 #include "common-util.hpp"
+#include "main.hpp"
 #include <boost/program_options.hpp>
 #include <clap/factory/plugin-factory.h>
 #include <clap/string-sizes.h>
 #include <flux.hpp>
 #include <iostream>
 #include <fstream>
+#include <format>
+#include <string>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <vector>
@@ -58,11 +61,11 @@ struct options {
 
 [[nodiscard]] static
 auto make_path_list(std::string_view str) -> std::vector<std::filesystem::path> {
-	if (str.empty()) { return {}; }
-	return flux::from(str)
-		.split_string(';')
-		.map([](const auto& s) { return scuff::util::path_from_utf8(std::string_view{s}); })
-		.to<std::vector<std::filesystem::path>>();
+	std::vector<std::filesystem::path> paths;
+	for (const auto entry : scuff::util::split_list(str, ';')) {
+		paths.push_back(scuff::util::path_from_utf8(entry));
+	}
+	return paths;
 }
 
 [[nodiscard]] static
@@ -83,7 +86,11 @@ auto parse_options(int argc, const char* argv[]) -> options {
 		options.file_to_scan            = scuff::util::path_from_utf8(file_to_scan);
 		options.additional_search_paths = make_path_list(search_paths);
 	}
-	catch (...) {}
+	catch (const std::exception& err) {
+		// Carrying on would quietly do something else (e.g. list every plugin on the system, instead of scanning the
+		// file which was asked for.) Reported in the same form as any other failure of the scanner.
+		throw std::runtime_error(std::format("Bad command line: {}", err.what()));
+	}
 	return options;
 }
 
@@ -173,9 +180,15 @@ auto add(nlohmann::json* j, const clap_plugin_descriptor& desc) -> void {
 }
 
 // One line of output for the client.
+// A plugin's own threads can print to the same stream at any time (only the scanner's calls into the plugin are
+// redirected.) So the line starts with a newline of its own, in case a plugin has left a line unfinished (otherwise
+// ours would be stuck on the end of it, and the client wouldn't recognise it), and the whole thing is written in one
+// go, so that nothing a plugin prints can end up in the middle of it.
 static
 auto write(FILE* stream, const nlohmann::json& j) -> void {
-	std::fprintf(stream, "%s%s\n", scuff::SCAN_OUTPUT_PREFIX, j.dump().c_str());
+	const auto line = std::string{"\n"} + scuff::SCAN_OUTPUT_PREFIX + j.dump() + "\n";
+	std::fflush(stream);
+	std::fwrite(line.data(), 1, line.size(), stream);
 	std::fflush(stream);
 }
 
@@ -261,21 +274,31 @@ auto scan_clap_plugin(const plugfile& pf, const clap_plugin_factory_t& factory, 
 		report_broken_plugin(pf, *desc, "clap_plugin_factory.create_plugin failed");
 		return;
 	}
+	// Whatever happens from here on (e.g. something throws), the plugin is deactivated if it was activated, and then
+	// destroyed. (Some plugins do important things in destroy, like giving back a licence seat or removing temp files.)
+	struct plugin_guard {
+		const clap_plugin_t* device;
+		bool activated = false;
+		~plugin_guard() {
+			try {
+				if (activated) { stream_redirector::invoke(*device, &clap_plugin_t::deactivate, device); }
+				stream_redirector::invoke(*device, &clap_plugin_t::destroy, device);
+			}
+			catch (...) {}
+		}
+	} guard{device};
 	if (!stream_redirector::invoke(*device, &clap_plugin_t::init, device)) {
 		report_broken_plugin(pf, *desc, "clap_plugin.init failed");
-		stream_redirector::invoke(*device, &clap_plugin_t::destroy, device);
 		return;
 	}
 	if (!stream_redirector::invoke(*device, &clap_plugin_t::activate, device, 48000, 32, 4096)) {
 		report_broken_plugin(pf, *desc, "clap_plugin.activate failed");
-		stream_redirector::invoke(*device, &clap_plugin_t::destroy, device);
 		return;
 	}
+	guard.activated = true;
 	const auto has_gui    = stream_redirector::call([device] { return scuff::has_gui(*device); });
 	const auto has_params = stream_redirector::call([device] { return scuff::has_params(*device); });
 	report_plugin(pf, *desc, has_gui, has_params);
-	stream_redirector::invoke(*device, &clap_plugin_t::deactivate, device);
-	stream_redirector::invoke(*device, &clap_plugin_t::destroy, device);
 }	
 
 static
@@ -361,39 +384,22 @@ auto scan_system_for_plugfiles(const options& opts) -> int {
 
 auto main(int argc, const char* argv[]) -> int {
 	scuff::os::disable_crash_dialogs();
-	auto options = scanner::parse_options(argc, argv);
+	auto options = scanner::options{};
+	try {
+		options = scanner::parse_options(argc, argv);
+	}
+	catch (const std::exception& err) {
+		nlohmann::json j;
+		j["type"]  = "error";
+		j["error"] = err.what();
+		write(stderr, j);
+		return 1;
+	}
 	if (!options.file_to_scan.empty()) { return scanner::scan_plugfile_full(options); }
 	else                               { return scanner::scan_system_for_plugfiles(options); }
 }
 
 } // scanner
 
-#if defined(_WIN32)
-#include <Windows.h>
-#include "common-os.hpp"
-// The arguments (plugin file paths) are UTF-8, but the narrow command line which Windows gives a program is in the
-// ANSI code page. So the wide one is converted instead.
-static auto main_with_utf8_args() -> int {
-	std::vector<std::string> args;
-	try             { args = scuff::os::get_utf8_command_line(); }
-	catch (...)     { return EXIT_FAILURE; }
-	std::vector<const char*> argv;
-	for (const auto& arg : args) {
-		argv.push_back(arg.c_str());
-	}
-	return scanner::main(static_cast<int>(argv.size()), argv.data());
-}
-#if !SCUFF_SCAN_CONSOLE
-int CALLBACK WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
-	return main_with_utf8_args();
-}
-#else
-auto main(int, const char*[]) -> int {
-	return main_with_utf8_args();
-}
-#endif
-#else
-auto main(int argc, const char* argv[]) -> int {
-	return scanner::main(argc, argv);
-}
-#endif
+// The program's entry point (main, or WinMain on Windows) is in the os-*.cpp file for each platform. It calls
+// scanner::main.

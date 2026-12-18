@@ -3,10 +3,12 @@
 #include "jthread.hpp"
 #include <clap/entry.h>
 #include <clap/ext/gui.h>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <utility>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -91,17 +93,27 @@ auto disable_crash_dialogs() -> void;
 [[nodiscard]] auto get_system_search_paths() -> std::vector<std::filesystem::path>;
 [[nodiscard]] auto is_clap_file(const std::filesystem::path& path) -> bool;
 [[nodiscard]] auto is_vst3_file(const std::filesystem::path& path) -> bool;
-// Forcibly kills every process with this executable name (without any extension), the way a crash would.
-auto kill_processes_named(std::string_view name) -> void;
+// Forcibly kills every child process of this one with this executable name (without any extension), the way a crash
+// would. (Only children: other programs' processes with the same name, e.g. another host's sandboxes, are left alone.)
+// For tests.
+auto kill_child_processes_named(std::string_view name) -> void;
 [[nodiscard]] auto process_is_running(int pid) -> bool;
 [[nodiscard]] auto redirect_stream(FILE* stream) -> int;
 auto restore_stream(FILE* stream, int old) -> void;
 // Returns false if the priority couldn't be raised (e.g. the process isn't allowed realtime scheduling.)
-[[nodiscard]] auto set_realtime_priority(scuff::jthread* thread) -> bool;
-#if defined(_WIN32)
+// `period` is how often the thread has to do its work: the duration of one audio buffer. (Zero if it isn't known.) Only
+// some platforms make use of it (macOS's time-constraint policy.) It can be called again when the period changes.
+[[nodiscard]] auto set_realtime_priority(scuff::jthread* thread, std::chrono::nanoseconds period) -> bool;
 // The process's command line arguments, as UTF-8. (The narrow ones which Windows gives a program are in the ANSI code
-// page, which can't represent every path.)
+// page, which can't represent every path.) Windows only: it's only defined in common-os-win.cpp, for the Windows entry
+// points.
 [[nodiscard]] auto get_utf8_command_line() -> std::vector<std::string>;
-#endif
+// The names of the named shared memory segments which exist, where the system can list them (Linux: /dev/shm.) Where it
+// can't, nothing. They can be removed with boost::interprocess::shared_memory_object::remove.
+[[nodiscard]] auto get_shared_memory_names() -> std::vector<std::string>;
+// Sets an environment variable of this process (which processes it starts from then on inherit.) nullptr removes it.
+auto set_env(const char* name, const char* value) -> void;
+// The ID of this process's parent, or nothing if it can't be found out.
+[[nodiscard]] auto get_parent_process_id() -> std::optional<int>;
 
 } // scuff::os

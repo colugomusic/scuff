@@ -3,6 +3,7 @@
 #include "common-visit.hpp"
 #include "cmdline.hpp"
 #include "doctest.h"
+#include "main.hpp"
 #include "msg-proc.hpp"
 #include <chrono>
 #include <cmrc/cmrc.hpp>
@@ -105,7 +106,7 @@ auto autosave(ez::main_t, sbox::app* app, const sbox::device& dev) -> void {
 	dev.service->next_save = now + dev.autosave_interval;
 	const auto dirty_marker    = dev.service->dirty_marker.load();
 	const auto autosave_marker = dev.service->autosave_marker.load();
-	if (dirty_marker <= autosave_marker) {
+	if (dirty_marker == autosave_marker) {
 		return;
 	}
 	std::optional<std::vector<std::byte>> state;
@@ -396,20 +397,6 @@ auto get_shared_dir(std::wstring& shared_dir) -> void {
 
 } // namespace boost::interprocess::ipcdetail
 
-#if defined(_WIN32)
-int CALLBACK WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
-	// The narrow command line which Windows gives a program is in the ANSI code page. The arguments are UTF-8.
-	std::vector<std::string> args;
-	try                               { args = scuff::os::get_utf8_command_line(); }
-	catch (const std::exception& err) { fu::log(std::format("ERROR: {}", err.what())); return EXIT_FAILURE; }
-	std::vector<char*> argv;
-	for (auto& arg : args) {
-		argv.push_back(arg.data());
-	}
-	return scuff::sbox::main::go(static_cast<int>(argv.size()), argv.data());
-}
-#else
-auto main(int argc, char* argv[]) -> int {
-	return scuff::sbox::main::go(argc, argv);
-}
-#endif
+// The program's entry point (main, or WinMain on Windows) is in the os-*.cpp file for each platform. It calls
+// scuff::sbox::main::go.
+

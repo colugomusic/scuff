@@ -115,9 +115,11 @@ auto begin_cycle(signaling::clientside_group group) -> uint64_t {
 }
 
 [[nodiscard]] static
-// Returns true if the sandbox has finished the given epoch (or hasn't been given any work yet.)
+// Returns true if the sandbox has finished the epoch it was last given (or hasn't been given any work yet.)
+// A done_epoch past the work_epoch makes no sense (the sandbox isn't trusted), but it's taken to mean finished, like
+// is_done does, rather than leaving the sandbox looking busy for ever.
 auto is_idle(signaling::clientside_sandbox sandbox) -> bool {
-	return sandbox.shm->done_epoch.load(std::memory_order_acquire) == sandbox.shm->work_epoch.load(std::memory_order_relaxed);
+	return sandbox.shm->done_epoch.load(std::memory_order_acquire) >= sandbox.shm->work_epoch.load(std::memory_order_relaxed);
 }
 
 [[nodiscard]] static

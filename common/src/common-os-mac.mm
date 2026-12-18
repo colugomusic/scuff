@@ -9,6 +9,9 @@
 #include <algorithm>
 #include <libproc.h>
 #include <pthread.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/types.h>
@@ -56,17 +59,23 @@ auto get_process_id() -> int {
 	return getpid();
 }
 
+// macOS has no way to list POSIX shared memory segments.
+auto get_shared_memory_names() -> std::vector<std::string> {
+	return {};
+}
+
 auto get_clap_window_api() -> const char* {
 	return CLAP_WINDOW_API_COCOA;
 }
 
 auto get_env_search_paths(char path_delimiter) -> std::vector<std::filesystem::path> {
-	if (auto p = getenv("CLAP_PATH")) {
-		return flux::from(std::string(p))
-			.split_string(path_delimiter)
-			.to<std::vector<std::filesystem::path>>();
+	std::vector<std::filesystem::path> paths;
+	if (const auto p = getenv("CLAP_PATH")) {
+		for (const auto entry : util::split_list(std::string_view{p}, path_delimiter)) {
+			paths.emplace_back(std::string{entry});
+		}
 	}
-	return {};
+	return paths;
 }
 
 auto get_system_search_paths() -> std::vector<std::filesystem::path> {
@@ -116,7 +125,8 @@ auto process_is_running(int pid) -> bool {
 	return false;
 }
 
-auto kill_processes_named(std::string_view name) -> void {
+auto kill_child_processes_named(std::string_view name) -> void {
+	const auto self = getpid();
 	const auto count = proc_listallpids(nullptr, 0);
 	if (count <= 0) {
 		return;
@@ -125,7 +135,11 @@ auto kill_processes_named(std::string_view name) -> void {
 	const auto found = proc_listallpids(pids.data(), static_cast<int>(pids.size() * sizeof(pid_t)));
 	for (int i = 0; i < found; i++) {
 		char proc_name_buf[2 * MAXCOMLEN + 1] = {};
-		if (proc_name(pids[i], proc_name_buf, sizeof(proc_name_buf)) > 0 && name == proc_name_buf) {
+		if (proc_name(pids[i], proc_name_buf, sizeof(proc_name_buf)) <= 0 || name != proc_name_buf) {
+			continue;
+		}
+		struct proc_bsdinfo info = {};
+		if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info) && static_cast<pid_t>(info.pbi_ppid) == self) {
 			kill(pids[i], SIGKILL);
 		}
 	}
@@ -158,14 +172,30 @@ auto restore_stream(FILE* stream, int old) -> void {
 	}
 }
 
-auto set_realtime_priority(scuff::jthread* thread) -> bool {
-	// A high realtime priority, but not the highest. The very top is better left to the kernel's own
-	// threads (on Linux, interrupt handlers run as SCHED_FIFO threads at priority 50, and watchdogs at 99.)
-	static constexpr auto PRIORITY = 70;
-	const auto handle = thread->native_handle();
-	struct sched_param param;
-	param.sched_priority = std::clamp(PRIORITY, sched_get_priority_min(SCHED_FIFO), sched_get_priority_max(SCHED_FIFO));
-	return pthread_setschedparam(handle, SCHED_FIFO, &param) == 0;
+auto set_realtime_priority(scuff::jthread* thread, std::chrono::nanoseconds period) -> bool {
+	// On macOS, audio threads are meant to use the time-constraint policy, not SCHED_FIFO: the scheduler then knows how
+	// often the thread has to work, how much time it needs each time, and by when it has to be done. Each period (one
+	// audio buffer) it may compute for up to half of the period, which has to be done by the end of the period. The
+	// scheduler doesn't take a computation of less than 50us, or (to be safe) more than 50ms.
+	// If the period isn't known, the thread is aperiodic, with generous numbers.
+	using namespace std::chrono_literals;
+	const auto periodic    = period > 0ns;
+	const auto constraint  = periodic ? period : std::chrono::nanoseconds{10ms};
+	const auto computation = std::clamp<std::chrono::nanoseconds>(constraint / 2, 50us, 50ms);
+	mach_timebase_info_data_t timebase{};
+	if (mach_timebase_info(&timebase) != KERN_SUCCESS || timebase.numer == 0) {
+		return false;
+	}
+	const auto to_abs = [&timebase](std::chrono::nanoseconds ns) {
+		return static_cast<uint32_t>(static_cast<double>(ns.count()) * timebase.denom / timebase.numer);
+	};
+	thread_time_constraint_policy_data_t policy{};
+	policy.period      = periodic ? to_abs(period) : 0;
+	policy.computation = to_abs(computation);
+	policy.constraint  = to_abs(std::max(constraint, computation));
+	policy.preemptible = TRUE;
+	const auto mach_thread = pthread_mach_thread_np(thread->native_handle());
+	return thread_policy_set(mach_thread, THREAD_TIME_CONSTRAINT_POLICY, reinterpret_cast<thread_policy_t>(&policy), THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS;
 }
 
 } // scuff::os

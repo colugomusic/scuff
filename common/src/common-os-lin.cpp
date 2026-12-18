@@ -5,6 +5,7 @@
 #include "common-util.hpp"
 #include <dlfcn.h>
 #include <fstream>
+#include <cstdio>
 #include <flux.hpp>
 #include <algorithm>
 #include <pthread.h>
@@ -44,17 +45,28 @@ auto get_process_id() -> int {
 	return getpid();
 }
 
+// Linux keeps POSIX shared memory in /dev/shm, one file per segment.
+auto get_shared_memory_names() -> std::vector<std::string> {
+	std::vector<std::string> names;
+	std::error_code ec;
+	for (const auto& entry : std::filesystem::directory_iterator{"/dev/shm", std::filesystem::directory_options::skip_permission_denied, ec}) {
+		names.push_back(entry.path().filename().string());
+	}
+	return names;
+}
+
 auto get_clap_window_api() -> const char* {
 	return CLAP_WINDOW_API_X11;
 }
 
 auto get_env_search_paths(char path_delimiter) -> std::vector<std::filesystem::path> {
-	if (auto p = getenv("CLAP_PATH")) {
-		return flux::from(std::string(p))
-			.split_string(path_delimiter)
-			.to<std::vector<std::filesystem::path>>();
+	std::vector<std::filesystem::path> paths;
+	if (const auto p = getenv("CLAP_PATH")) {
+		for (const auto entry : util::split_list(std::string_view{p}, path_delimiter)) {
+			paths.emplace_back(std::string{entry});
+		}
 	}
-	return {};
+	return paths;
 }
 
 auto get_system_search_paths() -> std::vector<std::filesystem::path> {
@@ -95,9 +107,31 @@ auto process_is_running(int pid) -> bool {
 	return false;
 }
 
-auto kill_processes_named(std::string_view name) -> void {
+// The parent of a process, from /proc/<pid>/stat, or -1. (The name in there is in parentheses and can contain anything,
+// spaces and parentheses included, so the fields are found after the last ')'.)
+[[nodiscard]] static
+auto get_parent_pid(const std::filesystem::path& proc_dir) -> pid_t {
+	std::ifstream stat_file{proc_dir / "stat"};
+	std::string stat;
+	if (!std::getline(stat_file, stat)) {
+		return -1;
+	}
+	const auto close = stat.rfind(')');
+	if (close == std::string::npos) {
+		return -1;
+	}
+	char state = 0;
+	int ppid   = -1;
+	if (std::sscanf(stat.c_str() + close + 1, " %c %d", &state, &ppid) != 2) {
+		return -1;
+	}
+	return static_cast<pid_t>(ppid);
+}
+
+auto kill_child_processes_named(std::string_view name) -> void {
 	// The kernel only keeps the first 15 characters of a process's name.
 	const auto comm_name = name.substr(0, 15);
+	const auto self      = getpid();
 	std::error_code ec;
 	for (const auto& entry : std::filesystem::directory_iterator{"/proc", ec}) {
 		const auto pid_str = entry.path().filename().string();
@@ -106,7 +140,7 @@ auto kill_processes_named(std::string_view name) -> void {
 		}
 		std::ifstream comm_file{entry.path() / "comm"};
 		std::string comm;
-		if (std::getline(comm_file, comm) && comm == comm_name) {
+		if (std::getline(comm_file, comm) && comm == comm_name && get_parent_pid(entry.path()) == self) {
 			kill(static_cast<pid_t>(std::stoi(pid_str)), SIGKILL);
 		}
 	}
@@ -139,7 +173,8 @@ auto restore_stream(FILE* stream, int old) -> void {
 	}
 }
 
-auto set_realtime_priority(scuff::jthread* thread) -> bool {
+auto set_realtime_priority(scuff::jthread* thread, std::chrono::nanoseconds) -> bool {
+	// (SCHED_FIFO has no use for the period.)
 	// A high realtime priority, but not the highest. The very top is better left to the kernel's own
 	// threads (on Linux, interrupt handlers run as SCHED_FIFO threads at priority 50, and watchdogs at 99.)
 	static constexpr auto PRIORITY = 70;

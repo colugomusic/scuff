@@ -4,6 +4,7 @@
 #include <chrono>
 #include <climits>
 #include <cstdint>
+#include <filesystem>
 #include <stdexcept>
 #include <string_view>
 
@@ -33,6 +34,13 @@ struct local_event_open   { shared_event* shared; };
 
 // Name is only required for macOS.
 struct shared_event_create { shared_event* shared; std::string_view name; };
+
+// Some platforms' events are system objects with names, which outlast a process that crashes without removing them
+// (macOS: a POSIX named semaphore lasts until the next reboot.) A process which calls set_record_file has the names of
+// the ones it creates written to that file, so that once it has gone, another process can remove them with
+// unlink_recorded. Elsewhere, both do nothing.
+//   inline auto set_record_file(const std::filesystem::path& path) -> void; // An empty path stops the recording.
+//   inline auto unlink_recorded(const std::filesystem::path& path) -> void;
 
 } // scuff::ipc
 
@@ -97,6 +105,10 @@ auto init(shared_event_create create) -> void {
 	static_assert(sizeof(shared_event::name) > 48);
 	std::snprintf(create.shared->name, sizeof(create.shared->name), "%s", name.c_str());
 }
+
+// See set_record_file at the top. Nothing outlasts a process here.
+inline auto set_record_file(const std::filesystem::path&) -> void {}
+inline auto unlink_recorded(const std::filesystem::path&) -> void {}
 
 } // scuff::ipc
 
@@ -198,6 +210,10 @@ struct shared_event {
 
 static auto init(shared_event_create create) -> void {} 
 
+// See set_record_file at the top. Nothing outlasts a process here.
+inline auto set_record_file(const std::filesystem::path&) -> void {}
+inline auto unlink_recorded(const std::filesystem::path&) -> void {}
+
 } // scuff::ipc
 
 namespace scuff::ipc::detail {
@@ -265,6 +281,8 @@ static auto init(local_event_impl* impl, local_event_open open) -> void     { im
 #include <functional>
 #include <fcntl.h>
 #include <format>
+#include <fstream>
+#include <mutex>
 #include <semaphore.h>
 #include <string>
 #include <sys/stat.h>
@@ -289,6 +307,54 @@ auto init(shared_event_create create) -> void {
 
 namespace scuff::ipc::detail {
 
+struct record_file_t {
+	std::mutex mutex;
+	std::filesystem::path path;
+};
+
+inline record_file_t record_file;
+
+// Never throws: a semaphore which isn't recorded is only a leak if this process crashes.
+inline
+auto record(const char* name) noexcept -> void {
+	try {
+		const auto lock = std::lock_guard{record_file.mutex};
+		if (record_file.path.empty()) {
+			return;
+		}
+		std::ofstream file{record_file.path, std::ios::app};
+		file << name << '\n';
+	}
+	catch (...) {}
+}
+
+} // scuff::ipc::detail
+
+namespace scuff::ipc {
+
+// See the top of the file.
+inline
+auto set_record_file(const std::filesystem::path& path) -> void {
+	const auto lock = std::lock_guard{detail::record_file.mutex};
+	detail::record_file.path = path;
+}
+
+// See the top of the file. The names which have already been unlinked (by a clean shutdown) are simply not there.
+inline
+auto unlink_recorded(const std::filesystem::path& path) -> void {
+	std::ifstream file{path};
+	std::string name;
+	while (std::getline(file, name)) {
+		if (!name.empty()) {
+			sem_unlink(name.c_str());
+		}
+	}
+}
+
+} // scuff::ipc
+
+namespace scuff::ipc::detail {
+
 struct posix_local_event {
 	posix_local_event() = default;
 	posix_local_event(local_event_create c) {
@@ -302,6 +368,7 @@ struct posix_local_event {
 			owned_name.clear();
 			throw std::runtime_error{std::format("sem_open('{}', O_CREAT) failed: '{}'", std::string_view{c.shared->name}, std::strerror(errno))};
 		}
+		record(c.shared->name);
 	}
 	posix_local_event(local_event_open o)
 		: sem{sem_open(o.shared->name, 0)}

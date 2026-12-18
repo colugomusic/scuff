@@ -1,6 +1,9 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <vector>
 
 #include "common-event-buffer.hpp"
 #include "common-events-clap.hpp"
@@ -33,6 +36,8 @@ struct iface_plugin {
 	const clap_plugin_state_t* state               = nullptr;
 	const clap_plugin_tail_t* tail                 = nullptr;
 	const clap_plugin_track_info_t* track_info     = nullptr;
+	const clap_plugin_timer_support_t* timer_support       = nullptr;
+	const clap_plugin_posix_fd_support_t* posix_fd_support = nullptr;
 };
 
 struct iface_host {
@@ -48,6 +53,8 @@ struct iface_host {
 	clap_host_tail_t tail;
 	clap_host_thread_check_t thread_check;
 	clap_host_track_info_t track_info;
+	clap_host_timer_support_t timer_support;
+	clap_host_posix_fd_support_t posix_fd_support;
 };
 
 struct plugin {
@@ -185,6 +192,24 @@ struct device_service_data {
 	size_t output_sysex_bytes_used = 0;
 	event_queue_context input_events_context;
 	event_queue_context output_events_context;
+	// The timers and file descriptors which the plugin registered (timer-support and posix-fd-support.) The main loop
+	// calls the plugin back for them. Main thread only.
+	struct timer {
+		clap_id id;
+		std::chrono::steady_clock::duration period;
+		std::chrono::steady_clock::time_point next;
+	};
+	struct fd_registration {
+		int fd;
+		clap_posix_fd_flags_t flags;
+	};
+	std::vector<timer> timers;
+	clap_id next_timer_id = 0;
+	std::vector<fd_registration> fds;
+	// Hashes of the extensions which the plugin asked for and we don't support, which have been reported, so that each
+	// one is only reported once. (Plugins can ask for the same one many times, from any thread, so this doesn't lock or
+	// allocate.) Zero is an empty slot.
+	std::array<std::atomic<size_t>, 32> reported_unsupported_extensions{};
 };
 
 struct device_service {

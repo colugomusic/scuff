@@ -23,6 +23,7 @@
 #include <vector>
 #include <immer/box.hpp>
 #include <immer/flex_vector.hpp>
+#include <immer/map.hpp>
 #include <immer/table.hpp>
 
 namespace scuff::sbox {
@@ -57,9 +58,13 @@ struct device_service {
 	// gives them to the plugin (an inactive plugin's parameters are flushed on the main thread.)
 	rwq<scuff::event> input_events_for_main = rwq<scuff::event>(EVENT_PORT_SIZE);
 	std::chrono::steady_clock::time_point next_save = std::chrono::steady_clock::now();
-	std::atomic_int dirty_marker    = 0;
-	std::atomic_int autosave_marker = 0;
+	// dirty_marker counts changes to the device's state, and autosave_marker is what it was when the state was last
+	// saved. Only whether they differ matters. (They're 64 bits so that they can't wrap around, but a comparison of
+	// equality would still be right even if they did.)
+	std::atomic<uint64_t> dirty_marker    = 0;
+	std::atomic<uint64_t> autosave_marker = 0;
 	bool autosave_failure_reported = false; // Main thread only.
+	std::atomic_bool audio_error_reported = false; // Whether an error while processing this device has been reported.
 };
 
 struct device {
@@ -74,6 +79,9 @@ struct device {
 	immer::box<std::string> name;
 	immer::flex_vector<port_conn> output_conns;
 	immer::vector<scuff::sbox_param_info> param_info;
+	// The index in param_info of each parameter, by its CLAP ID. (Looking up a parameter by ID mustn't be a search,
+	// because the audio thread does it for every parameter event a plugin outputs.)
+	immer::map<clap_id, size_t> param_index;
 	std::shared_ptr<device_service> service = std::make_shared<device_service>();
 };
 

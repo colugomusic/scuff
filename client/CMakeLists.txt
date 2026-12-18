@@ -83,7 +83,12 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/scuff-client-config.cmake" DESTINATIO
 # Tests ########################################################################
 if (SCUFF_BUILD_CLIENT_TESTS)
 	# A small CLAP plugin the tests can rely on being installed.
-	add_library(scuff-test-plugin MODULE test/plugin/test-plugin.cpp)
+	add_library(scuff-test-plugin MODULE
+		test/plugin/test-plugin.cpp
+		test/plugin/test-plugin-os.hpp
+		$<$<BOOL:${WIN32}>:test/plugin/test-plugin-os-win.cpp>
+		$<$<NOT:$<BOOL:${WIN32}>>:test/plugin/test-plugin-os-posix.cpp>
+	)
 	target_link_libraries(scuff-test-plugin PRIVATE clap)
 	target_compile_features(scuff-test-plugin PRIVATE cxx_std_23)
 	set_target_properties(scuff-test-plugin PROPERTIES
@@ -102,6 +107,9 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 		test/src/test-rescan.cpp
 		test/src/test-signaling.cpp
 		test/src/test-utils.hpp
+		test/src/test-os.hpp
+		$<$<BOOL:${WIN32}>:test/src/test-os-win.cpp>
+		$<$<NOT:$<BOOL:${WIN32}>>:test/src/test-os-posix.cpp>
 	)
 	add_executable(scuff-client-test ${scuff-client-test-src})
 	add_executable(scuff::client::test ALIAS scuff-client-test)

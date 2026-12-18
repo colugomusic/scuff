@@ -157,6 +157,7 @@ using on_scan_complete                 = std::function<auto () -> void>;
 using on_scan_error                    = std::function<auto (std::string_view error) -> void>;
 using on_scan_started                  = std::function<auto () -> void>;
 using on_scan_warning                  = std::function<auto (std::string_view warning) -> void>;
+// The functions which the *_async functions take can be null, which means that the result isn't wanted.
 using return_bytes                     = std::function<auto (const scuff::bytes& bytes) -> void>;
 using return_state                     = std::function<auto (const request_result<scuff::bytes>& state) -> void>;
 using return_create_device_result      = std::function<auto (create_device_result result) -> void>;
@@ -295,6 +296,8 @@ auto close_all_editors(void) -> void;
 //  - The devices don't have to belong to the same sandbox - the connections are allowed
 //    to cross from one sandbox to another, within the same sandbox group.
 //  - An input port can only have one connection. Throws if something is already connected to it.
+//  - An input port which has a connection takes its audio from the connection only. Audio which the host gives
+//    audio_process for that port is ignored.
 //    (An output port can be connected to any number of inputs.)
 auto connect(id::device dev_out, size_t port_out, id::device dev_in, size_t port_in) -> void;
 
@@ -381,6 +384,10 @@ auto erase(id::sandbox sbox) -> void;
 // Find the device parameter with the given id.
 // The id is either a Steinberg::Vst::ParamID or a clap_id.
 // - This will return an invalid index if the device hasn't finished being created yet.
+// - A parameter index is only good until the device's parameters change (on_device_params_changed): the plugin can add,
+//   remove or reorder its parameters, and then the same index can mean a different parameter. An event which was
+//   already on its way with an old index goes to whichever parameter has that index now. Hosts which keep indices
+//   (e.g. for automation) should find them again by ID when that callback is called.
 [[nodiscard]]
 auto find(id::device dev, ext::id::param param_id) -> idx::param;
 

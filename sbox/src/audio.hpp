@@ -4,6 +4,8 @@
 #include "common-shm.hpp"
 #include "data.hpp"
 #include <fulog.hpp>
+#include <array>
+#include <format>
 
 namespace scuff::sbox {
 
@@ -23,7 +25,10 @@ auto copy_data_from_output(ez::audio_t, const shm::device& dest, size_t dest_por
 static
 auto copy_data_from_connected_outputs(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void {
 	for (const auto& conn : dev.output_conns) {
-		copy_data_from_output(ez::audio, app.audio_model->devices.at(conn.other_device).service->shm, conn.other_port_index, dev.service->shm, conn.this_port_index);
+		// The other device should be in the same model, but a missing one mustn't stop this device's other connections.
+		if (const auto other = app.audio_model->devices.find(conn.other_device)) {
+			copy_data_from_output(ez::audio, other->service->shm, conn.other_port_index, dev.service->shm, conn.this_port_index);
+		}
 	}
 }
 
@@ -71,6 +76,40 @@ auto do_processing(ez::audio_t, const sbox::app& app, const sbox::device& dev) -
 	copy_data_from_connected_outputs(ez::audio, app, dev);
 }
 
+// Reported through the device's message queue, which doesn't allocate. Only the first error of each device is
+// reported, because a device which throws once will probably throw on every cycle.
+static
+auto report_device_processing_error(ez::audio_t, const sbox::app& app, const sbox::device& dev, const char* what) -> void {
+	if (dev.service->audio_error_reported.exchange(true)) {
+		return;
+	}
+	const auto clap_dev = app.audio_model->clap_devices.find(dev.id);
+	if (!clap_dev || !clap_dev->service.data) {
+		return;
+	}
+	std::array<char, 256> text;
+	const auto end = std::format_to_n(text.data(), text.size() - 1, "Device '{}' failed while processing, so its output is silent: {}", dev.id.value, what).out;
+	*end = '\0';
+	clap::log(ez::safe, clap_dev->service.data.get(), CLAP_LOG_ERROR, text.data());
+}
+
+// Whatever goes wrong with one device is that device's problem. The others in the sandbox carry on.
+static
+auto do_processing_guarded(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void {
+	try                               { do_processing(ez::audio, app, dev); return; }
+	catch (const std::exception& err) { report_device_processing_error(ez::audio, app, dev, err.what()); }
+	catch (...)                       { report_device_processing_error(ez::audio, app, dev, "unknown error"); }
+	// Whatever it was in the middle of, it doesn't get to play (or replay) any of it.
+	try {
+		clap::zero_outputs(ez::audio, dev.service->shm);
+		for (const auto buffer : shm::audio_in(dev.service->shm)) {
+			std::fill(buffer.begin(), buffer.end(), 0.0f);
+		}
+		dev.service->shm.data->events_in.clear();
+	}
+	catch (...) {}
+}
+
 static
 auto do_processing(ez::audio_t, sbox::app* app, uint64_t epoch) -> void {
 	// The cycle starts (the counter goes odd) before the model is read, so anything which publishes a new
@@ -86,8 +125,10 @@ auto do_processing(ez::audio_t, sbox::app* app, uint64_t epoch) -> void {
 		const auto guard = cycle_guard{app};
 		app->audio_model = app->model.read(ez::audio);
 		for (const auto dev_id : app->audio_model->device_processing_order) {
-			const auto dev = app->audio_model->devices.at(dev_id);
-			do_processing(ez::audio, *app, dev);
+			// (A pointer into the model is fine: app->audio_model keeps this version alive until the cycle ends.)
+			if (const auto dev = app->audio_model->devices.find(dev_id)) {
+				do_processing_guarded(ez::audio, *app, *dev);
+			}
 		}
 	}
 	// Always report completion for the epoch, otherwise the client would wait for us until it times out.
@@ -157,14 +198,26 @@ auto thread_proc(scuff::stop_token stop_token, ez::audio_t, sbox::app* app) -> v
 	}
 }
 
-static
-auto start_audio(ez::main_t, sbox::app* app) -> void {
-	fu::debug_log("INFO: start_audio()");
-	if (app->audio_thread.joinable()) {
-		return;
+// How long one audio buffer lasts: the group's vector size (in the group's shared memory) at the sample rate which the
+// sandbox was activated with. Zero if it can't be worked out.
+[[nodiscard]] static
+auto get_audio_period(const sbox::app& app, double sr) -> std::chrono::nanoseconds {
+	const auto config = get_audio_config(app);
+	if (!(sr > 0.0) || config.vector_size <= 0) {
+		return {};
 	}
-	app->audio_thread = scuff::jthread{thread_proc, ez::audio, app};
-	if (!scuff::os::set_realtime_priority(&app->audio_thread)) {
+	return std::chrono::nanoseconds{static_cast<int64_t>(1e9 * config.vector_size / sr)};
+}
+
+// Starts the audio thread (if it isn't running yet), and gives it a realtime priority which suits the sample rate
+// it's being activated with. (A sandbox which is activated again at a different rate gets the new period.)
+static
+auto start_audio(ez::main_t, sbox::app* app, double sr) -> void {
+	fu::debug_log("INFO: start_audio()");
+	if (!app->audio_thread.joinable()) {
+		app->audio_thread = scuff::jthread{thread_proc, ez::audio, app};
+	}
+	if (!scuff::os::set_realtime_priority(&app->audio_thread, get_audio_period(*app, sr))) {
 		fu::log("WARNING: Couldn't give the audio thread a realtime priority.");
 	}
 }

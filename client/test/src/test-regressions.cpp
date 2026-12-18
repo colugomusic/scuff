@@ -115,6 +115,31 @@ TEST_CASE("connections between devices in the same sandbox survive a restart") {
 	REQUIRE(settles_at(&host, b.id(), 0.0f));
 }
 
+TEST_CASE("an input port with a connection takes its audio from the connection, not the host") {
+	rig rig;
+	const auto sbox1 = rig.add_sandbox();
+	const auto sbox2 = rig.add_sandbox();
+	const auto a     = scuff::managed_device{make_device(sbox1)};
+	const auto same  = scuff::managed_device{make_device(sbox1)}; // Fed by a connection in the same sandbox.
+	const auto other = scuff::managed_device{make_device(sbox2)}; // Fed by a connection from another sandbox.
+	REQUIRE_NOTHROW(scuff::connect(a.id(), 0, same.id(), 0));
+	REQUIRE_NOTHROW(scuff::connect(a.id(), 0, other.id(), 0));
+	test::host host{rig.group.id()};
+	host.add(a.id(), 1.0f);
+	// The host writes something else to their inputs as well. It's ignored, for both kinds of connection alike.
+	// (It used to win for one kind, and lose for the other.)
+	host.add(same.id(), 5.0f);
+	host.add(other.id(), 5.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	CHECK(settles_at(&host, same.id(), 1.0f));
+	CHECK(settles_at(&host, other.id(), 1.0f));
+	// Without the connection, the host's input is used again.
+	REQUIRE_NOTHROW(scuff::disconnect(a.id(), 0, same.id(), 0));
+	REQUIRE_NOTHROW(scuff::disconnect(a.id(), 0, other.id(), 0));
+	CHECK(settles_at(&host, same.id(), 5.0f));
+	CHECK(settles_at(&host, other.id(), 5.0f));
+}
+
 TEST_CASE("an input port can only have one connection") {
 	rig rig;
 	const auto sbox1 = rig.add_sandbox();

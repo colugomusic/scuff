@@ -6,7 +6,9 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <format>
+#include <optional>
 #include <random>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <sys/file.h>
@@ -14,6 +16,15 @@
 #include <unistd.h>
 
 namespace scuff::os {
+
+auto set_env(const char* name, const char* value) -> void {
+	if (value) { ::setenv(name, value, 1); }
+	else       { ::unsetenv(name); }
+}
+
+auto get_parent_process_id() -> std::optional<int> {
+	return int(::getppid());
+}
 
 auto instance_lock::release() -> void {
 	if (handle_ == INVALID) {

@@ -157,8 +157,14 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::event& ms
 	fu::debug_log("INFO: msg::in::event");
 	const auto dev_id  = id::device{msg.dev_id};
 	const auto devices = app->model.read(ez::main).devices;
-	const auto dev     = devices.at(dev_id);
-	if (!dev.service->input_events_from_main.try_enqueue(msg.event)) {
+	// The client can send events to a device which doesn't exist here: one which failed to be created, or has just
+	// been erased. That isn't worth an error. Host automation would send thousands of them.
+	const auto dev = devices.find(dev_id);
+	if (!dev) {
+		fu::debug_log("INFO: Dropping an event for a device which doesn't exist.");
+		return;
+	}
+	if (!dev->service->input_events_from_main.try_enqueue(msg.event)) {
 		fu::debug_log("WARNING: Dropping an event from the client because the device's queue is full.");
 	}
 }
@@ -187,10 +193,11 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::get_param
 	const auto dev_id = id::device{msg.dev_id};
 	const auto type = op::get_device_type(*app, dev_id);
 	if (type == plugin_type::clap) {
-		const auto text = clap::get_param_value_text(ez::main, *app, dev_id, {msg.param_idx}, msg.value);
-		fu::debug_log("msg out -> return_param_value_text");
-		app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_text{text, msg.callback});
-		return;
+		if (auto text = clap::get_param_value_text(ez::main, *app, dev_id, {msg.param_idx}, msg.value)) {
+			fu::debug_log("msg out -> return_param_value_text");
+			app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_text{std::move(*text), msg.callback});
+			return;
+		}
 	}
 	fu::debug_log("msg out -> return_param_value_text_fail");
 	app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_text_fail{msg.callback});
@@ -296,6 +303,12 @@ auto send_queued_msgs_to_client(ez::main_t, sbox::app* app) -> void {
 	}
 	catch (const std::exception& err) {
 		fu::log(std::format("ERROR: {}", err.what()), std::source_location::current());
+	}
+	// Messages which couldn't be sent (too big, or they couldn't be serialized) were dropped. The client is told about
+	// it with a (small) message of its own, which goes out next time.
+	for (const auto& error : app->client_msg_sender.take_errors()) {
+		fu::log(std::format("ERROR: {}", error), std::source_location::current());
+		app->msgs_out.lock()->push_back(scuff::msg::out::report_error{error});
 	}
 }
 

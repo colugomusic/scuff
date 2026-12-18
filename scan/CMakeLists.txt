@@ -8,6 +8,9 @@ add_executable(scuff-scan WIN32 ${src})
 add_executable(scuff::scan ALIAS scuff-scan)
 target_sources(scuff-scan PRIVATE
 	src/main.cpp
+	src/main.hpp
+	$<$<BOOL:${WIN32}>:src/os-win.cpp>
+	$<$<NOT:$<BOOL:${WIN32}>>:src/os-posix.cpp>
 )
 set_target_properties(scuff-scan PROPERTIES CXX_STANDARD 23)
 set_target_properties(scuff-scan PROPERTIES EXPORT_NAME scan)

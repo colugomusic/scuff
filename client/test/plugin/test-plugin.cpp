@@ -48,9 +48,7 @@
 
 #include <algorithm>
 #include <utility>
-#if !defined(_WIN32)
-#include <unistd.h>
-#endif
+#include "test-plugin-os.hpp"
 #include <atomic>
 #include <iterator>
 #include <chrono>
@@ -91,6 +89,9 @@ const char* const FEATURES[] = {CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, CLAP_PLUGIN_FE
 const clap_plugin_descriptor_t DESC_GAIN  = {CLAP_VERSION_INIT, "scuff.test.gain",  "Scuff Test Gain",  "scuff", "", "", "", "1.0.0", "Test plugin", FEATURES};
 const clap_plugin_descriptor_t DESC_STALL = {CLAP_VERSION_INIT, "scuff.test.stall", "Scuff Test Stall", "scuff", "", "", "", "1.0.0", "Test plugin", FEATURES};
 const clap_plugin_descriptor_t DESC_SLEEPY = {CLAP_VERSION_INIT, "scuff.test.sleepy", "Scuff Test Sleepy", "scuff", "", "", "", "1.0.0", "Test plugin", FEATURES};
+// An instrument: it has audio outputs but no audio inputs. Every output channel is the gain.
+const char* const SYNTH_FEATURES[] = {CLAP_PLUGIN_FEATURE_INSTRUMENT, CLAP_PLUGIN_FEATURE_STEREO, nullptr};
+const clap_plugin_descriptor_t DESC_SYNTH = {CLAP_VERSION_INIT, "scuff.test.synth", "Scuff Test Synth", "scuff", "", "", "", "1.0.0", "Test plugin", SYNTH_FEATURES};
 
 struct test_plugin {
 	clap_plugin_t plugin;
@@ -99,6 +100,8 @@ struct test_plugin {
 	const clap_host_track_info_t* host_track_info = nullptr;
 	const clap_host_audio_ports_t* host_audio_ports = nullptr;
 	const clap_host_params_t* host_params         = nullptr;
+	const clap_host_timer_support_t* host_timer_support = nullptr;
+	bool timer_reported = false;
 	std::atomic_uint32_t ports        = 1;
 	std::atomic_uint32_t channels     = 2;
 	std::atomic_uint32_t extra_params = 0;
@@ -117,6 +120,7 @@ struct test_plugin {
 	std::vector<std::byte> blob;
 	bool can_stall = false;
 	bool sleepy    = false;
+	bool synth     = false;
 	// The thread the plugin was created on, which is the main thread.
 	std::thread::id main_thread = std::this_thread::get_id();
 	std::atomic_bool active     = false;
@@ -232,10 +236,10 @@ auto handle_events(test_plugin* t, const clap_input_events_t* events, const clap
 }
 
 // Audio ports
-auto ports_count(const clap_plugin_t* p, bool) -> uint32_t { return self(p)->ports; }
+auto ports_count(const clap_plugin_t* p, bool is_input) -> uint32_t { return is_input && self(p)->synth ? 0 : self(p)->ports.load(); }
 auto ports_get(const clap_plugin_t* p, uint32_t index, bool is_input, clap_audio_port_info_t* info) -> bool {
 	const auto t = self(p);
-	if (index >= t->ports) { return false; }
+	if (index >= ports_count(p, is_input)) { return false; }
 	const auto channels = t->channels.load();
 	info->id            = index;
 	std::snprintf(info->name, sizeof(info->name), "%s %u", is_input ? "in" : "out", index);
@@ -418,6 +422,13 @@ auto init(const clap_plugin_t* p) -> bool {
 	t->host_audio_ports = static_cast<const clap_host_audio_ports_t*>(t->host->get_extension(t->host, CLAP_EXT_AUDIO_PORTS));
 	t->host_params      = static_cast<const clap_host_params_t*>(t->host->get_extension(t->host, CLAP_EXT_PARAMS));
 	fetch_track_info(t);
+	if (std::getenv("SCUFF_TEST_PLUGIN_TIMER")) {
+		t->host_timer_support = static_cast<const clap_host_timer_support_t*>(t->host->get_extension(t->host, CLAP_EXT_TIMER_SUPPORT));
+		clap_id timer_id = CLAP_INVALID_ID;
+		if (!t->host_timer_support || !t->host_timer_support->register_timer(t->host, 10, &timer_id)) {
+			log(t, CLAP_LOG_ERROR, "couldn't register a timer");
+		}
+	}
 	if (std::getenv("SCUFF_TEST_PLUGIN_TALK_DURING_INIT")) {
 		log(t, CLAP_LOG_INFO, "init");
 		t->requested_callback_during_init = true;
@@ -468,6 +479,15 @@ auto process(const clap_plugin_t* p, const clap_process_t* proc) -> clap_process
 	if (t->can_stall && t->stall_ms > 0.0) {
 		std::this_thread::sleep_for(std::chrono::microseconds(int64_t(t->stall_ms * 1000.0)));
 	}
+	if (t->synth) {
+		for (uint32_t port = 0; port < proc->audio_outputs_count; port++) {
+			const auto& out = proc->audio_outputs[port];
+			for (uint32_t c = 0; c < out.channel_count; c++) {
+				std::fill(out.data32[c], out.data32[c] + proc->frames_count, float(t->gain));
+			}
+		}
+		return CLAP_PROCESS_CONTINUE;
+	}
 	// Every port is its input times the gain.
 	for (uint32_t port = 1; port < std::min(proc->audio_inputs_count, proc->audio_outputs_count); port++) {
 		const auto& in  = proc->audio_inputs[port];
@@ -489,7 +509,17 @@ auto process(const clap_plugin_t* p, const clap_process_t* proc) -> clap_process
 	}
 	return t->sleepy ? CLAP_PROCESS_SLEEP : CLAP_PROCESS_CONTINUE;
 }
+// Timer support. The first call is reported in the log, so that the tests can see that the host called it.
+auto timer_on_timer(const clap_plugin_t* p, clap_id) -> void {
+	const auto t = self(p);
+	if (!on_main_thread(t)) { violation(t); }
+	if (!std::exchange(t->timer_reported, true)) {
+		log(t, CLAP_LOG_INFO, "timer");
+	}
+}
+const clap_plugin_timer_support_t EXT_TIMER_SUPPORT = {timer_on_timer};
 auto get_extension(const clap_plugin_t*, const char* id) -> const void* {
+	if (!std::strcmp(id, CLAP_EXT_TIMER_SUPPORT)) { return &EXT_TIMER_SUPPORT; }
 	if (!std::strcmp(id, CLAP_EXT_AUDIO_PORTS)) { return &EXT_AUDIO_PORTS; }
 	if (!std::strcmp(id, CLAP_EXT_PARAMS))      { return &EXT_PARAMS; }
 	if (!std::strcmp(id, CLAP_EXT_STATE))       { return &EXT_STATE; }
@@ -509,7 +539,7 @@ auto on_main_thread_callback(const clap_plugin_t* p) -> void {
 }
 
 // Factory
-const clap_plugin_descriptor_t* const DESCRIPTORS[] = {&DESC_GAIN, &DESC_STALL, &DESC_SLEEPY};
+const clap_plugin_descriptor_t* const DESCRIPTORS[] = {&DESC_GAIN, &DESC_STALL, &DESC_SLEEPY, &DESC_SYNTH};
 auto factory_count(const clap_plugin_factory_t*) -> uint32_t { return uint32_t(std::size(DESCRIPTORS)); }
 auto factory_desc(const clap_plugin_factory_t*, uint32_t i) -> const clap_plugin_descriptor_t* { return i < std::size(DESCRIPTORS) ? DESCRIPTORS[i] : nullptr; }
 auto factory_create(const clap_plugin_factory_t*, const clap_host_t* host, const char* id) -> const clap_plugin_t* {
@@ -521,6 +551,7 @@ auto factory_create(const clap_plugin_factory_t*, const clap_host_t* host, const
 	t->host      = host;
 	t->can_stall = desc == &DESC_STALL;
 	t->sleepy    = desc == &DESC_SLEEPY;
+	t->synth     = desc == &DESC_SYNTH;
 	for (uint32_t i = 0; i < MAX_EXTRA_PARAMS; i++) { t->extra_values[i] = double(i); }
 	t->plugin    = {desc, t, init, destroy, activate, deactivate, start_processing, stop_processing, reset, process, get_extension, on_main_thread_callback};
 	return &t->plugin;
@@ -533,14 +564,9 @@ auto entry_init(const char*) -> bool {
 	if (std::getenv("SCUFF_TEST_PLUGIN_CRASH_ON_INIT")) {
 		std::abort();
 	}
-#if !defined(_WIN32)
 	if (std::getenv("SCUFF_TEST_PLUGIN_LINGERING_CHILD")) {
-		if (fork() == 0) {
-			sleep(20);
-			_exit(0);
-		}
+		plugin_os::start_lingering_child();
 	}
-#endif
 	return ++entry_inits == 1;
 }
 auto entry_deinit() -> void { --entry_inits; }

@@ -324,3 +324,63 @@ TEST_CASE("erasing a device frees the input it was connected to") {
 	REQUIRE_NOTHROW(scuff::connect(c.id(), 0, b.id(), 0));
 	CHECK(settles_at(&host, b.id(), 0.5f));
 }
+
+TEST_CASE("an instrument, which has no audio inputs, renders audio") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox, "scuff.test.synth")};
+	CHECK(scuff::has_instrument_features(scuff::get_plugin(dev.id())));
+	test::host host{rig.group.id()};
+	host.add_output_only(dev.id());
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	// The test synth's output is its gain.
+	REQUIRE(settles_at(&host, dev.id(), 1.0f));
+	set_gain(&host, dev.id(), 0.5);
+	CHECK(settles_at(&host, dev.id(), 0.5f));
+	CHECK(scuff::get_value(dev.id(), PARAM_VIOLATIONS) == 0.0);
+}
+
+TEST_CASE("a plugin can use timers (timer-support), which are called on the main thread") {
+	rig rig;
+	test::set_env("SCUFF_TEST_PLUGIN_TIMER", "1");
+	const auto sbox = rig.add_sandbox();
+	test::set_env("SCUFF_TEST_PLUGIN_TIMER", nullptr);
+	const auto dev = scuff::managed_device{make_device(sbox)};
+	reports r{sbox};
+	CHECK(test::wait_until([&] {
+		scuff::ui_update(rig.group.id(), r.ui);
+		return reports::has(r.info, "timer");
+	}));
+	CHECK(!reports::has(r.errors, "couldn't register a timer"));
+	CHECK(scuff::get_value(dev.id(), PARAM_VIOLATIONS) == 0.0);
+}
+
+TEST_CASE("there is no text for a parameter which doesn't exist") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	// It used to be the value, formatted as a number, as if the plugin had said so.
+	CHECK_THROWS(std::ignore = scuff::get_value_text(dev.id(), {9999}, 1.0));
+	CHECK(scuff::get_value_text(dev.id(), PARAM_STALL_MS, 5.0) == "5.000000");
+}
+
+TEST_CASE("the callback of an async function can be null") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	CHECK_NOTHROW(scuff::get_value_async(dev.id(), PARAM_GAIN, nullptr));
+	CHECK_NOTHROW(scuff::get_value_text_async(dev.id(), PARAM_GAIN, 1.0, nullptr));
+	CHECK_NOTHROW(scuff::save_async(dev.id(), nullptr));
+	CHECK_NOTHROW(scuff::save_async_direct(dev.id(), nullptr));
+	auto errors = std::vector<std::string>{};
+	auto ui     = test::make_group_ui();
+	ui.on_error = [&errors](std::string_view e) { errors.emplace_back(e); };
+	// The results come back (and are thrown away) without anything going wrong.
+	const auto start = test::clock::now();
+	while (test::clock::now() - start < std::chrono::milliseconds(500)) {
+		CHECK_NOTHROW(scuff::ui_update(rig.group.id(), ui));
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	CHECK(errors.empty());
+	CHECK(scuff::is_running(sbox));
+}

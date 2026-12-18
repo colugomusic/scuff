@@ -74,21 +74,57 @@ auto get_process_id() -> int {
 	return int(GetCurrentProcessId());
 }
 
+// Windows shared memory goes away with the last handle to it, so there's nothing to list (or clean up.)
+auto get_shared_memory_names() -> std::vector<std::string> {
+	return {};
+}
+
+auto set_env(const char* name, const char* value) -> void {
+	// An empty value removes the variable.
+	_putenv_s(name, value ? value : "");
+}
+
+auto get_parent_process_id() -> std::optional<int> {
+	const auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	if (snapshot == INVALID_HANDLE_VALUE) {
+		return std::nullopt;
+	}
+	const auto self = GetCurrentProcessId();
+	auto parent     = std::optional<int>{};
+	PROCESSENTRY32W entry{};
+	entry.dwSize = sizeof(entry);
+	for (auto ok = Process32FirstW(snapshot, &entry); ok; ok = Process32NextW(snapshot, &entry)) {
+		if (entry.th32ProcessID == self) {
+			parent = int(entry.th32ParentProcessID);
+			break;
+		}
+	}
+	CloseHandle(snapshot);
+	return parent;
+}
+
 auto get_clap_window_api() -> const char* {
 	return CLAP_WINDOW_API_WIN32;
 }
 
 auto get_env_search_paths(char path_delimiter) -> std::vector<std::filesystem::path> {
-	char* p = nullptr;
+	// The wide version, because the narrow one is in the ANSI code page, and a directory whose name isn't would be lost.
+	std::vector<std::filesystem::path> paths;
+	wchar_t* p = nullptr;
 	size_t len = 0;
-	if (_dupenv_s(&p, &len, "CLAP_PATH") == 0 && p != nullptr) {
-		auto paths = flux::from(std::string(p))
-			.split_string(path_delimiter)
-			.to<std::vector<std::filesystem::path>>();
+	if (_wdupenv_s(&p, &len, L"CLAP_PATH") == 0 && p != nullptr) {
+		try {
+			for (const auto entry : util::split_list(std::wstring_view{p}, static_cast<wchar_t>(path_delimiter))) {
+				paths.emplace_back(std::wstring{entry});
+			}
+		}
+		catch (...) {
+			free(p);
+			throw;
+		}
 		free(p);
-		return paths;
 	}
-	return {};
+	return paths;
 }
 
 auto get_system_search_paths() -> std::vector<std::filesystem::path> {
@@ -189,8 +225,9 @@ auto process_is_running(int pid) -> bool {
 	return running;
 }
 
-auto kill_processes_named(std::string_view name) -> void {
+auto kill_child_processes_named(std::string_view name) -> void {
 	const auto exe_name = std::wstring(name.begin(), name.end()) + L".exe";
+	const auto self     = GetCurrentProcessId();
 	const auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
 	if (snapshot == INVALID_HANDLE_VALUE) {
 		return;
@@ -198,7 +235,7 @@ auto kill_processes_named(std::string_view name) -> void {
 	PROCESSENTRY32W entry{};
 	entry.dwSize = sizeof(entry);
 	for (auto ok = Process32FirstW(snapshot, &entry); ok; ok = Process32NextW(snapshot, &entry)) {
-		if (_wcsicmp(entry.szExeFile, exe_name.c_str()) != 0) {
+		if (entry.th32ParentProcessID != self || _wcsicmp(entry.szExeFile, exe_name.c_str()) != 0) {
 			continue;
 		}
 		if (const auto process = OpenProcess(PROCESS_TERMINATE, FALSE, entry.th32ProcessID)) {
@@ -259,7 +296,8 @@ auto get_utf8_command_line() -> std::vector<std::string> {
 	return args;
 }
 
-auto set_realtime_priority(scuff::jthread* thread) -> bool {
+auto set_realtime_priority(scuff::jthread* thread, std::chrono::nanoseconds) -> bool {
+	// (Thread priorities have no use for the period.)
 	// Only the thread. Changing the priority class of the whole process (which is what SetPriorityClass does, and it
 	// wants a process handle, not a thread handle) would starve everything else on the machine.
 	const auto handle = thread->native_handle();

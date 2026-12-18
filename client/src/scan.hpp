@@ -553,17 +553,20 @@ auto report_exception(const std::vector<std::string>& args, const std::exception
 
 static
 auto respond_to_line(scan_::scanner* scanner, const scan_proc& proc, const std::string& line, respond_fn respond) -> void {
-	// Lines which don't start with the prefix weren't written by the scanner (a plugin printed them.) The scanner
-	// redirects the output of plugin calls, but it can't stop a plugin's own threads from printing.
+	// Lines without the prefix weren't written by the scanner (a plugin printed them.) The scanner redirects the output
+	// of plugin calls, but it can't stop a plugin's own threads from printing. The scanner starts each of its lines on
+	// a new line, but a plugin which writes to the stream without going through stdio could still get something in
+	// just before one, so the prefix is looked for anywhere in the line.
 	const auto prefix = std::string_view{SCAN_OUTPUT_PREFIX};
 	auto text = std::string_view{line};
 	if (text.ends_with('\r')) {
 		text.remove_suffix(1);
 	}
-	if (!text.starts_with(prefix)) {
+	const auto pos = text.find(prefix);
+	if (pos == std::string_view::npos) {
 		return;
 	}
-	text.remove_prefix(prefix.size());
+	text.remove_prefix(pos + prefix.size());
 	// nlohmann::json throws (rather than anything worse) for a missing key when it's asked for with at().
 	try                               { respond(scanner, nlohmann::json::parse(text)); }
 	catch (const std::exception& err) { report_exception(proc.args, err); }

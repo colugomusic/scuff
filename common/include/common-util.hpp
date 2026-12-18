@@ -36,5 +36,24 @@ auto has_extension_case_insensitive(const std::filesystem::path& path, std::stri
 	return to_upper(path_to_utf8(path.extension())) == to_upper(ext);
 }
 
+// Splits a list (e.g. of paths, like the CLAP_PATH environment variable) at each delimiter. Empty entries ("a;;b", or
+// a delimiter at the end) are left out. An empty path would otherwise mean the current directory.
+template <typename Char> [[nodiscard]] static
+auto split_list(std::basic_string_view<Char> list, Char delimiter) -> std::vector<std::basic_string_view<Char>> {
+	std::vector<std::basic_string_view<Char>> out;
+	while (!list.empty()) {
+		const auto pos   = list.find(delimiter);
+		const auto entry = list.substr(0, pos);
+		if (!entry.empty()) {
+			out.push_back(entry);
+		}
+		if (pos == std::basic_string_view<Char>::npos) {
+			break;
+		}
+		list.remove_prefix(pos + 1);
+	}
+	return out;
+}
+
 } // util
 } // scuff

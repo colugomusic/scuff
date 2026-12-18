@@ -43,9 +43,19 @@ struct sender {
 			// The message is serialized straight into the send buffer, after room for its size, which is filled in
 			// once it's known. (The same bytes as serializing it on its own and then serializing those bytes, without
 			// a temporary buffer for every message. The send buffer keeps its capacity from one message to the next.)
-			buffer_.resize(sizeof(size_t));
-			serialize(local_queue->front(), &buffer_);
+			// It's taken off the queue first, so that if it can't be serialized (e.g. bad_alloc), it is the only
+			// thing that's lost. Otherwise it would stay at the front, and fail again every time, for ever.
+			const auto msg = std::move(local_queue->front());
 			local_queue->pop_front();
+			buffer_.resize(sizeof(size_t));
+			try {
+				serialize(msg, &buffer_);
+			}
+			catch (const std::exception& err) {
+				errors_.push_back(std::format("A message couldn't be serialized, so it wasn't sent: {}", err.what()));
+				buffer_.clear();
+				continue;
+			}
 			const size_t msg_size = buffer_.size() - sizeof(size_t);
 			if (msg_size == 0 || msg_size > MAX_MSG_SIZE) {
 				// The receiver would take this to mean that the stream is corrupt, and it could never find the start of
@@ -59,7 +69,7 @@ struct sender {
 			bytes_remaining_ = buffer_.size();
 		}
 	}
-	// Messages which were too big to send, since the last call. They were dropped.
+	// Messages which were too big to send, or couldn't be serialized, since the last call. They were dropped.
 	[[nodiscard]]
 	auto take_errors() -> std::vector<std::string> {
 		return std::exchange(errors_, {});
