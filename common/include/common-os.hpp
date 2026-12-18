@@ -11,6 +11,10 @@
 namespace scuff::os {
 
 [[nodiscard]] auto could_be_a_vst2_file(const std::filesystem::path& path) -> bool;
+// For the helper processes (the sandbox and the scanner), which load plugins that might crash. A crash there is
+// expected, and is reported to the client, so it mustn't also put up a message box which waits for someone to click
+// it (which the Windows debug CRT does when abort() is called, or an assertion fails.)
+auto disable_crash_dialogs() -> void;
 [[nodiscard]] auto get_clap_window_api() -> const char*;
 [[nodiscard]] auto get_env_search_paths(char path_delimiter) -> std::vector<std::filesystem::path>;
 [[nodiscard]] auto get_process_id() -> int;

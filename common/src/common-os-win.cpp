@@ -3,7 +3,9 @@
 #include "common-os-dso.hpp"
 #include "common-util.hpp"
 #include <flux.hpp>
+#include <crtdbg.h>
 #include <io.h>
+#include <stdlib.h>
 #include <optional>
 #include <Windows.h>
 #include <Psapi.h>
@@ -44,6 +46,22 @@ auto get_known_folder(KNOWNFOLDERID id) -> std::optional<std::filesystem::path> 
 
 auto could_be_a_vst2_file(const std::filesystem::path& path) -> bool {
 	return path.extension() == ".dll";
+}
+
+auto disable_crash_dialogs() -> void {
+	// The system's own dialogs: Windows Error Reporting when the process crashes, and the ones which say that a DLL
+	// couldn't be loaded. This is inherited by any child processes.
+	SetErrorMode(SetErrorMode(0) | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+	// The CRT's: abort() doesn't show "abort() has been called", or hand the crash over to Windows Error Reporting.
+	_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+	// And in debug builds, failed assertions and other CRT reports go to stderr instead of a message box.
+	// (These do nothing in release builds.)
+	_CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);
+	_CrtSetReportFile(_CRT_WARN, _CRTDBG_FILE_STDERR);
+	_CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+	_CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+	_CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+	_CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
 }
 
 auto get_process_id() -> int {

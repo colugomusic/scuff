@@ -232,6 +232,7 @@ auto make_window_icon() -> sbox::icon {
 }
 
 auto go(int argc, char** argv) -> int {
+	scuff::os::disable_crash_dialogs();
 	const auto pid = scuff::os::get_process_id();
 	sbox::app app;
 	app_ = &app;

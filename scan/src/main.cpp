@@ -336,6 +336,7 @@ auto scan_system_for_plugfiles(const options& opts) -> int {
 }
 
 auto main(int argc, const char* argv[]) -> int {
+	scuff::os::disable_crash_dialogs();
 	auto options = scanner::parse_options(argc, argv);
 	if (!options.file_to_scan.empty()) { return scanner::scan_plugfile_full(options); }
 	else                               { return scanner::scan_system_for_plugfiles(options); }

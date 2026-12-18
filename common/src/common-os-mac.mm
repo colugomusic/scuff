@@ -46,6 +46,10 @@ auto could_be_a_vst2_file(const std::filesystem::path& path) -> bool {
 	return path.extension() == ".dylib";
 }
 
+auto disable_crash_dialogs() -> void {
+	// There aren't any.
+}
+
 auto get_process_id() -> int {
 	return getpid();
 }
