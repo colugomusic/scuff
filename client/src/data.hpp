@@ -15,13 +15,11 @@
 #include <boost/asio.hpp>
 #include <ez.hpp>
 #include <readerwriterqueue.h>
-#pragma warning(push, 0)
 #include <immer/box.hpp>
 #include <immer/map.hpp>
 #include <immer/set.hpp>
 #include <immer/table.hpp>
 #include <immer/vector.hpp>
-#pragma warning(pop)
 
 namespace basio = boost::asio;
 
@@ -273,6 +271,25 @@ struct connection {
 	size_t in_port;
 };
 
+} // scuff
+
+namespace std {
+
+template <> struct hash<scuff::connection> {
+	[[nodiscard]] auto operator()(const scuff::connection& conn) const -> size_t {
+		size_t seed = 0;
+		boost::hash_combine(seed, conn.out_dev_id.value);
+		boost::hash_combine(seed, conn.in_dev_id.value);
+		boost::hash_combine(seed, conn.out_port);
+		boost::hash_combine(seed, conn.in_port);
+		return seed;
+	}
+};
+
+} // std
+
+namespace scuff {
+
 struct sandbox {
 	id::sandbox id;
 	id::group group;
@@ -435,18 +452,3 @@ auto set_error(model&& m, id::device id, std::string_view error) -> model {
 }
 
 } // scuff
-
-namespace std {
-
-template <> struct hash<scuff::connection> {
-	[[nodiscard]] auto operator()(const scuff::connection& conn) const -> size_t {
-		size_t seed = 0;
-		boost::hash_combine(seed, conn.out_dev_id.value);
-		boost::hash_combine(seed, conn.in_dev_id.value);
-		boost::hash_combine(seed, conn.out_port);
-		boost::hash_combine(seed, conn.in_port);
-		return seed;
-	}
-};
-
-} // std
