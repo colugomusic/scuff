@@ -2,6 +2,7 @@
 
 #include "clap.hpp"
 #include "device.hpp"
+#include "vst3-module.hpp"
 #include <variant>
 #include <format>
 #include <array>

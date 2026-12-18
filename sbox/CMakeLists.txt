@@ -8,6 +8,7 @@ find_package(ez REQUIRED CONFIG)
 find_package(fulog REQUIRED CONFIG)
 find_package(readerwriterqueue REQUIRED CONFIG)
 find_package(tga REQUIRED CONFIG)
+find_package(vst3sdk 3.8 REQUIRED CONFIG)
 add_subdirectory_if_target_doesnt_already_exist(common scuff::common::sources)
 add_executable(scuff-sbox WIN32 ${scuff-sbox-src})
 add_executable(scuff::sbox ALIAS scuff-sbox)
@@ -26,6 +27,7 @@ target_sources(scuff-sbox PRIVATE
 	src/op.hpp
 	src/options.hpp
 	src/os.hpp
+	src/vst3-module.hpp
 	$<$<BOOL:${APPLE}>:src/os-mac.mm>
 	$<$<BOOL:${LINUX}>:src/os-lin.cpp>
 	$<$<NOT:$<BOOL:${WIN32}>>:src/os-posix.hpp>
@@ -49,6 +51,7 @@ target_link_libraries(scuff-sbox PRIVATE
 	scuff::common::sources
 	scuff::sbox::rc
 	tga::tga-lib
+	vst3sdk::sdk_hosting
 )
 target_compile_options(scuff-sbox PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W3 /WX /bigobj>)
 set_target_properties(scuff-sbox-resources PROPERTIES CXX_STANDARD 23)

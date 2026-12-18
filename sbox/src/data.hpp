@@ -18,6 +18,7 @@
 #include <cs_plain_guarded.h>
 #include <edwin.hpp>
 #include <ez.hpp>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <thread>
@@ -26,6 +27,8 @@
 #include <immer/flex_vector.hpp>
 #include <immer/map.hpp>
 #include <immer/table.hpp>
+
+namespace VST3::Hosting { class Module; }
 
 namespace scuff::sbox {
 
@@ -119,6 +122,12 @@ struct icon {
 	edwin::size size;
 };
 
+// A loaded VST3 module, and how many devices are using it (see vst3-module.hpp.)
+struct vst3_module_ref {
+	std::shared_ptr<VST3::Hosting::Module> module;
+	int refs = 0;
+};
+
 struct app {
 	sbox::options                     options;
 	sbox::mode                        mode;
@@ -151,6 +160,8 @@ struct app {
 	// How many devices are using each CLAP entry. clap_plugin_entry.init is called when the first device
 	// of a plugin file is created and deinit when the last one is destroyed. Main thread only.
 	std::map<const clap_plugin_entry_t*, int> clap_entry_refs;
+	// The VST3 modules which are loaded, by path, and how many devices are using each (see vst3-module.hpp.) Main thread only.
+	std::map<std::filesystem::path, vst3_module_ref> vst3_modules;
 	// Windows which were closed by the user, which edwin doesn't destroy itself on every platform. They are
 	// destroyed on the next frame, not in the middle of the platform's handling of the close.
 	std::vector<edwin::window*>       windows_to_destroy;
