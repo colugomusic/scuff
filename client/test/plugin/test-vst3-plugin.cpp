@@ -42,6 +42,12 @@
 //  15 editor_width   discrete 0..4000, default 300: the editor's width. Setting it while the editor is open makes the
 //                    editor ask the host for that width (IPlugFrame::resizeView.) Its value is the width the host
 //                    last gave the editor (IPlugView::onSize.)
+//  16 tempo          read-only, 0..1000: the tempo in the ProcessContext of the last process() call (0 if it said there
+//                    was none.)
+//  17 beats          read-only, 0..1e6: the musical position (projectTimeMusic) in the last ProcessContext, in quarter
+//                    notes (0 if there was none.)
+//  18 transport      read-only, discrete 0..7: what the last ProcessContext said about the transport: 1 playing,
+//                    2 recording, 4 looping (cycle active), added together.
 // The read-only values come from the processor while the plug-in is running. The controller reports them in
 // getParamNormalized, as plain value / max (violations and instances / 1e9, voices / 64.)
 //
@@ -140,7 +146,8 @@ enum param_id : ParamID {
 	param_gain = 0, param_stall_ms = 1, param_violations = 2, param_track = 3, param_ports = 4, param_channels = 5,
 	param_extra_params = 6, param_instances = 7, param_note_inputs = 8, param_voices = 9, param_connected = 10,
 	param_ui_value = 11, param_editor = 12, param_editor_ticks = 13, param_editor_reads = 14, param_editor_width = 15,
-	param_count = 16,
+	param_tempo = 16, param_beats = 17, param_transport = 18,
+	param_count = 19,
 };
 constexpr ParamID EXTRA_PARAM_ID      = 100;
 constexpr uint32 MAX_EXTRA_PARAMS     = 64;
@@ -153,6 +160,8 @@ constexpr double MAX_SENSIBLE_STALL_MS = 50000.0;
 constexpr double MAX_EXTRA_VALUE      = 1000.0;
 constexpr int32  MAX_EDITOR_SIZE      = 4000;
 constexpr int32  MIN_EDITOR_SIZE      = 100;
+constexpr double MAX_TEMPO            = 1000.0;
+constexpr double MAX_BEATS            = 1e6;
 
 struct param_range { double min; double max; int32 step_count; };
 
@@ -174,6 +183,9 @@ auto range_of(ParamID id) -> param_range {
 		case param_editor_ticks: return {0.0, MAX_COUNT, 0};
 		case param_editor_reads: return {0.0, MAX_COUNT, 0};
 		case param_editor_width: return {0.0, double(MAX_EDITOR_SIZE), MAX_EDITOR_SIZE};
+		case param_tempo:        return {0.0, MAX_TEMPO, 0};
+		case param_beats:        return {0.0, MAX_BEATS, 0};
+		case param_transport:    return {0.0, 7.0, 7};
 		default:                 return {0.0, MAX_EXTRA_VALUE, 0};
 	}
 }
@@ -205,6 +217,10 @@ std::atomic_int live_instances = 0;
 struct shared_block {
 	std::atomic_int violations = 0;
 	std::atomic_uint32_t voices = 0;
+	// What the last ProcessContext said (see the tempo, beats and transport parameters.)
+	std::atomic<double> tempo = 0.0;
+	std::atomic<double> beats = 0.0;
+	std::atomic_int transport = 0;
 };
 
 std::mutex shared_blocks_mutex;
@@ -421,6 +437,7 @@ public:
 		std::memset(sysex_out_, 0xEE, sizeof(sysex_out_));
 		handle_param_changes(data);
 		handle_events(data);
+		handle_context(data);
 		if (kind_ == kind::stall && stall_ms_ > 0.0) {
 			std::this_thread::sleep_for(std::chrono::microseconds(int64(stall_ms_ * 1000.0)));
 		}
@@ -528,6 +545,23 @@ private:
 				}
 			}
 		}
+	}
+
+	auto handle_context(ProcessData& data) -> void {
+		if (!shared_) { return; }
+		const auto c = data.processContext;
+		if (!c) {
+			shared_->tempo = 0.0;
+			shared_->beats = 0.0;
+			shared_->transport = 0;
+			return;
+		}
+		shared_->tempo = (c->state & ProcessContext::kTempoValid) ? c->tempo : 0.0;
+		shared_->beats = (c->state & ProcessContext::kProjectTimeMusicValid) ? c->projectTimeMusic : 0.0;
+		shared_->transport =
+			((c->state & ProcessContext::kPlaying)     ? 1 : 0) |
+			((c->state & ProcessContext::kRecording)   ? 2 : 0) |
+			((c->state & ProcessContext::kCycleActive) ? 4 : 0);
 	}
 
 	auto start_note(int32 note_id, int16 channel, int16 pitch, float velocity) -> void {
@@ -718,6 +752,9 @@ public:
 		add_param(param_editor_ticks, "editor_ticks", 0.0, ParameterInfo::kIsReadOnly);
 		add_param(param_editor_reads, "editor_reads", 0.0, ParameterInfo::kIsReadOnly);
 		add_param(param_editor_width, "editor_width", 300.0, ParameterInfo::kCanAutomate);
+		add_param(param_tempo,        "tempo",        0.0, ParameterInfo::kIsReadOnly);
+		add_param(param_beats,        "beats",        0.0, ParameterInfo::kIsReadOnly);
+		add_param(param_transport,    "transport",    0.0, ParameterInfo::kIsReadOnly);
 		return kResultOk;
 	}
 	tresult PLUGIN_API terminate() override {
@@ -780,6 +817,9 @@ public:
 			case param_editor_ticks: return to_normalized(id, double(editor_.ticks));
 			case param_editor_reads: return to_normalized(id, double(editor_.reads));
 			case param_editor_width: return to_normalized(id, double(editor_.width));
+			case param_tempo:        return to_normalized(id, shared_ ? shared_->tempo.load() : 0.0);
+			case param_beats:        return to_normalized(id, shared_ ? shared_->beats.load() : 0.0);
+			case param_transport:    return to_normalized(id, shared_ ? double(shared_->transport.load()) : 0.0);
 			default:               return EditController::getParamNormalized(id);
 		}
 	}
@@ -899,8 +939,8 @@ private:
 		for (const auto& [id, value] : values) {
 			if (id >= EXTRA_PARAM_ID) { continue; }
 			const auto r = range_of(id);
-			const auto flags = id == param_violations || id == param_track || id == param_instances || id == param_voices || id == param_connected || id == param_editor || id == param_editor_ticks || id == param_editor_reads ? ParameterInfo::kIsReadOnly : ParameterInfo::kCanAutomate;
-			static constexpr std::array<const char*, param_count> names{"gain", "stall_ms", "violations", "track", "ports", "channels", "extra_params", "instances", "note_inputs", "voices", "connected", "ui_value", "editor", "editor_ticks", "editor_reads", "editor_width"};
+			const auto flags = id == param_violations || id == param_track || id == param_instances || id == param_voices || id == param_connected || id == param_editor || id == param_editor_ticks || id == param_editor_reads || id == param_tempo || id == param_beats || id == param_transport ? ParameterInfo::kIsReadOnly : ParameterInfo::kCanAutomate;
+			static constexpr std::array<const char*, param_count> names{"gain", "stall_ms", "violations", "track", "ports", "channels", "extra_params", "instances", "note_inputs", "voices", "connected", "ui_value", "editor", "editor_ticks", "editor_reads", "editor_width", "tempo", "beats", "transport"};
 			parameters.addParameter(new RangeParameter(u16(names[id]).c_str(), id, nullptr, r.min, r.max, r.min, r.step_count, flags))->setNormalized(value);
 		}
 		for (uint32 i = 0; i < count; i++) {

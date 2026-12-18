@@ -109,8 +109,12 @@ enum transport_flags {
 	transport_flags_is_within_pre_roll   = 1 << 7,
 };
 
+// Times are fixed point, the way CLAP has them: a beattime is a number of beats (quarter notes) times BEATTIME_FACTOR, and
+// a sectime is a number of seconds times SECTIME_FACTOR.
 using beattime = int64_t;
 using sectime  = int64_t;
+static constexpr int64_t BEATTIME_FACTOR = int64_t{1} << 31;
+static constexpr int64_t SECTIME_FACTOR  = int64_t{1} << 31;
 
 struct transport {
 	events::header header;

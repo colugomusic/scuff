@@ -22,7 +22,10 @@
 // The editor (IPlugView) goes in a window which the host makes (see gui.hpp.) On Linux the host gives it a run loop
 // (IRunLoop, on the frame), whose timers and file descriptors are run by the main loop (see os-lin.cpp.)
 //
-// Not done yet: content scaling (IPlugViewContentScaleSupport), track info (IInfoListener), and transport.
+// Track info: the controller is told its track's name and colour (IInfoListener.) Transport: the client's transport
+// events become the ProcessContext which the plugin is given each cycle (see make_process_context.)
+//
+// Not done yet: content scaling (IPlugViewContentScaleSupport.)
 
 #include "common-messages.hpp"
 #include "common-shm.hpp"
@@ -37,6 +40,7 @@
 #include <pluginterfaces/base/funknownimpl.h>
 #include <pluginterfaces/base/ibstream.h>
 #include <pluginterfaces/gui/iplugview.h>
+#include <pluginterfaces/vst/ivstchannelcontextinfo.h>
 #include <pluginterfaces/vst/ivstnoteexpression.h>
 #include <public.sdk/source/common/memorystream.h>
 #include <public.sdk/source/vst/hosting/hostclasses.h>
@@ -788,8 +792,15 @@ auto prepare_inputs(ez::audio_t, const sbox::device& dev, const vst3::device& vs
 			dev.service->dirty_marker++;
 			continue;
 		}
+		if (const auto t = std::get_if<scuff::events::transport>(&event)) {
+			// A VST3 plugin is told about the transport once a cycle (ProcessContext), not at a time within it, so the
+			// last one of the cycle is the one it gets.
+			audio->transport     = *t;
+			audio->transport_age = 0;
+			continue;
+		}
 		if (!note_routing::is_note_event(event)) {
-			continue; // (Parameter modulation and gestures have no VST3 equivalent. Transport isn't done yet.)
+			continue; // (Parameter modulation and gestures have no VST3 equivalent.)
 		}
 		// A note or MIDI event goes to one of the plugin's event buses (or is dropped if it doesn't have that one.)
 		const auto routed = note_routing::route({ports.data(), ports.size()}, event);
@@ -923,6 +934,65 @@ auto from_vst3(const sv::Event& e) -> std::optional<scuff::event> {
 	}
 }
 
+// Transport /////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+static
+// The ProcessContext for this cycle, which is how a VST3 plugin is told about the transport: what the last transport
+// event the client sent said. While it's playing, the positions move on by the samples processed since that event, so
+// that a plugin's tempo-synced things keep going even if the client doesn't send one every cycle. (They don't wrap
+// around a loop, though: a client which loops has to say so.) Before the client has sent one, the transport is stopped
+// at the start.
+auto make_process_context(ez::audio_t, device_service_audio* audio) -> void {
+	auto& c  = audio->context;
+	const auto sr = c.sampleRate;
+	c.state                = sv::ProcessContext::kContTimeValid;
+	c.continousTimeSamples = audio->continuous_time;
+	c.projectTimeSamples   = 0;
+	if (!audio->transport) {
+		return;
+	}
+	using namespace scuff::events;
+	const auto& t        = *audio->transport;
+	const auto playing   = (t.flags & transport_flags_is_playing) != 0;
+	const auto has_tempo = (t.flags & transport_flags_has_tempo) != 0 && std::isfinite(t.tempo) && t.tempo > 0.0;
+	const auto elapsed   = playing && sr > 0.0 ? double(audio->transport_age) / sr : 0.0; // Seconds.
+	const auto beats     = [](beattime b) { return double(b) / double(BEATTIME_FACTOR); };
+	if (playing)                                       { c.state |= sv::ProcessContext::kPlaying; }
+	if (t.flags & transport_flags_is_recording)        { c.state |= sv::ProcessContext::kRecording; }
+	if (t.flags & transport_flags_is_loop_active)      { c.state |= sv::ProcessContext::kCycleActive; }
+	if (has_tempo) {
+		c.state |= sv::ProcessContext::kTempoValid;
+		c.tempo  = t.tempo;
+	}
+	if ((t.flags & transport_flags_has_time_signature) && t.tsig_num > 0 && t.tsig_denom > 0) {
+		c.state             |= sv::ProcessContext::kTimeSigValid;
+		c.timeSigNumerator   = t.tsig_num;
+		c.timeSigDenominator = t.tsig_denom;
+	}
+	if (t.flags & transport_flags_has_beats_timeline) {
+		c.state            |= sv::ProcessContext::kProjectTimeMusicValid | sv::ProcessContext::kBarPositionValid;
+		c.projectTimeMusic  = beats(t.song_pos_beats) + (has_tempo ? elapsed * t.tempo / 60.0 : 0.0);
+		c.barPositionMusic  = beats(t.bar_start);
+		if (t.flags & transport_flags_is_loop_active) {
+			c.state          |= sv::ProcessContext::kCycleValid;
+			c.cycleStartMusic = beats(t.loop_start_beats);
+			c.cycleEndMusic   = beats(t.loop_end_beats);
+		}
+	}
+	// The position in samples is always given (VST3 has no flag for it), from the seconds timeline, or else from the
+	// beats timeline and the tempo, or else it's where the transport started playing from.
+	auto seconds = elapsed;
+	if (t.flags & transport_flags_has_seconds_timeline) {
+		seconds += double(t.song_pos_seconds) / double(SECTIME_FACTOR);
+	}
+	else if ((t.flags & transport_flags_has_beats_timeline) && has_tempo) {
+		seconds += beats(t.song_pos_beats) * 60.0 / t.tempo;
+	}
+	if (std::isfinite(seconds)) {
+		c.projectTimeSamples = Steinberg::Vst::TSamples(std::llround(seconds * sr));
+	}
+}
+
 static
 // The plugin's output events go to the client, through the shared memory.
 auto take_output_events(ez::audio_t, const sbox::device& dev, device_service_audio* audio) -> void {
@@ -995,6 +1065,7 @@ auto process(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void
 	const auto audio  = vst3_dev.service.audio.get();
 	const auto config = shm::get_config(dev.service->shm);
 	prepare_inputs(ez::audio, dev, vst3_dev, audio);
+	make_process_context(ez::audio, audio);
 	audio->output_events.clear();
 	copy_wide_inputs(ez::audio, config, audio->input_channels);
 	const auto result = data.processor->process(audio->process);
@@ -1005,8 +1076,8 @@ auto process(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void
 	}
 	take_output_params(ez::audio, dev, vst3_dev, audio);
 	take_output_events(ez::audio, dev, audio);
-	audio->context.projectTimeSamples    += audio->process.numSamples;
-	audio->context.continousTimeSamples  += audio->process.numSamples;
+	audio->transport_age   += audio->process.numSamples;
+	audio->continuous_time += audio->process.numSamples;
 }
 
 static
@@ -1067,6 +1138,7 @@ auto activate(ez::main_t, sbox::app* app, id::device dev_id, double sr, scuff::r
 	audio.process.processMode = setup.processMode;
 	audio.context             = {};
 	audio.context.sampleRate  = sr;
+	audio.continuous_time     = 0;
 	// A plugin which is activated again starts with no notes.
 	audio.active_notes.clear();
 	if (data.component->setActive(true) != Steinberg::kResultOk) {
@@ -1411,6 +1483,34 @@ auto destroy(ez::main_t, sbox::app* app, const vst3::device& vst3_dev) -> void {
 	release_module(ez::main, app, data.module_path);
 }
 
+// Track info ///////////////////////////////////////////////////////////////////////////////////////////////////////
+
+static
+// Tells the controller its track's name and colour, if it wants to know (IInfoListener.)
+auto track_info_changed(ez::main_t, sbox::app* app, id::device dev_id) -> void {
+	const auto m        = app->model.read(ez::main);
+	const auto dev      = m.devices.find(dev_id);
+	const auto vst3_dev = m.vst3_devices.find(dev_id);
+	if (!dev || !vst3_dev) {
+		return;
+	}
+	const auto listener = Steinberg::U::cast<sv::ChannelContext::IInfoListener>(vst3_dev->service.data->controller);
+	if (!listener) {
+		return;
+	}
+	const auto list = sv::HostAttributeList::make();
+	const auto name = sv::StringConvert::convert(*dev->track_name);
+	list->setString(sv::ChannelContext::kChannelNameKey, reinterpret_cast<const Steinberg::Vst::TChar*>(name.c_str()));
+	list->setInt(sv::ChannelContext::kChannelNameLengthKey, Steinberg::int64(name.size()));
+	if (dev->track_color) {
+		const auto& c = *dev->track_color;
+		// ARGB (see ChannelContext::GetRed and the rest.)
+		const auto spec = sv::ChannelContext::ColorSpec((uint32_t(c.a) << 24) | (uint32_t(c.r) << 16) | (uint32_t(c.g) << 8) | uint32_t(c.b));
+		list->setInt(sv::ChannelContext::kChannelColorKey, Steinberg::int64(spec));
+	}
+	listener->setChannelContextInfos(list);
+}
+
 [[nodiscard]] static
 auto equals_case_insensitive(std::string_view a, std::string_view b) -> bool {
 	return std::ranges::equal(a, b, [](char x, char y) { return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y)); });
@@ -1539,6 +1639,9 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::fil
 	if (app->mode == sbox::mode::sandbox) {
 		dev.service->shm.seg.remove_when_done = false;
 	}
+	// A VST3 plugin doesn't ask about its track: it's told, and the client only says something when there's a change,
+	// so it's told what there is now (nothing, usually.)
+	track_info_changed(ez::main, app, dev_id);
 }
 
 // The editor ////////////////////////////////////////////////////////////////////////////////////////////////////

@@ -510,6 +510,7 @@ auto track_info_changed(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 	}
 	switch (dev->type) {
 		case plugin_type::clap: { clap::track_info_changed(ez::main, app, dev_id); break; }
+		case plugin_type::vst3: { vst3::track_info_changed(ez::main, app, dev_id); break; }
 		default:                { break; }
 	}
 }

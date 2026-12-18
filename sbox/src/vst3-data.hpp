@@ -133,6 +133,12 @@ struct device_service_audio {
 	boost::container::static_vector<active_note, MAX_ACTIVE_NOTES> active_notes;
 	// The note IDs which the host gives the notes which come without one. (Out of the way of the ones the client gives.)
 	int32_t next_note_id = 0x40000000;
+	// The last transport event the client sent, and how many samples have been processed since the start of the cycle
+	// it came in (see make_process_context.)
+	std::optional<scuff::events::transport> transport;
+	int64_t transport_age = 0;
+	// The samples processed since the device was activated (ProcessContext::continousTimeSamples.)
+	int64_t continuous_time = 0;
 };
 
 struct device_service_data {
