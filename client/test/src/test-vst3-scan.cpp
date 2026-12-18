@@ -95,6 +95,7 @@ TEST_CASE("vst3 scan: the test plugins are found, with what the scanner found ou
 	CHECK(scuff::get_subcategory(synth) == "Synth");
 	CHECK(scuff::has_instrument_features(synth));
 	CHECK_FALSE(scuff::has_rack_features(synth));
+	CHECK(scuff::has_gui(synth));
 	// The CLAP test plugin is still found alongside them.
 	CHECK(bool(scuff::find(scuff::ext::id::plugin{test::GAIN_PLUGIN})));
 }

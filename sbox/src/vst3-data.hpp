@@ -8,6 +8,7 @@
 #include "common-types.hpp"
 #include "device-data.hpp"
 #include <pluginterfaces/base/funknown.h>
+#include <pluginterfaces/gui/iplugview.h>
 #include <pluginterfaces/vst/ivstaudioprocessor.h>
 #include <pluginterfaces/vst/ivstcomponent.h>
 #include <pluginterfaces/vst/ivsteditcontroller.h>
@@ -102,6 +103,7 @@ struct device_service_data;
 // What the plugin's controller calls to tell the host things (IComponentHandler), one per device. Its calls come on
 // the main thread (the VST3 "UI thread".)
 class component_handler;
+class plug_frame;
 
 // The plugin's buffers and the ProcessData which points at them. Made on the main thread while the device is inactive,
 // then used only by the audio thread, which changes what's in them on every cycle.
@@ -155,6 +157,9 @@ struct device_service_data {
 	Steinberg::IPtr<Steinberg::Vst::IConnectionPoint> controller_cp;
 	Steinberg::IPtr<Steinberg::FUnknown> host_context;
 	Steinberg::IPtr<component_handler> handler;
+	// The plugin's editor, while it's open, and the frame it's in (the host's side of it.) Main thread only.
+	Steinberg::IPtr<Steinberg::IPlugView> view;
+	Steinberg::IPtr<plug_frame> frame;
 	bool component_initialized  = false;
 	bool controller_initialized = false;
 	bool separate_controller    = false; // The controller is an object of its own, not the component.

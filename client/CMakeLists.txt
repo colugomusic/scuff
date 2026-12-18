@@ -105,8 +105,12 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 	add_library(scuff-test-vst3-plugin MODULE
 		test/plugin/test-vst3-plugin.cpp
 		test/plugin/test-plugin-os.hpp
+		test/plugin/test-plugin-os-vst3.hpp
 		$<$<BOOL:${WIN32}>:test/plugin/test-plugin-os-win.cpp>
 		$<$<NOT:$<BOOL:${WIN32}>>:test/plugin/test-plugin-os-posix.cpp>
+		$<$<BOOL:${WIN32}>:test/plugin/test-plugin-os-win-vst3.cpp>
+		$<$<PLATFORM_ID:Darwin>:test/plugin/test-plugin-os-mac-vst3.cpp>
+		$<$<PLATFORM_ID:Linux>:test/plugin/test-plugin-os-lin-vst3.cpp>
 	)
 	target_link_libraries(scuff-test-vst3-plugin PRIVATE vst3sdk::sdk vst3sdk::plugin_entry)
 	target_compile_features(scuff-test-vst3-plugin PRIVATE cxx_std_23)
@@ -159,6 +163,7 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 		test/src/test-clap-rescan.cpp
 		test/src/test-signaling.cpp
 		test/src/test-vst3-devices.cpp
+		test/src/test-vst3-gui.cpp
 		test/src/test-vst3-notes.cpp
 		test/src/test-vst3-plugin.cpp
 		test/src/test-vst3-scan.cpp

@@ -19,7 +19,10 @@
 // here (see prepare_inputs.) MIDI CC, pitch bend, channel pressure and program change aren't events in VST3: they're
 // made into parameter changes, as the controller maps them (IMidiMapping.)
 //
-// Not done yet: the GUI, track info (IInfoListener), and transport.
+// The editor (IPlugView) goes in a window which the host makes (see gui.hpp.) On Linux the host gives it a run loop
+// (IRunLoop, on the frame), whose timers and file descriptors are run by the main loop (see os-lin.cpp.)
+//
+// Not done yet: content scaling (IPlugViewContentScaleSupport), track info (IInfoListener), and transport.
 
 #include "common-messages.hpp"
 #include "common-shm.hpp"
@@ -27,11 +30,13 @@
 #include "data.hpp"
 #include "device.hpp"
 #include "note-routing.hpp"
+#include "os.hpp"
 #include "vst3-data.hpp"
 #include "vst3-module.hpp"
 #include <fulog.hpp>
 #include <pluginterfaces/base/funknownimpl.h>
 #include <pluginterfaces/base/ibstream.h>
+#include <pluginterfaces/gui/iplugview.h>
 #include <pluginterfaces/vst/ivstnoteexpression.h>
 #include <public.sdk/source/common/memorystream.h>
 #include <public.sdk/source/vst/hosting/hostclasses.h>
@@ -256,6 +261,50 @@ public:
 	Steinberg::tresult PLUGIN_API finishGroupEdit() override                      { return Steinberg::kResultOk; }
 private:
 	device_service_data* data_;
+};
+
+// The editor's frame /////////////////////////////////////////////////////////////////////////////////////////////
+
+// What the editor is in: the host's side of it. The editor asks it for a new size (resizeView.) A platform can give it
+// more (see os::make_vst3_frame_ext): on Linux, it's also the editor's run loop.
+class plug_frame : public Steinberg::U::Implements<Steinberg::U::Directly<Steinberg::IPlugFrame>> {
+public:
+	plug_frame(device_service_data* data, Steinberg::IPlugView* view)
+		: data_{data}, view_{view}, ext_{os::make_vst3_frame_ext(data->sbox_service.get(), this)} {}
+	Steinberg::tresult PLUGIN_API queryInterface(const Steinberg::TUID iid, void** obj) override {
+		const auto result = Steinberg::U::Implements<Steinberg::U::Directly<Steinberg::IPlugFrame>>::queryInterface(iid, obj);
+		if (result == Steinberg::kResultOk || !ext_) {
+			return result;
+		}
+		return ext_->query_interface(iid, obj);
+	}
+	// The editor is being closed. A call after this is ignored.
+	auto detach() -> void {
+		if (ext_) {
+			ext_->detach();
+		}
+		data_ = nullptr;
+		view_ = nullptr;
+	}
+	Steinberg::tresult PLUGIN_API resizeView(Steinberg::IPlugView* view, Steinberg::ViewRect* new_size) override {
+		if (!data_ || !view || view != view_ || !new_size) { return Steinberg::kInvalidArgument; }
+		const auto width  = new_size->getWidth();
+		const auto height = new_size->getHeight();
+		if (width <= 0 || height <= 0) { return Steinberg::kInvalidArgument; }
+		// The window is resized on the main loop's next frame. The editor has to be told its new size in this call,
+		// though, if it's different (see iplugview.h.)
+		data_->sbox_service->scheduled_window_resize = window_size_u32{uint32_t(width), uint32_t(height)};
+		Steinberg::ViewRect current;
+		if (view->getSize(&current) != Steinberg::kResultOk || current.getWidth() != width || current.getHeight() != height) {
+			auto rect = Steinberg::ViewRect{0, 0, width, height};
+			view->onSize(&rect);
+		}
+		return Steinberg::kResultTrue;
+	}
+private:
+	device_service_data* data_;
+	Steinberg::IPlugView* view_;
+	std::unique_ptr<os::vst3_frame_ext> ext_;
 };
 
 // Buses and buffers /////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1309,6 +1358,16 @@ auto update(ez::main_t, sbox::app* app, const sbox::device& dev) -> void {
 // the VST3 documentation gives. (The module is let go of separately, after this.)
 static
 auto teardown(ez::main_t, device_service_data* data) -> void {
+	// (The editor is normally closed before the device is destroyed, but it's made sure of here.)
+	if (data->view) {
+		data->view->removed();
+		data->view->setFrame(nullptr);
+		data->view = nullptr;
+	}
+	if (data->frame) {
+		data->frame->detach();
+		data->frame = nullptr;
+	}
 	if (data->handler) {
 		data->handler->detach();
 	}
@@ -1447,9 +1506,16 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::fil
 		throw std::runtime_error("The plugin has too many audio ports.");
 	}
 	activate_buses(ez::main, data->component, buses);
+	// It has a GUI if it makes an editor view which can go in this platform's windows. (The view is only made to find
+	// out, and let go of straight away. It's made again when the editor is opened.)
+	if (const auto view = Steinberg::owned(data->controller->createView(sv::ViewType::kEditor))) {
+		if (view->isPlatformTypeSupported(os::get_vst3_platform_type()) == Steinberg::kResultTrue) {
+			dev.flags.value |= scuff::device_flags::has_gui;
+		}
+	}
 	dev.id           = dev_id;
 	dev.type         = plugin_type::vst3;
-	dev.service->shm = make_shm_device(ez::main, app->shm_sbox.seg.id, dev_id, get_audio_config(*app));
+	dev.service->shm = make_shm_device(ez::main, app->options.sbox_shmid, dev_id, get_audio_config(*app));
 	publish_audio_port_counts(ez::main, dev.service->shm, buses.audio_inputs.size(), buses.audio_outputs.size());
 	auto vst3_dev          = vst3::device{};
 	vst3_dev.id            = dev_id;
@@ -1473,6 +1539,110 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::fil
 	if (app->mode == sbox::mode::sandbox) {
 		dev.service->shm.seg.remove_when_done = false;
 	}
+}
+
+// The editor ////////////////////////////////////////////////////////////////////////////////////////////////////
+//
+// The editor is opened in three steps (see gui::show): the view is made and asked its size (create_gui), the host makes
+// a window of that size, and the view is put in it (setup_editor_window.)
+
+[[nodiscard]] static
+auto create_gui(ez::main_t, sbox::app* app, const sbox::device& dev) -> sbox::create_gui_result {
+	const auto vst3_dev = app->model.read(ez::main).vst3_devices.at(dev.id);
+	auto& data          = *vst3_dev.service.data;
+	if (data.view) {
+		fu::log("ERROR: The VST3 editor is already open.");
+		return {};
+	}
+	auto view = Steinberg::owned(data.controller->createView(sv::ViewType::kEditor));
+	if (!view) {
+		fu::log("ERROR: IEditController::createView failed");
+		return {};
+	}
+	if (view->isPlatformTypeSupported(os::get_vst3_platform_type()) != Steinberg::kResultTrue) {
+		fu::log("ERROR: The VST3 editor can't go in this platform's windows.");
+		return {};
+	}
+	// The frame is set before anything else, so that the editor can ask to be resized as soon as it likes.
+	auto frame = Steinberg::owned(new plug_frame(&data, view));
+	if (view->setFrame(frame) != Steinberg::kResultOk) {
+		// Some plugins don't say so. (It doesn't matter: the editor just can't ask to be resized.)
+		fu::debug_log("WARNING: IPlugView::setFrame failed");
+	}
+	Steinberg::ViewRect rect;
+	uint32_t width = 800, height = 600;
+	if (view->getSize(&rect) == Steinberg::kResultOk && rect.getWidth() > 0 && rect.getHeight() > 0) {
+		width  = uint32_t(rect.getWidth());
+		height = uint32_t(rect.getHeight());
+	}
+	data.view  = view;
+	data.frame = frame;
+	sbox::create_gui_result result;
+	result.success   = true;
+	result.resizable = view->canResize() == Steinberg::kResultTrue;
+	result.width     = width;
+	result.height    = height;
+	return result;
+}
+
+[[nodiscard]] static
+auto setup_editor_window(ez::main_t, sbox::app* app, const sbox::device& dev) -> bool {
+	const auto vst3_dev = app->model.read(ez::main).vst3_devices.at(dev.id);
+	const auto& data    = *vst3_dev.service.data;
+	if (!data.view || !dev.ui.window) {
+		return false;
+	}
+	if (data.view->attached(os::get_vst3_parent(dev.ui.window), os::get_vst3_platform_type()) != Steinberg::kResultOk) {
+		fu::log("ERROR: IPlugView::attached failed");
+		return false;
+	}
+	return true;
+}
+
+static
+// Closes the editor: it's taken out of the window, and let go of. (The window itself is destroyed afterwards.)
+auto shutdown_editor_window(ez::main_t, sbox::app* app, const sbox::device& dev) -> void {
+	const auto vst3_dev = app->model.read(ez::main).vst3_devices.find(dev.id);
+	if (!vst3_dev) {
+		return;
+	}
+	auto& data = *vst3_dev->service.data;
+	if (data.view) {
+		// removed() is only for a view which was attached, but a plugin has to put up with it either way. (If attached
+		// failed, the view is let go of without it.)
+		data.view->removed();
+		data.view->setFrame(nullptr);
+		data.view = nullptr;
+	}
+	if (data.frame) {
+		data.frame->detach();
+		data.frame = nullptr;
+	}
+}
+
+static
+// The user resized the window (or the window was resized because the editor asked for it.) An editor which can be
+// resized can say what size it would rather be (checkSizeConstraint), and the window is made that size.
+auto on_native_window_resize(ez::main_t, sbox::app* app, const sbox::device& dev, edwin::size window_size) -> void {
+	const auto vst3_dev = app->model.read(ez::main).vst3_devices.at(dev.id);
+	const auto& view    = vst3_dev.service.data->view;
+	if (!view || window_size.width <= 0 || window_size.height <= 0) {
+		return;
+	}
+	auto rect = Steinberg::ViewRect{0, 0, window_size.width, window_size.height};
+	if (view->canResize() == Steinberg::kResultTrue && view->checkSizeConstraint(&rect) == Steinberg::kResultTrue) {
+		if (rect.getWidth() <= 0 || rect.getHeight() <= 0) {
+			return;
+		}
+		if (rect.getWidth() != window_size.width || rect.getHeight() != window_size.height) {
+			dev.service->scheduled_window_resize = window_size_u32{uint32_t(rect.getWidth()), uint32_t(rect.getHeight())};
+		}
+	}
+	Steinberg::ViewRect current;
+	if (view->getSize(&current) == Steinberg::kResultOk && current.getWidth() == rect.getWidth() && current.getHeight() == rect.getHeight()) {
+		return;
+	}
+	view->onSize(&rect);
 }
 
 // VST3 has no reset. The audio thread gives the plugin a note off for every note the host knows it's holding.

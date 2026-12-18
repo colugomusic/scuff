@@ -1,6 +1,7 @@
 #pragma once
 
 #include "clap.hpp"
+#include "vst3.hpp"
 #include "data.hpp"
 #include "os.hpp"
 
@@ -10,7 +11,7 @@ namespace scuff::sbox::gui {
 auto create_gui(ez::main_t, sbox::app* app, const sbox::device& dev) -> sbox::create_gui_result {
 	switch (dev.type) {
 		case plugin_type::clap: { return clap::create_gui(ez::main, app, dev); }
-		case plugin_type::vst3: { /* Not implemented yet. */ return {}; }
+		case plugin_type::vst3: { return vst3::create_gui(ez::main, app, dev); }
 		default:                { assert (false); return {}; }
 	}
 }
@@ -19,7 +20,7 @@ auto create_gui(ez::main_t, sbox::app* app, const sbox::device& dev) -> sbox::cr
 auto setup_editor_window(ez::main_t, sbox::app* app, const sbox::device& dev) -> bool {
 	switch (dev.type) {
 		case plugin_type::clap: { return clap::setup_editor_window(ez::main, app, dev); }
-		case plugin_type::vst3: { /* Not implemented yet. */ return false; }
+		case plugin_type::vst3: { return vst3::setup_editor_window(ez::main, app, dev); }
 		default:                { assert (false); return false; }
 	}
 }
@@ -29,7 +30,7 @@ static
 auto destroy_plugin_gui(ez::main_t, sbox::app* app, const sbox::device& dev) -> void {
 	switch (dev.type) {
 		case plugin_type::clap: { clap::shutdown_editor_window(ez::main, app, dev); break; }
-		case plugin_type::vst3: { /* Not implemented yet. */ break; }
+		case plugin_type::vst3: { vst3::shutdown_editor_window(ez::main, app, dev); break; }
 		default: break;
 	}
 }
@@ -99,7 +100,7 @@ static
 auto on_native_window_resize_impl(sbox::app* app, const sbox::device& dev, edwin::size window_size) -> void {
 	switch (dev.type) {
 		case plugin_type::clap: { clap::on_native_window_resize(ez::main, app, dev, window_size); break; }
-		case plugin_type::vst3: { /* Not implemented yet. */ break; }
+		case plugin_type::vst3: { vst3::on_native_window_resize(ez::main, app, dev, window_size); break; }
 		default:                { assert (false); break; }
 	}
 }

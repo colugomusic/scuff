@@ -1,11 +1,32 @@
 #pragma once
 
 #include "data.hpp"
+#include <memory>
 #include <vector>
 
 namespace scuff::sbox::os {
 
 [[nodiscard]] auto make_clap_window_ref(edwin::window* wnd) -> clap_window_t;
+// The window, as a VST3 editor view is given it (IPlugView::attached): an X11 window ID, an HWND or an NSView*.
+[[nodiscard]] auto get_vst3_parent(edwin::window* wnd) -> void*;
+// The type of window which a VST3 editor view is given (kPlatformTypeX11EmbedWindowID, kPlatformTypeHWND or
+// kPlatformTypeNSView.)
+[[nodiscard]] auto get_vst3_platform_type() -> Steinberg::FIDString;
+// What a platform adds to a VST3 editor's frame: interfaces which the frame doesn't implement itself. (On Linux, where
+// there's no event loop which every program in the process shares, the editor's run loop (Linux::IRunLoop), whose timers
+// and file descriptors the main loop calls back. Nothing on the other platforms.)
+class vst3_frame_ext {
+public:
+	virtual ~vst3_frame_ext() = default;
+	// As FUnknown::queryInterface, for what the frame doesn't have itself.
+	virtual auto query_interface(const Steinberg::TUID iid, void** obj) -> Steinberg::tresult = 0;
+	// The editor is being closed. Everything it registered is unregistered (a plugin which forgets to would otherwise be
+	// called after its editor was gone), and a call after this is ignored.
+	virtual auto detach() -> void = 0;
+};
+// Nothing where the platform adds nothing. `frame` is the frame (it's what queryInterface on the extension's interfaces
+// gives back for anything they don't have themselves.)
+[[nodiscard]] auto make_vst3_frame_ext(sbox::device_service* service, Steinberg::FUnknown* frame) -> std::unique_ptr<vst3_frame_ext>;
 // Whether edwin destroys a window itself when the user closes it. (It doesn't on macOS, where it leaves the window
 // object alone, so we have to destroy it.)
 [[nodiscard]] auto edwin_destroys_windows_closed_by_user() -> bool;

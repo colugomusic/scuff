@@ -8,7 +8,8 @@
 // Scuff Test Stall (Fx)              : like Gain, but sleeps for 'stall_ms' milliseconds in every process() call.
 // Scuff Test Synth (Instrument|Synth): plays the notes it's given (note on/off events). Every output channel is the
 //                                      gain times the sum of the velocities of the notes being held. It maps MIDI CC 7
-//                                      (channel volume) on any channel to 'gain' (IMidiMapping.)
+//                                      (channel volume) on any channel to 'gain' (IMidiMapping.) It's the only one
+//                                      with an editor (see "Editor" below.)
 //
 // Parameters. VST 3 parameter values are always normalized [0, 1]. "Plain" below is what the plug-in makes of them:
 // continuous ones are min + normalized * (max - min), discrete ones (stepCount > 0) are the step,
@@ -35,6 +36,12 @@
 //  11 ui_value      continuous 0..1, default 0: a controller-only setting. It's saved in the controller's own state
 //                   (IEditController::getState), not the processor's, so it survives a save and load only if the host
 //                   saves and restores both.
+//  12 editor         read-only, discrete 0..1: whether the editor is attached to a window.
+//  13 editor_ticks   read-only: how many times the editor's timer has been called back (Linux only: IRunLoop.)
+//  14 editor_reads   read-only: how many times the editor's file descriptor has been called back (Linux only.)
+//  15 editor_width   discrete 0..4000, default 300: the editor's width. Setting it while the editor is open makes the
+//                    editor ask the host for that width (IPlugFrame::resizeView.) Its value is the width the host
+//                    last gave the editor (IPlugView::onSize.)
 // The read-only values come from the processor while the plug-in is running. The controller reports them in
 // getParamNormalized, as plain value / max (violations and instances / 1e9, voices / 64.)
 //
@@ -55,6 +62,14 @@
 // - process() while not processing, before setupProcessing, or with more samples than maxSamplesPerBlock.
 // - An event for a bus the plug-in doesn't have.
 //
+// - Calling the editor from a thread other than the UI thread. Attaching it to anything but a window of the platform's
+//   type (or to nothing), or attaching it twice. Giving it a size it said it can't be (narrower or shorter than 100.)
+//   Calling its timer or file descriptor back after it was removed from its window.
+//
+// Editor: it draws nothing. It starts out 300x200 and can be resized. When it's attached, on Linux, it asks the host's
+// run loop (IRunLoop, from its frame) for a 10ms timer and to watch a pipe for reading. Each tick of the timer writes to
+// the pipe, and the editor reads what's there when the host says it's readable. (See test-plugin-os-lin-vst3.cpp.)
+//
 // A sysex event (kDataEvent, kMidiSysEx) which goes in comes back out, reversed. The plug-in only keeps the bytes it
 // comes out with until the start of the next process() call (it scribbles over them then), so the host has to copy
 // them before then.
@@ -74,7 +89,9 @@
 //                                    terminated (after which the parameter can't be asked for.)
 
 #include "test-plugin-os.hpp"
+#include "test-plugin-os-vst3.hpp"
 #include "pluginterfaces/base/ibstream.h"
+#include "pluginterfaces/gui/iplugview.h"
 #include "pluginterfaces/vst/ivstchannelcontextinfo.h"
 #include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivstmidicontrollers.h"
@@ -93,6 +110,7 @@
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -121,8 +139,8 @@ enum class kind { gain, stall, synth };
 enum param_id : ParamID {
 	param_gain = 0, param_stall_ms = 1, param_violations = 2, param_track = 3, param_ports = 4, param_channels = 5,
 	param_extra_params = 6, param_instances = 7, param_note_inputs = 8, param_voices = 9, param_connected = 10,
-	param_ui_value = 11,
-	param_count = 12,
+	param_ui_value = 11, param_editor = 12, param_editor_ticks = 13, param_editor_reads = 14, param_editor_width = 15,
+	param_count = 16,
 };
 constexpr ParamID EXTRA_PARAM_ID      = 100;
 constexpr uint32 MAX_EXTRA_PARAMS     = 64;
@@ -133,6 +151,8 @@ constexpr double MAX_COUNT            = 1e9;
 constexpr double MAX_STALL_MS         = 100000.0;
 constexpr double MAX_SENSIBLE_STALL_MS = 50000.0;
 constexpr double MAX_EXTRA_VALUE      = 1000.0;
+constexpr int32  MAX_EDITOR_SIZE      = 4000;
+constexpr int32  MIN_EDITOR_SIZE      = 100;
 
 struct param_range { double min; double max; int32 step_count; };
 
@@ -150,6 +170,10 @@ auto range_of(ParamID id) -> param_range {
 		case param_voices:       return {0.0, double(MAX_VOICES), 0};
 		case param_connected:    return {0.0, 1.0, 1};
 		case param_ui_value:     return {0.0, 1.0, 0};
+		case param_editor:       return {0.0, 1.0, 1};
+		case param_editor_ticks: return {0.0, MAX_COUNT, 0};
+		case param_editor_reads: return {0.0, MAX_COUNT, 0};
+		case param_editor_width: return {0.0, double(MAX_EDITOR_SIZE), MAX_EDITOR_SIZE};
 		default:                 return {0.0, MAX_EXTRA_VALUE, 0};
 	}
 }
@@ -581,6 +605,95 @@ private:
 
 // Controller ///////////////////////////////////////////////////////////////////////////////////////////////////////
 
+// Editor ///////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// What the editor tells the controller about itself.
+struct editor_stats {
+	bool attached = false;
+	int ticks     = 0;
+	int reads     = 0;
+	int width     = 300;
+};
+
+class test_editor : public EditorView {
+public:
+	test_editor(EditController* controller, editor_stats* stats, std::function<void()> violation)
+		: EditorView{controller, nullptr}, stats_{stats}, violation_{std::move(violation)}
+	{
+		rect = ViewRect{0, 0, 300, 200};
+		stats_->width = 300;
+	}
+	~test_editor() override { close_run_loop(); }
+
+	tresult PLUGIN_API isPlatformTypeSupported(FIDString type) override {
+		check_main_thread();
+		return type && std::strcmp(type, plugin_os::vst3_platform_type()) == 0 ? kResultTrue : kResultFalse;
+	}
+	tresult PLUGIN_API attached(void* parent, FIDString type) override {
+		check_main_thread();
+		if (!parent || !type || std::strcmp(type, plugin_os::vst3_platform_type()) != 0 || stats_->attached) {
+			violation_();
+			return kResultFalse;
+		}
+		stats_->attached = true;
+		open_run_loop();
+		return EditorView::attached(parent, type);
+	}
+	tresult PLUGIN_API removed() override {
+		check_main_thread();
+		close_run_loop();
+		stats_->attached = false;
+		return EditorView::removed();
+	}
+	tresult PLUGIN_API canResize() override { check_main_thread(); return kResultTrue; }
+	tresult PLUGIN_API checkSizeConstraint(ViewRect* r) override {
+		check_main_thread();
+		if (!r) { return kInvalidArgument; }
+		r->right  = r->left + std::clamp(r->getWidth(), MIN_EDITOR_SIZE, MAX_EDITOR_SIZE);
+		r->bottom = r->top + std::clamp(r->getHeight(), MIN_EDITOR_SIZE, MAX_EDITOR_SIZE);
+		return kResultTrue;
+	}
+	tresult PLUGIN_API onSize(ViewRect* r) override {
+		check_main_thread();
+		if (!r) { return kInvalidArgument; }
+		if (r->getWidth() < MIN_EDITOR_SIZE || r->getHeight() < MIN_EDITOR_SIZE) {
+			violation_();
+		}
+		stats_->width = r->getWidth();
+		return EditorView::onSize(r);
+	}
+	// Asks the host for a new width.
+	auto request_width(int32 width) -> void {
+		if (!plugFrame || !stats_->attached) { return; }
+		auto r = ViewRect{0, 0, std::clamp(width, MIN_EDITOR_SIZE, MAX_EDITOR_SIZE), rect.getHeight()};
+		plugFrame->resizeView(this, &r);
+	}
+
+private:
+	auto check_main_thread() -> void {
+		if (std::this_thread::get_id() != main_thread_) { violation_(); }
+	}
+	// (A callback after the editor was removed would be the host's mistake.)
+	auto open_run_loop() -> void {
+		const auto on_tick = [this] {
+			check_main_thread();
+			if (!stats_->attached) { violation_(); return; }
+			stats_->ticks++;
+		};
+		const auto on_read = [this] {
+			check_main_thread();
+			if (!stats_->attached) { violation_(); return; }
+			stats_->reads++;
+		};
+		run_loop_ = plugin_os::open_editor_run_loop(plugFrame, on_tick, on_read);
+	}
+	auto close_run_loop() -> void { run_loop_.reset(); }
+	std::unique_ptr<plugin_os::editor_run_loop> run_loop_;
+	editor_stats* stats_;
+	std::function<void()> violation_;
+	const std::thread::id main_thread_ = std::this_thread::get_id();
+};
+
 class test_controller : public EditController, public IMidiMapping, public ChannelContext::IInfoListener {
 public:
 	explicit test_controller(kind k) : kind_{k} {}
@@ -601,6 +714,10 @@ public:
 		add_param(param_voices,       "voices",       0.0, ParameterInfo::kIsReadOnly);
 		add_param(param_connected,    "connected",    0.0, ParameterInfo::kIsReadOnly);
 		add_param(param_ui_value,     "ui_value",     0.0, ParameterInfo::kCanAutomate);
+		add_param(param_editor,       "editor",       0.0, ParameterInfo::kIsReadOnly);
+		add_param(param_editor_ticks, "editor_ticks", 0.0, ParameterInfo::kIsReadOnly);
+		add_param(param_editor_reads, "editor_reads", 0.0, ParameterInfo::kIsReadOnly);
+		add_param(param_editor_width, "editor_width", 300.0, ParameterInfo::kCanAutomate);
 		return kResultOk;
 	}
 	tresult PLUGIN_API terminate() override {
@@ -659,6 +776,10 @@ public:
 			case param_instances:  return to_normalized(id, double(live_instances.load()));
 			case param_voices:     return to_normalized(id, shared_ ? double(shared_->voices.load()) : 0.0);
 			case param_connected:  return shared_ ? 1.0 : 0.0;
+			case param_editor:       return editor_.attached ? 1.0 : 0.0;
+			case param_editor_ticks: return to_normalized(id, double(editor_.ticks));
+			case param_editor_reads: return to_normalized(id, double(editor_.reads));
+			case param_editor_width: return to_normalized(id, double(editor_.width));
 			default:               return EditController::getParamNormalized(id);
 		}
 	}
@@ -672,6 +793,9 @@ public:
 		if (id == param_ports || id == param_channels || id == param_note_inputs) {
 			send_config();
 			restart(kIoChanged);
+		}
+		if (id == param_editor_width && view_) {
+			view_->request_width(int32(plain));
 		}
 		if (id == param_extra_params) {
 			set_extra_param_count(uint32(plain));
@@ -695,6 +819,17 @@ public:
 		std::copy_n(u.data(), n, string);
 		string[n] = 0;
 		return kResultOk;
+	}
+
+	IPlugView* PLUGIN_API createView(FIDString name) override {
+		check_main_thread();
+		if (kind_ != kind::synth || !name || std::strcmp(name, ViewType::kEditor) != 0) { return nullptr; }
+		// The host may make an editor just to find out whether there is one, so each one is new.
+		view_ = new test_editor(this, &editor_, [this] { violation(); });
+		return view_;
+	}
+	void editorDestroyed(EditorView* view) override {
+		if (view == view_) { view_ = nullptr; }
 	}
 
 	// IMidiMapping
@@ -738,10 +873,12 @@ public:
 
 private:
 	auto on_main_thread() const -> bool { return std::this_thread::get_id() == main_thread_; }
-	auto check_main_thread() -> void {
-		if (on_main_thread()) { return; }
+	auto violation() -> void {
 		if (shared_) { shared_->violations++; }
 		else         { violations_++; }
+	}
+	auto check_main_thread() -> void {
+		if (!on_main_thread()) { violation(); }
 	}
 	auto add_param(ParamID id, const std::string& name, double default_plain, int32 flags) -> void {
 		const auto r = range_of(id);
@@ -762,8 +899,8 @@ private:
 		for (const auto& [id, value] : values) {
 			if (id >= EXTRA_PARAM_ID) { continue; }
 			const auto r = range_of(id);
-			const auto flags = id == param_violations || id == param_track || id == param_instances || id == param_voices || id == param_connected ? ParameterInfo::kIsReadOnly : ParameterInfo::kCanAutomate;
-			static constexpr std::array<const char*, 12> names{"gain", "stall_ms", "violations", "track", "ports", "channels", "extra_params", "instances", "note_inputs", "voices", "connected", "ui_value"};
+			const auto flags = id == param_violations || id == param_track || id == param_instances || id == param_voices || id == param_connected || id == param_editor || id == param_editor_ticks || id == param_editor_reads ? ParameterInfo::kIsReadOnly : ParameterInfo::kCanAutomate;
+			static constexpr std::array<const char*, param_count> names{"gain", "stall_ms", "violations", "track", "ports", "channels", "extra_params", "instances", "note_inputs", "voices", "connected", "ui_value", "editor", "editor_ticks", "editor_reads", "editor_width"};
 			parameters.addParameter(new RangeParameter(u16(names[id]).c_str(), id, nullptr, r.min, r.max, r.min, r.step_count, flags))->setNormalized(value);
 		}
 		for (uint32 i = 0; i < count; i++) {
@@ -792,6 +929,8 @@ private:
 	int violations_ = 0; // Before the controller has found its processor's shared block.
 	std::string track_;
 	size_t track_name_length_ = 0;
+	editor_stats editor_;
+	test_editor* view_ = nullptr; // The latest editor, while it's alive.
 };
 
 // Factory //////////////////////////////////////////////////////////////////////////////////////////////////////////
