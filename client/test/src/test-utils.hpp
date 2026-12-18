@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common-os.hpp"
 #include "doctest.h"
 #include <algorithm>
 #include <chrono>
@@ -206,7 +207,7 @@ auto settles_at(host* host, scuff::id::device dev, float expected, size_t port =
 // everything which mentions it on its command line (which would include a shell that's running these tests.)
 inline
 auto kill_all_sandboxes() -> void {
-	std::ignore = std::system("pkill -9 -x scuff-sbox >/dev/null 2>&1");
+	scuff::os::kill_processes_named("scuff-sbox");
 }
 
 // Restarts the sandbox, and waits for its devices to be created again.

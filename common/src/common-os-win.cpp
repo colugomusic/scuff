@@ -8,6 +8,7 @@
 #include <Windows.h>
 #include <Psapi.h>
 #include <ShlObj.h>
+#include <TlHelp32.h>
 
 
 namespace scuff::os::dso {
@@ -100,6 +101,26 @@ auto process_is_running(int pid) -> bool {
 	const auto ok   = GetExitCodeProcess(handle, &exit_code);
 	CloseHandle(handle);
 	return ok && exit_code == STILL_ACTIVE;
+}
+
+auto kill_processes_named(std::string_view name) -> void {
+	const auto exe_name = std::wstring(name.begin(), name.end()) + L".exe";
+	const auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	if (snapshot == INVALID_HANDLE_VALUE) {
+		return;
+	}
+	PROCESSENTRY32W entry{};
+	entry.dwSize = sizeof(entry);
+	for (auto ok = Process32FirstW(snapshot, &entry); ok; ok = Process32NextW(snapshot, &entry)) {
+		if (_wcsicmp(entry.szExeFile, exe_name.c_str()) != 0) {
+			continue;
+		}
+		if (const auto process = OpenProcess(PROCESS_TERMINATE, FALSE, entry.th32ProcessID)) {
+			TerminateProcess(process, 1);
+			CloseHandle(process);
+		}
+	}
+	CloseHandle(snapshot);
 }
 
 auto redirect_stream(FILE* stream) -> int {

@@ -5,6 +5,7 @@
 #include <clap/ext/gui.h>
 #include <cstdio>
 #include <filesystem>
+#include <string_view>
 #include <vector>
 
 namespace scuff::os {
@@ -16,6 +17,8 @@ namespace scuff::os {
 [[nodiscard]] auto get_system_search_paths() -> std::vector<std::filesystem::path>;
 [[nodiscard]] auto is_clap_file(const std::filesystem::path& path) -> bool;
 [[nodiscard]] auto is_vst3_file(const std::filesystem::path& path) -> bool;
+// Forcibly kills every process with this executable name (without any extension), the way a crash would.
+auto kill_processes_named(std::string_view name) -> void;
 [[nodiscard]] auto process_is_running(int pid) -> bool;
 [[nodiscard]] auto redirect_stream(FILE* stream) -> int;
 auto restore_stream(FILE* stream, int old) -> void;

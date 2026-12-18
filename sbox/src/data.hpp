@@ -134,7 +134,11 @@ struct app {
 };
 
 [[nodiscard]] static
-auto get_audio_config(const sbox::app& app) -> const scuff::audio_config& {
+// The group's shared memory is only opened in sandbox mode. In the test modes there is no group, so the defaults are used.
+auto get_audio_config(const sbox::app& app) -> scuff::audio_config {
+	if (!app.shm_group.data) {
+		return scuff::audio_config{};
+	}
 	return app.shm_group.data->config;
 }
 

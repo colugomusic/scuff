@@ -3,6 +3,7 @@
 #include "common-os-dso.hpp"
 #include "common-util.hpp"
 #include <dlfcn.h>
+#include <fstream>
 #include <flux.hpp>
 #include <algorithm>
 #include <pthread.h>
@@ -86,6 +87,23 @@ auto process_is_running(int pid) -> bool {
 		}
 	}
 	return false;
+}
+
+auto kill_processes_named(std::string_view name) -> void {
+	// The kernel only keeps the first 15 characters of a process's name.
+	const auto comm_name = name.substr(0, 15);
+	std::error_code ec;
+	for (const auto& entry : std::filesystem::directory_iterator{"/proc", ec}) {
+		const auto pid_str = entry.path().filename().string();
+		if (pid_str.empty() || !std::all_of(pid_str.begin(), pid_str.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+			continue;
+		}
+		std::ifstream comm_file{entry.path() / "comm"};
+		std::string comm;
+		if (std::getline(comm_file, comm) && comm == comm_name) {
+			kill(static_cast<pid_t>(std::stoi(pid_str)), SIGKILL);
+		}
+	}
 }
 
 auto redirect_stream(FILE* stream) -> int {

@@ -6,6 +6,7 @@
 #include <flux.hpp>
 #include <Foundation/Foundation.h>
 #include <algorithm>
+#include <libproc.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -107,6 +108,21 @@ auto process_is_running(int pid) -> bool {
 		}
 	}
 	return false;
+}
+
+auto kill_processes_named(std::string_view name) -> void {
+	const auto count = proc_listallpids(nullptr, 0);
+	if (count <= 0) {
+		return;
+	}
+	auto pids = std::vector<pid_t>(static_cast<size_t>(count) * 2);
+	const auto found = proc_listallpids(pids.data(), static_cast<int>(pids.size() * sizeof(pid_t)));
+	for (int i = 0; i < found; i++) {
+		char proc_name_buf[2 * MAXCOMLEN + 1] = {};
+		if (proc_name(pids[i], proc_name_buf, sizeof(proc_name_buf)) > 0 && name == proc_name_buf) {
+			kill(pids[i], SIGKILL);
+		}
+	}
 }
 
 auto redirect_stream(FILE* stream) -> int {

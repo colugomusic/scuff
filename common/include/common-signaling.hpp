@@ -65,8 +65,6 @@ struct sandbox_shm_data {
 	std::atomic<uint64_t> done_epoch;
 };
 
-
-
 static
 // Initialize client-side group signalling
 auto init(signaling::clientside_group_init init) -> void {

@@ -2313,7 +2313,7 @@ auto init() -> void {
 		cleanup_shm_emulation_folders();
 		cleanup_dead_shm();
 		scuff::initialized_        = true;
-	} catch (const std::exception& err) {
+	} catch (const std::exception&) {
 		scuff::DATA_.reset();
 		throw;
 	} catch (...) {

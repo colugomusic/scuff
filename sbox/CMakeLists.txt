@@ -54,6 +54,17 @@ target_compile_definitions(scuff-sbox PRIVATE
 	LOGURU_WITH_STREAMS=1
 )
 source_group(common REGULAR_EXPRESSION [[scuff/common/]])
+# The sandbox's own tests are built into it, and are run by passing it --test.
+option(SCUFF_BUILD_SBOX_TESTS "Add the sandbox's tests to CTest" ON)
+if (SCUFF_BUILD_SBOX_TESTS)
+	enable_testing()
+	# The sandbox may need a display to start. On a headless Linux machine that means a virtual one (xvfb-run.)
+	find_program(SCUFF_XVFB_RUN xvfb-run)
+	if (SCUFF_XVFB_RUN AND UNIX AND NOT APPLE)
+		set(scuff-sbox-test-launcher ${SCUFF_XVFB_RUN} -a)
+	endif()
+	add_test(NAME scuff-sbox-test COMMAND ${scuff-sbox-test-launcher} $<TARGET_FILE:scuff-sbox> --test)
+endif()
 include(CMakePackageConfigHelpers)
 install(TARGETS scuff-sbox EXPORT scuff-sbox-targets DESTINATION bin)
 install(EXPORT scuff-sbox-targets FILE scuff-sbox-targets.cmake NAMESPACE scuff:: DESTINATION lib/cmake/scuff-sbox)

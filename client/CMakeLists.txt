@@ -60,7 +60,7 @@ target_compile_features(scuff-client PUBLIC
 	cxx_std_23
 )
 target_compile_options(scuff-client PRIVATE
-	$<$<CXX_COMPILER_ID:MSVC>:/W3 /WX>
+	$<$<CXX_COMPILER_ID:MSVC>:/W3 /WX /bigobj>
 )
 target_compile_definitions(scuff-client PRIVATE
 	BOOST_INTERPROCESS_SHARED_DIR_FUNC 
@@ -137,10 +137,11 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 		set(scuff-test-launcher ${SCUFF_XVFB_RUN} -a)
 	endif()
 	add_test(NAME scuff-client-test COMMAND ${scuff-test-launcher} $<TARGET_FILE:scuff-client-test>)
-	add_test(NAME scuff-sbox-test COMMAND ${scuff-test-launcher} $<TARGET_FILE:scuff::sbox> --test)
 	target_compile_definitions(scuff-client-test PRIVATE
 		SBOX_EXE_PATH="${sbox_target_file}"
 		SCAN_EXE_PATH="${scan_target_file}"
 		TEST_PLUGIN_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-plugins"
+		$<$<CXX_COMPILER_ID:MSVC>:DOCTEST_CONFIG_USE_STD_HEADERS>
+		$<$<CXX_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>
 	)
 endif()
