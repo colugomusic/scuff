@@ -79,7 +79,11 @@ auto win32_error_message(int err) -> std::string {
 	auto buf      = std::array<wchar_t, 1000>{};
 	auto buf_size = static_cast<DWORD>(std::size(buf));
 	buf[0] = 0;
-	auto size = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), buf.data(), buf_size, NULL);
+	const auto size = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), buf.data(), buf_size, NULL);
+	if (size == 0) {
+		// There's no message for it.
+		return std::format("[{}]", err);
+	}
 	// Removing trailing whitespace characters
 	for (auto pos = buf.rbegin(); pos != buf.rend() && std::iswspace(*pos); pos++) {
 		*pos = '\0';

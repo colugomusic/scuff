@@ -27,6 +27,8 @@ target_sources(scuff-sbox PRIVATE
 	src/op.hpp
 	src/options.hpp
 	src/os.hpp
+	src/vst3.hpp
+	src/vst3-data.hpp
 	src/vst3-module.hpp
 	$<$<BOOL:${APPLE}>:src/os-mac.mm>
 	$<$<BOOL:${LINUX}>:src/os-lin.cpp>
@@ -57,6 +59,7 @@ target_compile_options(scuff-sbox PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W3 /WX /big
 set_target_properties(scuff-sbox-resources PROPERTIES CXX_STANDARD 23)
 set_target_properties(scuff-sbox PROPERTIES CXX_STANDARD 23 EXPORT_NAME sbox)
 target_compile_definitions(scuff-sbox PRIVATE
+	SMTG_DISABLE_DEFAULT_DIAGNOSTICS # (See the note in scan/CMakeLists.txt.)
 	BOOST_INTERPROCESS_SHARED_DIR_FUNC 
 	LOGURU_WITH_STREAMS=1
 )

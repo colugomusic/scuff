@@ -2,7 +2,7 @@
 
 #include "clap.hpp"
 #include "device.hpp"
-#include "vst3-module.hpp"
+#include "vst3.hpp"
 #include <variant>
 #include <format>
 #include <array>
@@ -105,7 +105,7 @@ static
 auto process(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void {
 	switch (dev.type) {
 		case plugin_type::clap: { clap::process(ez::audio, app, dev); break; }
-		case plugin_type::vst3: { /* Not implemented yet. */ break; }
+		case plugin_type::vst3: { vst3::process(ez::audio, app, dev); break; }
 		default:                { break; }
 	}
 }
@@ -114,12 +114,14 @@ static
 // Calls stop_processing on every device which isn't active (the main thread asked for it.)
 auto stop_processing_inactive(ez::audio_t, const sbox::app& app) -> void {
 	clap::stop_processing_inactive(ez::audio, app);
+	vst3::stop_processing_inactive(ez::audio, app);
 }
 
 static
 // Called by the audio thread just before it stops, so that stop_processing is called on the audio thread.
 auto stop_processing_all(ez::audio_t, const sbox::app& app) -> void {
 	clap::stop_processing_all(ez::audio, app);
+	vst3::stop_processing_all(ez::audio, app);
 }
 
 // Main thread //////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -129,6 +131,7 @@ auto stop_processing_all(ez::audio_t, const sbox::app& app) -> void {
 auto is_active(ez::main_t, const sbox::app& app, const sbox::device& dev) -> bool {
 	switch (dev.type) {
 		case plugin_type::clap: { return clap::is_active(ez::main, app, dev.id); }
+		case plugin_type::vst3: { return vst3::is_active(ez::main, app, dev.id); }
 		default:                { return false; }
 	}
 }
@@ -175,7 +178,7 @@ auto update(ez::main_t, sbox::app* app) -> void {
 			run_fds(ez::main, dev.service.get());
 			switch (dev.type) {
 				case plugin_type::clap: { clap::update(ez::main, app, dev); break; }
-				case plugin_type::vst3: { /* Not implemented yet. */ break; }
+				case plugin_type::vst3: { vst3::update(ez::main, app, dev); break; }
 				default:                { break; }
 			}
 			auto& flags = dev.service->atomic_flags;
@@ -202,6 +205,7 @@ auto update(ez::main_t, sbox::app* app) -> void {
 auto load(ez::main_t, sbox::app* app, id::device dev_id, const std::vector<std::byte>& state) -> bool {
 	switch (get_device_type(*app, dev_id)) {
 		case plugin_type::clap: { return clap::load(ez::main, app, dev_id, state); }
+		case plugin_type::vst3: { return vst3::load(ez::main, app, dev_id, state); }
 		default:                { return false; }
 	}
 }
@@ -210,6 +214,7 @@ auto load(ez::main_t, sbox::app* app, id::device dev_id, const std::vector<std::
 auto get_param_value(ez::main_t, const sbox::app& app, id::device dev_id, idx::param param_idx) -> std::optional<double> {
 	switch (get_device_type(app, dev_id)) {
 		case plugin_type::clap: { return clap::get_param_value(ez::main, app, dev_id, param_idx); }
+		case plugin_type::vst3: { return vst3::get_param_value(ez::main, app, dev_id, param_idx); }
 		default:                { return std::nullopt; }
 	}
 }
@@ -219,6 +224,7 @@ auto get_param_value(ez::main_t, const sbox::app& app, id::device dev_id, idx::p
 auto get_param_value_text(ez::main_t, const sbox::app& app, id::device dev_id, idx::param param_idx, double value) -> std::optional<std::string> {
 	switch (get_device_type(app, dev_id)) {
 		case plugin_type::clap: { return clap::get_param_value_text(ez::main, app, dev_id, param_idx, value); }
+		case plugin_type::vst3: { return vst3::get_param_value_text(ez::main, app, dev_id, param_idx, value); }
 		default:                { return std::nullopt; }
 	}
 }
@@ -228,20 +234,23 @@ auto get_latency(ez::main_t, const app& app, const device& dev) -> uint32_t {
 	if (dev.type == plugin_type::clap) {
 		return clap::get_latency(ez::main, app, dev.id);
 	}
+	if (dev.type == plugin_type::vst3) {
+		return vst3::get_latency(ez::main, app, dev.id);
+	}
 	throw std::runtime_error("Unsupported device type");
 }
 
 [[nodiscard]] static
 auto activate(ez::main_t, sbox::app* app, const sbox::device& dev, double sr) -> bool {
-	if (dev.type == plugin_type::clap) {
-		if (!clap::activate(ez::main, app, dev.id, sr, app->render_mode)) {
-			fu::debug_log("msg out -> report_error");
-			app->msgs_out.lock()->push_back(scuff::msg::out::report_error{std::format("Failed to activate device {}", dev.id.value)});
-			return false;
-		}
-		return true;
+	const auto ok =
+		dev.type == plugin_type::clap ? clap::activate(ez::main, app, dev.id, sr, app->render_mode) :
+		dev.type == plugin_type::vst3 ? vst3::activate(ez::main, app, dev.id, sr, app->render_mode) :
+		false;
+	if (!ok) {
+		fu::debug_log("msg out -> report_error");
+		app->msgs_out.lock()->push_back(scuff::msg::out::report_error{std::format("Failed to activate device {}", dev.id.value)});
 	}
-	return false;
+	return ok;
 }
 
 static
@@ -263,6 +272,9 @@ static
 auto deactivate(ez::main_t, sbox::app* app, const sbox::device& dev) -> void {
 	if (dev.type == plugin_type::clap) {
 		clap::deactivate(ez::main, app, dev.id);
+	}
+	if (dev.type == plugin_type::vst3) {
+		vst3::deactivate(ez::main, app, dev.id);
 	}
 }
 
@@ -342,8 +354,9 @@ auto device_disconnect(ez::main_t, sbox::app* app, id::device out_dev_id, size_t
 
 static
 auto device_create(ez::main_t, sbox::app* app, plugin_type type, id::device dev_id, const std::filesystem::path& plugfile_path, std::string_view plugin_id) -> sbox::device {
-	if (type == plugin_type::clap) {
-		clap::create_device(ez::main, app, dev_id, plugfile_path, plugin_id);
+	if (type == plugin_type::clap || type == plugin_type::vst3) {
+		if (type == plugin_type::clap) { clap::create_device(ez::main, app, dev_id, plugfile_path, plugin_id); }
+		else                           { vst3::create_device(ez::main, app, dev_id, plugfile_path, plugin_id); }
 		app->model.update_publish(ez::main, [dev_id](model&& m){
 			m.device_processing_order = make_device_processing_order(m.devices);
 			return m;
@@ -361,7 +374,7 @@ auto device_create(ez::main_t, sbox::app* app, plugin_type type, id::device dev_
 
 // The format's part of a device which is being erased, taken out of the model with it. It's destroyed once the audio
 // thread has let go of it.
-using erased_format_device = std::variant<std::monostate, clap::device>;
+using erased_format_device = std::variant<std::monostate, clap::device, vst3::device>;
 
 [[nodiscard]] static
 // Takes the format's part of the device out of the model.
@@ -376,6 +389,15 @@ auto erase_format_device(sbox::model* m, const sbox::device& dev) -> erased_form
 			m->clap_devices = m->clap_devices.erase(dev.id);
 			return copy;
 		}
+		case plugin_type::vst3: {
+			const auto found = m->vst3_devices.find(dev.id);
+			if (!found) {
+				return {};
+			}
+			auto copy       = *found;
+			m->vst3_devices = m->vst3_devices.erase(dev.id);
+			return copy;
+		}
 		default: {
 			return {};
 		}
@@ -386,6 +408,9 @@ static
 auto destroy(ez::main_t, sbox::app* app, const erased_format_device& format_dev) -> void {
 	if (const auto clap_dev = std::get_if<clap::device>(&format_dev)) {
 		clap::destroy(ez::main, app, *clap_dev);
+	}
+	if (const auto vst3_dev = std::get_if<vst3::device>(&format_dev)) {
+		vst3::destroy(ez::main, app, *vst3_dev);
 	}
 }
 
@@ -472,6 +497,7 @@ auto panic(ez::main_t, sbox::app* app, id::device dev_id, double sr) -> void {
 	}
 	switch (dev.type) {
 		case plugin_type::clap: { clap::panic(ez::main, app, dev_id, sr); break; }
+		case plugin_type::vst3: { /* VST3 has no reset. The "all sound off" above is all there is. */ break; }
 		default:                { throw std::runtime_error("Unsupported device type"); }
 	}
 }
@@ -495,6 +521,7 @@ auto set_render_mode(ez::main_t, sbox::app* app, id::device dev_id, scuff::rende
 	const auto dev = m.devices.at(dev_id);
 	switch (dev.type) {
 		case plugin_type::clap: { clap::set_render_mode(ez::main, app, dev_id, mode); break; }
+		case plugin_type::vst3: { vst3::set_render_mode(ez::main, app, dev_id, mode); break; }
 		default:                { throw std::runtime_error("Unsupported device type"); }
 	}
 }
@@ -521,6 +548,9 @@ auto make_device_port_info(ez::main_t, const sbox::app& app, const sbox::device&
 	if (dev.type == plugin_type::clap) {
 		return clap::make_device_port_info(ez::main, app, dev.id);
 	}
+	if (dev.type == plugin_type::vst3) {
+		return vst3::make_device_port_info(ez::main, app, dev.id);
+	}
 	throw std::runtime_error("Unsupported device type");
 }
 
@@ -529,6 +559,9 @@ auto save(ez::main_t, sbox::app* app, id::device dev_id) -> std::optional<std::v
 	const auto type = get_device_type(*app, dev_id);
 	if (type == plugin_type::clap) {
 		return clap::save(ez::main, app, dev_id);
+	}
+	if (type == plugin_type::vst3) {
+		return vst3::save(ez::main, app, dev_id);
 	}
 	throw std::runtime_error("Unsupported device type");
 }

@@ -3,6 +3,7 @@
 #include <atomic>
 
 #include "clap-data.hpp"
+#include "vst3-data.hpp"
 #include "device-data.hpp"
 #include "common-message-send-rcv.hpp"
 #include "common-os.hpp"
@@ -105,6 +106,7 @@ struct device {
 struct model {
 	immer::table<device> devices;
 	immer::table<clap::device> clap_devices;
+	immer::table<vst3::device> vst3_devices;
 	immer::vector<id::device> device_processing_order;
 };
 

@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <string>
 
-// Loading VST3 modules (R5). The SDK's VST3::Hosting::Module loads the library and calls its entry function when it's
+// Loading VST3 modules. The SDK's VST3::Hosting::Module loads the library and calls its entry function when it's
 // made (InitDll on Windows, ModuleEntry on Linux, bundleEntry on macOS), and calls the exit function and unloads the
 // library when it's destroyed. A module is loaded once, however many devices use it, and is let go of when the last of
 // them has gone. (CLAP's are kept loaded for ever, see clap::acquire_entry: a VST3 module has to be given its exit call.)

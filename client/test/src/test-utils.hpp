@@ -80,6 +80,38 @@ auto ensure_scanned() -> void {
 	REQUIRE(bool(scuff::find(scuff::ext::id::plugin{GAIN_PLUGIN})));
 }
 
+// The VST3 test plugins (client/test/plugin/test-vst3-plugin.cpp.) Their IDs are their processors' class IDs.
+static constexpr auto VST3_GAIN_PLUGIN  = "5C0FF0017E5700000000000000000001";
+static constexpr auto VST3_STALL_PLUGIN = "5C0FF0017E5700000000000000000003";
+static constexpr auto VST3_SYNTH_PLUGIN = "5C0FF0017E5700000000000000000005";
+
+// Make sure the scanner has found the VST3 test plugins, in the place they're built. VST3 has no environment variable
+// like CLAP_PATH, so they're found through the scan's additional search paths. (Another test may have scanned without
+// them, or found a copy of them somewhere else, so this checks where the one it would use is.)
+inline
+auto ensure_vst3_scanned() -> void {
+	ensure_scanned();
+	const auto bundle = std::filesystem::path{TEST_VST3_PLUGIN_DIR} / "scuff-test.vst3";
+	const auto is_ready = [&bundle] {
+		const auto plugin = scuff::find(scuff::ext::id::plugin{VST3_GAIN_PLUGIN});
+		return plugin && scuff::get_error(plugin).empty() && scuff::get_path(scuff::get_plugfile(plugin)) == bundle;
+	};
+	if (is_ready()) {
+		return;
+	}
+	bool complete = false;
+	auto ui = make_general_ui();
+	ui.on_scan_complete = [&complete] { complete = true; };
+	REQUIRE_NOTHROW(scuff::scan(scan_exe_path(), {}, {TEST_VST3_PLUGIN_DIR}));
+	const auto deadline = clock::now() + std::chrono::seconds(60);
+	while (!complete && clock::now() < deadline) {
+		scuff::ui_update(ui);
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
+	REQUIRE(complete);
+	REQUIRE(is_ready());
+}
+
 // Keep calling `fn` until it returns true or the time runs out.
 template <typename Fn> [[nodiscard]]
 auto wait_until(Fn fn, std::chrono::milliseconds timeout = std::chrono::seconds(10)) -> bool {
@@ -186,6 +218,15 @@ struct rig {
 [[nodiscard]] inline
 auto make_device(scuff::id::sandbox sbox, const char* ext_id = GAIN_PLUGIN) -> scuff::id::device {
 	const auto result = scuff::create_device(sbox, scuff::plugin_type::clap, scuff::ext::id::plugin{ext_id});
+	INFO("Device error: ", std::string{scuff::get_error(scuff::device_id(result))}, " (request error ", int(result ? -1 : int(result.error().error)), ")");
+	REQUIRE(result.has_value());
+	return scuff::device_id(result);
+}
+
+[[nodiscard]] inline
+auto make_vst3_device(scuff::id::sandbox sbox, const char* ext_id = VST3_GAIN_PLUGIN) -> scuff::id::device {
+	ensure_vst3_scanned();
+	const auto result = scuff::create_device(sbox, scuff::plugin_type::vst3, scuff::ext::id::plugin{ext_id});
 	INFO("Device error: ", std::string{scuff::get_error(scuff::device_id(result))}, " (request error ", int(result ? -1 : int(result.error().error)), ")");
 	REQUIRE(result.has_value());
 	return scuff::device_id(result);

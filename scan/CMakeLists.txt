@@ -26,6 +26,9 @@ target_link_libraries(scuff-scan
 if (APPLE)
 	target_link_libraries(scuff-scan "-framework Foundation" "-framework CoreFoundation")
 endif()
+# The VST3 SDK's fplatform.h changes MSVC's warning settings for everything which includes it (it turns C4244 off, and
+# C4189 up to level 3), unless this is defined. Our warnings are ours to decide.
+target_compile_definitions(scuff-scan PRIVATE SMTG_DISABLE_DEFAULT_DIAGNOSTICS)
 target_compile_options(scuff-scan PRIVATE
 	$<$<CXX_COMPILER_ID:MSVC>:/W3 /WX>
 )
