@@ -117,11 +117,14 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 		CXX_VISIBILITY_PRESET hidden
 		VISIBILITY_INLINES_HIDDEN ON
 	)
+	# The bundle's layout is fixed, so the binary has to go exactly where it's put. ("$<0:>" is an empty generator
+	# expression: with one in the path, a multi-config generator, like Visual Studio's, doesn't add a folder for the
+	# configuration (Debug/, Release/...) at the end of it.)
 	if (APPLE)
 		set_target_properties(scuff-test-vst3-plugin PROPERTIES
 			BUNDLE TRUE
 			BUNDLE_EXTENSION "vst3"
-			LIBRARY_OUTPUT_DIRECTORY "${scuff-test-vst3-dir}"
+			LIBRARY_OUTPUT_DIRECTORY "${scuff-test-vst3-dir}$<0:>"
 		)
 	else()
 		# The architecture folder names are the ones in the VST3 documentation (Plugin Format.)
@@ -138,7 +141,7 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 		endif()
 		set_target_properties(scuff-test-vst3-plugin PROPERTIES
 			SUFFIX "${scuff-test-vst3-suffix}"
-			LIBRARY_OUTPUT_DIRECTORY "${scuff-test-vst3-bundle}/Contents/${scuff-test-vst3-arch}"
+			LIBRARY_OUTPUT_DIRECTORY "${scuff-test-vst3-bundle}/Contents/${scuff-test-vst3-arch}$<0:>"
 		)
 	endif()
 	if (TARGET vst3sdk::validator)
