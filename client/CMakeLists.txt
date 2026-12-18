@@ -159,6 +159,7 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 		test/src/test-clap-rescan.cpp
 		test/src/test-signaling.cpp
 		test/src/test-vst3-devices.cpp
+		test/src/test-vst3-notes.cpp
 		test/src/test-vst3-plugin.cpp
 		test/src/test-vst3-scan.cpp
 		test/src/test-utils.hpp

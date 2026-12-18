@@ -15,18 +15,24 @@
 // State: a device's state is a .vstpreset: the processor's state and the controller's own state, which are loaded
 // in that order (the processor's, then the controller is given the processor's with setComponentState, then its own.)
 //
-// Not done yet: notes and MIDI (events are dropped), the GUI, track info (IInfoListener), and transport.
+// Notes and MIDI: each event bus is a note port, which takes note events, MIDI 1.0 and MIDI 2.0, and they're made into VST3 events
+// here (see prepare_inputs.) MIDI CC, pitch bend, channel pressure and program change aren't events in VST3: they're
+// made into parameter changes, as the controller maps them (IMidiMapping.)
+//
+// Not done yet: the GUI, track info (IInfoListener), and transport.
 
 #include "common-messages.hpp"
 #include "common-shm.hpp"
 #include "common-util.hpp"
 #include "data.hpp"
 #include "device.hpp"
+#include "note-routing.hpp"
 #include "vst3-data.hpp"
 #include "vst3-module.hpp"
 #include <fulog.hpp>
 #include <pluginterfaces/base/funknownimpl.h>
 #include <pluginterfaces/base/ibstream.h>
+#include <pluginterfaces/vst/ivstnoteexpression.h>
 #include <public.sdk/source/common/memorystream.h>
 #include <public.sdk/source/vst/hosting/hostclasses.h>
 #include <public.sdk/source/vst/utility/stringconvert.h>
@@ -52,6 +58,10 @@ namespace sv = Steinberg::Vst;
 
 // The most channels which a plugin's audio bus is believed to have.
 static constexpr int32_t MAX_BUS_CHANNELS = 256;
+
+// The dialects which a VST3 device's note ports take. VST3 has no dialects (and no MIDI 2.0 events): the host makes
+// note events, MIDI 1.0 and MIDI 2.0 channel voice messages into VST3 events (or parameter changes) itself.
+static constexpr uint32_t VST3_NOTE_DIALECTS = scuff::note_dialects::clap | scuff::note_dialects::midi | scuff::note_dialects::midi2;
 
 // Parameter values /////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -262,12 +272,28 @@ auto retrieve_bus_info(ez::main_t, sv::IComponent* component) -> bus_info {
 		}
 		return info.channelCount;
 	};
+	const auto get_name = [component](sv::BusDirection dir, Steinberg::int32 index) -> std::string {
+		sv::BusInfo info{};
+		if (component->getBusInfo(sv::kEvent, dir, index, info) != Steinberg::kResultOk) {
+			return {};
+		}
+		// The plugin might not have terminated it.
+		info.name[127] = 0;
+		return sv::StringConvert::convert(info.name, 128);
+	};
 	const auto audio_in_count  = std::max(0, component->getBusCount(sv::kAudio, sv::kInput));
 	const auto audio_out_count = std::max(0, component->getBusCount(sv::kAudio, sv::kOutput));
 	for (Steinberg::int32 i = 0; i < audio_in_count; i++)  { out.audio_inputs.push_back(get_channels(sv::kInput, i)); }
 	for (Steinberg::int32 i = 0; i < audio_out_count; i++) { out.audio_outputs.push_back(get_channels(sv::kOutput, i)); }
-	out.event_inputs  = std::max(0, component->getBusCount(sv::kEvent, sv::kInput));
-	out.event_outputs = std::max(0, component->getBusCount(sv::kEvent, sv::kOutput));
+	out.event_input_count  = std::max(0, component->getBusCount(sv::kEvent, sv::kInput));
+	out.event_output_count = std::max(0, component->getBusCount(sv::kEvent, sv::kOutput));
+	for (Steinberg::int32 i = 0; i < std::min<Steinberg::int32>(out.event_input_count, MAX_NOTE_PORTS); i++) {
+		out.event_inputs.push_back(get_name(sv::kInput, i));
+		out.input_dialects.push_back(VST3_NOTE_DIALECTS);
+	}
+	for (Steinberg::int32 i = 0; i < std::min<Steinberg::int32>(out.event_output_count, MAX_NOTE_PORTS); i++) {
+		out.event_outputs.push_back(get_name(sv::kOutput, i));
+	}
 	return out;
 }
 
@@ -277,8 +303,8 @@ static
 auto activate_buses(ez::main_t, sv::IComponent* component, const bus_info& buses) -> void {
 	for (size_t i = 0; i < buses.audio_inputs.size(); i++)  { component->activateBus(sv::kAudio, sv::kInput, Steinberg::int32(i), true); }
 	for (size_t i = 0; i < buses.audio_outputs.size(); i++) { component->activateBus(sv::kAudio, sv::kOutput, Steinberg::int32(i), true); }
-	for (int32_t i = 0; i < buses.event_inputs; i++)        { component->activateBus(sv::kEvent, sv::kInput, i, true); }
-	for (int32_t i = 0; i < buses.event_outputs; i++)       { component->activateBus(sv::kEvent, sv::kOutput, i, true); }
+	for (int32_t i = 0; i < buses.event_input_count; i++)   { component->activateBus(sv::kEvent, sv::kInput, i, true); }
+	for (int32_t i = 0; i < buses.event_output_count; i++)  { component->activateBus(sv::kEvent, sv::kOutput, i, true); }
 }
 
 // The buffers for the buses in one direction. The first MAX_AUDIO_PORTS use the shared memory (see make_channel_buffers.)
@@ -331,11 +357,47 @@ auto make_audio(ez::main_t, const shm::device& shm, const bus_info& buses) -> st
 }
 
 [[nodiscard]] static
+// Asks the controller which parameter each MIDI controller is mapped to (see midi_mapping.)
+auto retrieve_midi_mapping(ez::main_t, sv::IEditController* controller, const bus_info& buses) -> midi_mapping {
+	midi_mapping out;
+	const auto mapping = Steinberg::U::cast<sv::IMidiMapping>(controller);
+	if (!mapping || buses.event_inputs.empty()) {
+		return out;
+	}
+	out.buses = int32_t(buses.event_inputs.size());
+	out.ids.assign(size_t(out.buses) * midi_mapping::CHANNELS * midi_mapping::CONTROLLERS, -1);
+	for (int32_t bus = 0; bus < out.buses; bus++) {
+		for (int16_t channel = 0; channel < midi_mapping::CHANNELS; channel++) {
+			for (int32_t ctrl = 0; ctrl < midi_mapping::CONTROLLERS; ctrl++) {
+				sv::ParamID id = 0;
+				if (mapping->getMidiControllerAssignment(bus, channel, sv::CtrlNumber(ctrl), id) == Steinberg::kResultTrue) {
+					out.ids[(size_t(bus) * midi_mapping::CHANNELS + size_t(channel)) * midi_mapping::CONTROLLERS + size_t(ctrl)] = id;
+				}
+			}
+		}
+	}
+	return out;
+}
+
+[[nodiscard]] static
 auto make_device_port_info(ez::main_t, const vst3::device& dev) -> device_port_info {
 	scuff::device_port_info info;
 	info.audio_input_port_count  = std::min(dev.service.buses->audio_inputs.size(), size_t(MAX_AUDIO_PORTS));
 	info.audio_output_port_count = std::min(dev.service.buses->audio_outputs.size(), size_t(MAX_AUDIO_PORTS));
-	// Notes and MIDI aren't done yet, so no note ports are reported.
+	const auto to_ports = [](const std::vector<std::string>& names) {
+		std::vector<scuff::note_port_info> out;
+		for (size_t i = 0; i < names.size(); i++) {
+			scuff::note_port_info port;
+			port.id                 = uint32_t(i);
+			port.supported_dialects = VST3_NOTE_DIALECTS;
+			port.preferred_dialect  = scuff::note_dialects::clap;
+			port.name               = names[i];
+			out.push_back(std::move(port));
+		}
+		return out;
+	};
+	info.note_inputs  = to_ports(dev.service.buses->event_inputs);
+	info.note_outputs = to_ports(dev.service.buses->event_outputs);
 	return info;
 }
 
@@ -369,36 +431,466 @@ auto add_param_change(Steinberg::Vst::ParameterChanges* changes, sv::ParamID id,
 	}
 }
 
+// Notes and MIDI in ///////////////////////////////////////////////////////////////////////////////////////////////
+
 static
-// The host's parameter changes for this cycle: the ones which came in the shared memory, and the ones which came from
-// the main thread (the controller's edits, and those made while the device was inactive.) The controller is told about
-// the ones from the shared memory.
-auto prepare_input_params(ez::audio_t, const sbox::device& dev, const vst3::device& vst3_dev, device_service_audio* audio) -> void {
+auto add_event(device_service_audio* audio, const sv::Event& event) -> void {
+	if (audio->converted_events.size() < audio->converted_events.capacity()) {
+		audio->converted_events.push_back(event);
+	}
+}
+
+[[nodiscard]] static
+auto make_event(Steinberg::int32 offset, int16_t port, sv::Event::EventTypes type) -> sv::Event {
+	sv::Event e{};
+	e.busIndex     = port;
+	e.sampleOffset = offset;
+	e.flags        = sv::Event::kIsLive;
+	e.type         = Steinberg::uint16(type);
+	return e;
+}
+
+// Whether an event which may have wildcards (-1) for its port, channel and key is about this note.
+[[nodiscard]] static
+auto matches(const active_note& note, int32_t note_id, int16_t port, int16_t channel, int16_t key) -> bool {
+	if (note_id != -1) {
+		return note.note_id == note_id;
+	}
+	return (port == -1 || note.port == port) && (channel == -1 || note.channel == channel) && (key == -1 || note.key == key);
+}
+
+static
+auto note_on(device_service_audio* audio, Steinberg::int32 offset, const scuff::events::note& e) -> void {
+	if (e.port_index < 0 || e.channel < 0 || e.channel > 15 || e.key < 0 || e.key > 127) {
+		return;
+	}
+	auto note_id = e.note_id;
+	if (note_id == -1) {
+		note_id = audio->next_note_id;
+		audio->next_note_id = audio->next_note_id == std::numeric_limits<int32_t>::max() ? 0x40000000 : audio->next_note_id + 1;
+	}
+	if (audio->active_notes.size() < audio->active_notes.capacity()) {
+		audio->active_notes.push_back({e.port_index, e.channel, e.key, note_id});
+	}
+	auto ev = make_event(offset, e.port_index, sv::Event::kNoteOnEvent);
+	ev.noteOn.channel  = e.channel;
+	ev.noteOn.pitch    = e.key;
+	ev.noteOn.tuning   = 0.0f;
+	ev.noteOn.velocity = float(std::clamp(e.velocity, 0.0, 1.0));
+	ev.noteOn.length   = 0;
+	ev.noteOn.noteId   = note_id;
+	add_event(audio, ev);
+}
+
+// A note off (or choke) goes to every note it's about: VST3 has no wildcards, so one with any is a note off for each of
+// the notes the host knows of which it matches.
+static
+auto note_off(device_service_audio* audio, Steinberg::int32 offset, int32_t note_id, int16_t port, int16_t channel, int16_t key, double velocity) -> void {
+	auto& notes = audio->active_notes;
+	auto found  = false;
+	for (size_t i = 0; i < notes.size();) {
+		if (!matches(notes[i], note_id, port, channel, key)) {
+			i++;
+			continue;
+		}
+		found = true;
+		auto ev = make_event(offset, notes[i].port, sv::Event::kNoteOffEvent);
+		ev.noteOff.channel  = notes[i].channel;
+		ev.noteOff.pitch    = notes[i].key;
+		ev.noteOff.velocity = float(std::clamp(velocity, 0.0, 1.0));
+		ev.noteOff.noteId   = notes[i].note_id;
+		ev.noteOff.tuning   = 0.0f;
+		add_event(audio, ev);
+		notes.erase(notes.begin() + std::ptrdiff_t(i));
+	}
+	// A note the host didn't start (or has forgotten), which says exactly which it is, still gets its note off.
+	if (!found && port >= 0 && channel >= 0 && channel <= 15 && key >= 0 && key <= 127) {
+		auto ev = make_event(offset, port, sv::Event::kNoteOffEvent);
+		ev.noteOff.channel  = channel;
+		ev.noteOff.pitch    = key;
+		ev.noteOff.velocity = float(std::clamp(velocity, 0.0, 1.0));
+		ev.noteOff.noteId   = note_id;
+		add_event(audio, ev);
+	}
+}
+
+// VST3's note expression types (ivstnoteexpression.h), and how a value of scuff's (CLAP's) is made into one of VST3's.
+// Pressure isn't a note expression in VST3, it's an event of its own (kPolyPressureEvent.)
+[[nodiscard]] static
+auto to_vst3_expression(scuff::events::note_expression_id id, double value) -> std::optional<std::pair<sv::NoteExpressionTypeID, double>> {
+	using eid = scuff::events::note_expression_id;
+	switch (id) {
+		// CLAP's volume is a gain, 0..4. VST3's is normalized: plain = 20 * log(4 * norm), so norm = gain / 4.
+		case eid::volume:     { return std::pair{sv::NoteExpressionTypeID(sv::kVolumeTypeID), std::clamp(value / 4.0, 0.0, 1.0)}; }
+		case eid::pan:        { return std::pair{sv::NoteExpressionTypeID(sv::kPanTypeID), std::clamp(value, 0.0, 1.0)}; }
+		// CLAP's tuning is in semitones, -120..120. VST3's is normalized, with 0.5 meaning none, over 240 semitones.
+		case eid::tuning:     { return std::pair{sv::NoteExpressionTypeID(sv::kTuningTypeID), std::clamp(0.5 + value / 240.0, 0.0, 1.0)}; }
+		// VST3 gives these no fixed range (it's the plugin's), so CLAP's 0..1 goes as it is.
+		case eid::vibrato:    { return std::pair{sv::NoteExpressionTypeID(sv::kVibratoTypeID), std::clamp(value, 0.0, 1.0)}; }
+		case eid::expression: { return std::pair{sv::NoteExpressionTypeID(sv::kExpressionTypeID), std::clamp(value, 0.0, 1.0)}; }
+		case eid::brightness: { return std::pair{sv::NoteExpressionTypeID(sv::kBrightnessTypeID), std::clamp(value, 0.0, 1.0)}; }
+		default:              { return std::nullopt; }
+	}
+}
+
+// An expression goes to every note it's about (see note_off.) VST3 addresses a note's expressions by its note ID only.
+static
+auto note_expression(device_service_audio* audio, Steinberg::int32 offset, const scuff::events::note_expression& e) -> void {
+	const auto value = std::isfinite(e.value) ? e.value : 0.0;
+	for (const auto& note : audio->active_notes) {
+		if (!matches(note, e.note_id, e.port_index, e.channel, e.key)) {
+			continue;
+		}
+		if (e.id == scuff::events::note_expression_id::pressure) {
+			auto ev = make_event(offset, note.port, sv::Event::kPolyPressureEvent);
+			ev.polyPressure.channel  = note.channel;
+			ev.polyPressure.pitch    = note.key;
+			ev.polyPressure.pressure = float(std::clamp(value, 0.0, 1.0));
+			ev.polyPressure.noteId   = note.note_id;
+			add_event(audio, ev);
+			continue;
+		}
+		const auto converted = to_vst3_expression(e.id, value);
+		if (!converted) {
+			return;
+		}
+		auto ev = make_event(offset, note.port, sv::Event::kNoteExpressionValueEvent);
+		ev.noteExpressionValue.typeId = converted->first;
+		ev.noteExpressionValue.noteId = note.note_id;
+		ev.noteExpressionValue.value  = converted->second;
+		add_event(audio, ev);
+	}
+}
+
+static
+auto note(device_service_audio* audio, Steinberg::int32 offset, const scuff::events::note& e) -> void {
+	switch (e.header.event_type) {
+		case scuff::events::type::note_on:    { note_on(audio, offset, e); return; }
+		case scuff::events::type::note_off:   { note_off(audio, offset, e.note_id, e.port_index, e.channel, e.key, e.velocity); return; }
+		case scuff::events::type::note_choke: { note_off(audio, offset, e.note_id, e.port_index, e.channel, e.key, 0.0); return; }
+		default:                              { return; }
+	}
+}
+
+// A MIDI controller (or pitch bend, channel pressure or program change) goes to the parameter it's mapped to, if it's
+// mapped to one. The controller is told too.
+static
+auto midi_controller(const sbox::device& dev, const vst3::device& vst3_dev, device_service_audio* audio, Steinberg::int32 offset, int32_t port, int32_t channel, int32_t controller, double value) -> void {
+	const auto id = vst3_dev.midi_map->find(port, channel, controller);
+	if (!id) {
+		return;
+	}
+	add_param_change(&audio->input_params, *id, offset, value);
+	std::ignore = vst3_dev.service.data->to_controller.try_enqueue({*id, value});
+	dev.service->dirty_marker++;
+}
+
+static
+auto midi(const sbox::device& dev, const vst3::device& vst3_dev, device_service_audio* audio, Steinberg::int32 offset, const scuff::events::midi& e) -> void {
+	const auto status  = int32_t(e.data[0] & 0xF0);
+	const auto channel = int32_t(e.data[0] & 0x0F);
+	const auto data1   = int32_t(e.data[1] & 0x7F);
+	const auto data2   = int32_t(e.data[2] & 0x7F);
+	switch (status) {
+		case 0x80: case 0x90: case 0xA0: {
+			// Note on, note off and polyphonic key pressure are events in VST3. They go the same way as scuff's own.
+			const auto converted = note_routing::detail::midi1_to_note(e);
+			if (!converted) { return; }
+			if (const auto n = std::get_if<scuff::events::note>(&*converted))            { note(audio, offset, *n); }
+			if (const auto x = std::get_if<scuff::events::note_expression>(&*converted)) { note_expression(audio, offset, *x); }
+			return;
+		}
+		case 0xB0: { midi_controller(dev, vst3_dev, audio, offset, e.port_index, channel, data1, double(data2) / 127.0); return; }
+		case 0xD0: { midi_controller(dev, vst3_dev, audio, offset, e.port_index, channel, sv::kAfterTouch, double(data1) / 127.0); return; }
+		case 0xE0: { midi_controller(dev, vst3_dev, audio, offset, e.port_index, channel, sv::kPitchBend, double(data1 | (data2 << 7)) / 16383.0); return; }
+		case 0xC0: {
+			// The program is a step of the parameter it's mapped to.
+			const auto id = vst3_dev.midi_map->find(e.port_index, channel, sv::kCtrlProgramChange);
+			if (!id) { return; }
+			const auto index = dev.param_index.find(*id);
+			const auto steps = index ? dev.param_info[*index].step_count : 0u;
+			const auto value = steps > 0 ? double(std::min<uint32_t>(uint32_t(data1), steps)) / double(steps) : double(data1) / 127.0;
+			midi_controller(dev, vst3_dev, audio, offset, e.port_index, channel, sv::kCtrlProgramChange, value);
+			return;
+		}
+		default: {
+			return;
+		}
+	}
+}
+
+static
+// A MIDI 2.0 message. One which wraps a MIDI 1.0 channel voice message (UMP message type 2) goes as that. A MIDI 2.0
+// channel voice message (type 4) goes the same way, with its higher resolution values. Nothing else means anything to a
+// VST3 plugin.
+auto midi2(const sbox::device& dev, const vst3::device& vst3_dev, device_service_audio* audio, Steinberg::int32 offset, const scuff::events::midi2& e) -> void {
+	const auto message_type = e.data[0] >> 28;
+	if (message_type == 0x2) {
+		if (const auto m = note_routing::detail::midi2_to_midi1(e)) {
+			midi(dev, vst3_dev, audio, offset, *m);
+		}
+		return;
+	}
+	if (message_type != 0x4) {
+		return;
+	}
+	const auto status   = int32_t((e.data[0] >> 20) & 0xF);
+	const auto channel  = int16_t((e.data[0] >> 16) & 0xF);
+	const auto index    = int32_t((e.data[0] >> 8) & 0x7F); // The key, or the controller.
+	const auto value32  = double(e.data[1]) / 4294967295.0;
+	const auto velocity = double(e.data[1] >> 16) / 65535.0;
+	switch (status) {
+		case 0x9: case 0x8: {
+			// A MIDI 2.0 note on with a velocity of zero is a note on (unlike MIDI 1.0's.)
+			const auto on = status == 0x9;
+			auto n = scuff::events::note{};
+			n.header     = {e.header.time, on ? scuff::events::type::note_on : scuff::events::type::note_off, e.header.flags};
+			n.note_id    = -1;
+			n.port_index = int16_t(e.port_index);
+			n.channel    = channel;
+			n.key        = int16_t(index);
+			n.velocity   = velocity;
+			note(audio, offset, n);
+			return;
+		}
+		case 0xA: {
+			auto x = scuff::events::note_expression{};
+			x.header     = {e.header.time, scuff::events::type::note_expression, e.header.flags};
+			x.id         = scuff::events::note_expression_id::pressure;
+			x.note_id    = -1;
+			x.port_index = int16_t(e.port_index);
+			x.channel    = channel;
+			x.key        = int16_t(index);
+			x.value      = value32;
+			note_expression(audio, offset, x);
+			return;
+		}
+		case 0xB: { midi_controller(dev, vst3_dev, audio, offset, e.port_index, channel, index, value32); return; }
+		case 0xD: { midi_controller(dev, vst3_dev, audio, offset, e.port_index, channel, sv::kAfterTouch, value32); return; }
+		case 0xE: { midi_controller(dev, vst3_dev, audio, offset, e.port_index, channel, sv::kPitchBend, value32); return; }
+		case 0xC: {
+			// The program is in the second word. It's a step of the parameter it's mapped to.
+			const auto program = int32_t((e.data[1] >> 24) & 0x7F);
+			const auto id      = vst3_dev.midi_map->find(e.port_index, channel, sv::kCtrlProgramChange);
+			if (!id) { return; }
+			const auto param = dev.param_index.find(*id);
+			const auto steps = param ? dev.param_info[*param].step_count : 0u;
+			const auto value = steps > 0 ? double(std::min<uint32_t>(uint32_t(program), steps)) / double(steps) : double(program) / 127.0;
+			midi_controller(dev, vst3_dev, audio, offset, e.port_index, channel, sv::kCtrlProgramChange, value);
+			return;
+		}
+		default: {
+			return;
+		}
+	}
+}
+
+static
+// `bytes` has to last until the plugin has processed the event.
+auto sysex(device_service_audio* audio, Steinberg::int32 offset, uint16_t port, const uint8_t* bytes, uint32_t size) -> void {
+	if (size == 0 || size > scuff::events::MAX_SYSEX_SIZE) {
+		return;
+	}
+	auto ev = make_event(offset, int16_t(port), sv::Event::kDataEvent);
+	ev.data.type  = sv::DataEvent::kMidiSysEx;
+	ev.data.size  = size;
+	ev.data.bytes = bytes;
+	add_event(audio, ev);
+}
+
+static
+// The host's events for this cycle: the parameter changes go into the processor's input parameter changes, along with the
+// ones which came from the main thread (the controller's edits, and those made while the device was inactive), and the
+// notes and MIDI become VST3 events. The controller is told about the parameter changes from the shared memory.
+auto prepare_inputs(ez::audio_t, const sbox::device& dev, const vst3::device& vst3_dev, device_service_audio* audio) -> void {
 	auto& data = *vst3_dev.service.data;
 	audio->input_params.clearQueue();
+	audio->input_events.clear();
+	audio->converted_events.clear();
 	param_change change;
 	while (data.to_processor.try_dequeue(change)) {
 		add_param_change(&audio->input_params, change.id, 0, change.value);
 	}
+	// The plugin was asked to stop every note (panic.) VST3 has no reset, so it's given a note off for each one the host
+	// knows of.
+	if (is_flag_set(*data.atomic_flags, device_atomic_flags::schedule_panic)) {
+		unset_flags(data.atomic_flags, device_atomic_flags::schedule_panic);
+		note_off(audio, 0, -1, -1, -1, -1, 0.0);
+	}
 	auto& source = audio->shm_input_events;
 	read_shm_events_in(dev, &source);
 	dev.service->shm.data->events_in.clear();
-	const auto frames = audio->process.numSamples;
+	const auto frames   = audio->process.numSamples;
+	const auto& ports   = vst3_dev.service.buses->input_dialects;
 	for (const auto& event : source) {
 		// Events come from the client, through the shared memory, so they aren't trusted. One which doesn't make sense is
-		// dropped. (Only parameter values are done so far.)
-		const auto pv = std::get_if<scuff::events::param_value>(&event);
-		if (!pv || pv->param >= dev.param_info.size()) {
+		// dropped. An event which is timed after the end of the vector would never be seen by the plugin.
+		const auto time   = std::visit([](const auto& e) { return e.header.time; }, event);
+		const auto offset = Steinberg::int32(std::min<uint32_t>(time, frames > 0 ? uint32_t(frames - 1) : 0u));
+		if (const auto pv = std::get_if<scuff::events::param_value>(&event)) {
+			if (pv->param >= dev.param_info.size()) {
+				continue;
+			}
+			const auto& info = dev.param_info[pv->param];
+			const auto id    = sv::ParamID(info.id.value);
+			const auto value = to_normalized(info, pv->value);
+			add_param_change(&audio->input_params, id, offset, value);
+			std::ignore = data.to_controller.try_enqueue({id, value});
+			dev.service->dirty_marker++;
 			continue;
 		}
-		const auto& info  = dev.param_info[pv->param];
-		const auto id     = sv::ParamID(info.id.value);
-		const auto value  = to_normalized(info, pv->value);
-		const auto offset = Steinberg::int32(std::min<uint32_t>(pv->header.time, frames > 0 ? uint32_t(frames - 1) : 0u));
-		add_param_change(&audio->input_params, id, offset, value);
-		std::ignore = data.to_controller.try_enqueue({id, value});
-		dev.service->dirty_marker++;
+		if (!note_routing::is_note_event(event)) {
+			continue; // (Parameter modulation and gestures have no VST3 equivalent. Transport isn't done yet.)
+		}
+		// A note or MIDI event goes to one of the plugin's event buses (or is dropped if it doesn't have that one.)
+		const auto routed = note_routing::route({ports.data(), ports.size()}, event);
+		if (!routed) {
+			continue;
+		}
+		if (const auto n = std::get_if<scuff::events::note>(&*routed))            { note(audio, offset, *n); continue; }
+		if (const auto x = std::get_if<scuff::events::note_expression>(&*routed)) { note_expression(audio, offset, *x); continue; }
+		if (const auto m = std::get_if<scuff::events::midi>(&*routed))            { midi(dev, vst3_dev, audio, offset, *m); continue; }
+		if (const auto m = std::get_if<scuff::events::midi2>(&*routed))           { midi2(dev, vst3_dev, audio, offset, *m); continue; }
+		// The bytes of a sysex event have to be somewhere which lasts until the plugin has processed it. The routed
+		// copy isn't, but the original (in shm_input_events) is.
+		if (const auto s = std::get_if<scuff::events::midi_sysex>(&event); s && std::holds_alternative<scuff::events::midi_sysex>(*routed)) {
+			sysex(audio, offset, s->port_index, s->buffer, s->size);
+			continue;
+		}
 	}
+	// Plugins expect events in order.
+	std::stable_sort(audio->converted_events.begin(), audio->converted_events.end(), [](const sv::Event& a, const sv::Event& b) { return a.sampleOffset < b.sampleOffset; });
+	for (auto& e : audio->converted_events) {
+		audio->input_events.addEvent(e);
+	}
+}
+
+// Notes and MIDI out //////////////////////////////////////////////////////////////////////////////////////////////
+
+[[nodiscard]] static
+auto from_vst3_expression(sv::NoteExpressionTypeID type, double value) -> std::optional<std::pair<scuff::events::note_expression_id, double>> {
+	using eid = scuff::events::note_expression_id;
+	switch (type) {
+		case sv::kVolumeTypeID:     { return std::pair{eid::volume, value * 4.0}; }
+		case sv::kPanTypeID:        { return std::pair{eid::pan, value}; }
+		case sv::kTuningTypeID:     { return std::pair{eid::tuning, (value - 0.5) * 240.0}; }
+		case sv::kVibratoTypeID:    { return std::pair{eid::vibrato, value}; }
+		case sv::kExpressionTypeID: { return std::pair{eid::expression, value}; }
+		case sv::kBrightnessTypeID: { return std::pair{eid::brightness, value}; }
+		default:                    { return std::nullopt; }
+	}
+}
+
+[[nodiscard]] static
+// The event the plugin output, as one of scuff's. Nothing if there's no such thing.
+auto from_vst3(const sv::Event& e) -> std::optional<scuff::event> {
+	using t = scuff::events::type;
+	const auto header = [&e](t type) { return scuff::events::header{uint32_t(std::max(0, e.sampleOffset)), type, 0}; };
+	const auto port   = int16_t(e.busIndex);
+	switch (e.type) {
+		case sv::Event::kNoteOnEvent:
+		case sv::Event::kNoteOffEvent: {
+			const auto on = e.type == sv::Event::kNoteOnEvent;
+			scuff::events::note out{};
+			out.header     = header(on ? t::note_on : t::note_off);
+			out.note_id    = on ? e.noteOn.noteId : e.noteOff.noteId;
+			out.port_index = port;
+			out.channel    = on ? e.noteOn.channel : e.noteOff.channel;
+			out.key        = on ? e.noteOn.pitch : e.noteOff.pitch;
+			out.velocity   = on ? e.noteOn.velocity : e.noteOff.velocity;
+			return out;
+		}
+		case sv::Event::kPolyPressureEvent: {
+			scuff::events::note_expression out{};
+			out.header     = header(t::note_expression);
+			out.id         = scuff::events::note_expression_id::pressure;
+			out.note_id    = e.polyPressure.noteId;
+			out.port_index = port;
+			out.channel    = e.polyPressure.channel;
+			out.key        = e.polyPressure.pitch;
+			out.value      = e.polyPressure.pressure;
+			return out;
+		}
+		case sv::Event::kNoteExpressionValueEvent: {
+			const auto converted = from_vst3_expression(e.noteExpressionValue.typeId, e.noteExpressionValue.value);
+			if (!converted) {
+				return std::nullopt;
+			}
+			// Addressed by note ID only, as VST3 does it.
+			scuff::events::note_expression out{};
+			out.header     = header(t::note_expression);
+			out.id         = converted->first;
+			out.note_id    = e.noteExpressionValue.noteId;
+			out.port_index = port;
+			out.channel    = -1;
+			out.key        = -1;
+			out.value      = converted->second;
+			return out;
+		}
+		case sv::Event::kDataEvent: {
+			// The plugin only keeps the bytes until its next process() call, so they're copied now.
+			if (e.data.type != sv::DataEvent::kMidiSysEx || !e.data.bytes || e.data.size == 0 || e.data.size > scuff::events::MAX_SYSEX_SIZE) {
+				return std::nullopt;
+			}
+			scuff::events::midi_sysex out{};
+			out.header     = header(t::midi_sysex);
+			out.port_index = uint16_t(std::max<int16_t>(port, 0));
+			out.size       = e.data.size;
+			std::copy_n(e.data.bytes, e.data.size, out.buffer);
+			return out;
+		}
+		case sv::Event::kLegacyMIDICCOutEvent: {
+			const auto& cc      = e.midiCCOut;
+			const auto channel  = uint8_t(cc.channel & 0x0F);
+			scuff::events::midi out{};
+			out.header     = header(t::midi);
+			out.port_index = uint16_t(std::max<int16_t>(port, 0));
+			if (cc.controlNumber < 128) {
+				out.data[0] = uint8_t(0xB0 | channel);
+				out.data[1] = uint8_t(cc.controlNumber);
+				out.data[2] = uint8_t(cc.value & 0x7F);
+			}
+			else if (cc.controlNumber == sv::kAfterTouch) {
+				out.data[0] = uint8_t(0xD0 | channel);
+				out.data[1] = uint8_t(cc.value & 0x7F);
+			}
+			else if (cc.controlNumber == sv::kPitchBend) {
+				out.data[0] = uint8_t(0xE0 | channel);
+				out.data[1] = uint8_t(cc.value & 0x7F);
+				out.data[2] = uint8_t(cc.value2 & 0x7F);
+			}
+			else if (cc.controlNumber == sv::kCtrlProgramChange) {
+				out.data[0] = uint8_t(0xC0 | channel);
+				out.data[1] = uint8_t(cc.value & 0x7F);
+			}
+			else {
+				return std::nullopt;
+			}
+			return out;
+		}
+		default: {
+			return std::nullopt;
+		}
+	}
+}
+
+static
+// The plugin's output events go to the client, through the shared memory.
+auto take_output_events(ez::audio_t, const sbox::device& dev, device_service_audio* audio) -> void {
+	auto& events_out = dev.service->shm.data->events_out;
+	const auto count = audio->output_events.getEventCount();
+	for (Steinberg::int32 i = 0; i < count; i++) {
+		sv::Event e{};
+		if (audio->output_events.getEvent(i, e) != Steinberg::kResultOk) {
+			continue;
+		}
+		if (const auto converted = from_vst3(e)) {
+			if (!events_out.push_back(*converted)) {
+				break;
+			}
+		}
+	}
+	audio->output_events.clear();
 }
 
 static
@@ -453,8 +945,7 @@ auto process(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void
 	}
 	const auto audio  = vst3_dev.service.audio.get();
 	const auto config = shm::get_config(dev.service->shm);
-	prepare_input_params(ez::audio, dev, vst3_dev, audio);
-	audio->input_events.clear();
+	prepare_inputs(ez::audio, dev, vst3_dev, audio);
 	audio->output_events.clear();
 	copy_wide_inputs(ez::audio, config, audio->input_channels);
 	const auto result = data.processor->process(audio->process);
@@ -464,7 +955,7 @@ auto process(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void
 		zero_outputs(ez::audio, dev.service->shm);
 	}
 	take_output_params(ez::audio, dev, vst3_dev, audio);
-	audio->output_events.clear();
+	take_output_events(ez::audio, dev, audio);
 	audio->context.projectTimeSamples    += audio->process.numSamples;
 	audio->context.continousTimeSamples  += audio->process.numSamples;
 }
@@ -527,6 +1018,8 @@ auto activate(ez::main_t, sbox::app* app, id::device dev_id, double sr, scuff::r
 	audio.process.processMode = setup.processMode;
 	audio.context             = {};
 	audio.context.sampleRate  = sr;
+	// A plugin which is activated again starts with no notes.
+	audio.active_notes.clear();
 	if (data.component->setActive(true) != Steinberg::kResultOk) {
 		return false;
 	}
@@ -683,11 +1176,13 @@ auto rescan_buses(ez::main_t, sbox::app* app, id::device dev_id) -> bool {
 	const auto vst3_dev = m.vst3_devices.at(dev_id);
 	const auto buses    = retrieve_bus_info(ez::main, vst3_dev.service.data->component);
 	activate_buses(ez::main, vst3_dev.service.data->component, buses);
-	auto audio = make_audio(ez::main, dev.service->shm, buses);
-	app->model.update_publish(ez::main, [dev_id, &buses, &audio](model&& m) {
+	auto audio      = make_audio(ez::main, dev.service->shm, buses);
+	const auto map  = retrieve_midi_mapping(ez::main, vst3_dev.service.data->controller, buses);
+	app->model.update_publish(ez::main, [dev_id, &buses, &audio, &map](model&& m) {
 		auto v = m.vst3_devices.at(dev_id);
 		v.service.buses = buses;
 		v.service.audio = audio;
+		v.midi_map      = map;
 		m.vst3_devices  = m.vst3_devices.insert(v);
 		return m;
 	});
@@ -730,8 +1225,30 @@ auto do_restart(ez::main_t, sbox::app* app, id::device dev_id, int32_t flags) ->
 	if (flags & sv::kParamTitlesChanged) {
 		rescan_params(ez::main, app, dev_id);
 	}
-	// kParamValuesChanged: nothing is kept of the values, which are asked for when they're wanted. The rest (MIDI CC
-	// assignments, note expressions, bus names, key switches, routing...) aren't done yet.
+	if ((flags & sv::kMidiCCAssignmentChanged) && !(flags & sv::kIoChanged)) {
+		// (A rescan of the buses, above, made a new table already.)
+		const auto vst3_dev = app->model.read(ez::main).vst3_devices.at(dev_id);
+		const auto map      = retrieve_midi_mapping(ez::main, vst3_dev.service.data->controller, *vst3_dev.service.buses);
+		app->model.update_publish(ez::main, [dev_id, &map](model&& m) {
+			m.vst3_devices = m.vst3_devices.update(dev_id, [&map](vst3::device v) { v.midi_map = map; return v; });
+			return m;
+		});
+	}
+	if (flags & sv::kIoTitlesChanged) {
+		// The names of the note ports may have changed. (Nothing is done about the audio buses' names, which aren't used.)
+		const auto vst3_dev = app->model.read(ez::main).vst3_devices.at(dev_id);
+		auto buses          = *vst3_dev.service.buses;
+		const auto latest   = retrieve_bus_info(ez::main, vst3_dev.service.data->component);
+		for (size_t i = 0; i < std::min(buses.event_inputs.size(), latest.event_inputs.size()); i++)   { buses.event_inputs[i] = latest.event_inputs[i]; }
+		for (size_t i = 0; i < std::min(buses.event_outputs.size(), latest.event_outputs.size()); i++) { buses.event_outputs[i] = latest.event_outputs[i]; }
+		app->model.update_publish(ez::main, [dev_id, &buses](model&& m) {
+			m.vst3_devices = m.vst3_devices.update(dev_id, [&buses](vst3::device v) { v.service.buses = buses; return v; });
+			return m;
+		});
+		app->msgs_out.lock()->push_back(scuff::msg::out::device_port_info{dev_id.value, make_device_port_info(ez::main, *app, dev_id)});
+	}
+	// kParamValuesChanged: nothing is kept of the values, which are asked for when they're wanted. The rest (note
+	// expressions, key switches, routing...) aren't done yet.
 }
 
 static
@@ -940,6 +1457,7 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::fil
 	vst3_dev.params        = retrieve_params(ez::main, data->controller);
 	vst3_dev.service.buses = buses;
 	vst3_dev.service.audio = make_audio(ez::main, dev.service->shm, buses);
+	vst3_dev.midi_map      = retrieve_midi_mapping(ez::main, data->controller, buses);
 	vst3_dev.service.data  = data;
 	dev.name = vst3_dev.name;
 	dev      = init_local_params(ez::main, std::move(dev), vst3_dev.params);
@@ -955,6 +1473,13 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::fil
 	if (app->mode == sbox::mode::sandbox) {
 		dev.service->shm.seg.remove_when_done = false;
 	}
+}
+
+// VST3 has no reset. The audio thread gives the plugin a note off for every note the host knows it's holding.
+static
+auto panic(ez::main_t, sbox::app* app, id::device dev_id) -> void {
+	const auto dev = app->model.read(ez::main).devices.at(dev_id);
+	set_flags(&dev.service->atomic_flags, device_atomic_flags::schedule_panic);
 }
 
 // The render mode is part of the ProcessSetup, which can only be given to an inactive plugin, so an active one is

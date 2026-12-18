@@ -497,7 +497,7 @@ auto panic(ez::main_t, sbox::app* app, id::device dev_id, double sr) -> void {
 	}
 	switch (dev.type) {
 		case plugin_type::clap: { clap::panic(ez::main, app, dev_id, sr); break; }
-		case plugin_type::vst3: { /* VST3 has no reset. The "all sound off" above is all there is. */ break; }
+		case plugin_type::vst3: { vst3::panic(ez::main, app, dev_id); break; }
 		default:                { throw std::runtime_error("Unsupported device type"); }
 	}
 }

@@ -11,12 +11,16 @@
 #include <pluginterfaces/vst/ivstaudioprocessor.h>
 #include <pluginterfaces/vst/ivstcomponent.h>
 #include <pluginterfaces/vst/ivsteditcontroller.h>
+#include <pluginterfaces/vst/ivstevents.h>
 #include <pluginterfaces/vst/ivstmessage.h>
+#include <pluginterfaces/vst/ivstmidicontrollers.h>
 #include <pluginterfaces/vst/ivstprocesscontext.h>
 #include <public.sdk/source/vst/hosting/eventlist.h>
 #include <public.sdk/source/vst/hosting/parameterchanges.h>
 #include <public.sdk/source/vst/utility/uid.h>
+#include <boost/container/static_vector.hpp>
 #include <atomic>
+#include <optional>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -42,9 +46,49 @@ struct bus_info {
 	// The number of channels of each audio bus.
 	std::vector<int32_t> audio_inputs;
 	std::vector<int32_t> audio_outputs;
-	int32_t event_inputs  = 0;
-	int32_t event_outputs = 0;
+	// The names of the event buses, which are the device's note ports. (Only the first MAX_NOTE_PORTS of them.)
+	std::vector<std::string> event_inputs;
+	std::vector<std::string> event_outputs;
+	// The dialects which each event input takes (scuff::note_dialects flags), for note_routing. VST3 has no dialects:
+	// the host converts note events and MIDI into VST3 events itself, so every port takes both.
+	std::vector<uint32_t> input_dialects;
+	// How many event buses the plugin really has. They all have to be activated, even the ones which aren't used.
+	int32_t event_input_count  = 0;
+	int32_t event_output_count = 0;
 };
+
+// The parameter which each MIDI controller is mapped to, on each event input bus and channel (IMidiMapping.) MIDI CC,
+// pitch bend, channel pressure and program change aren't events in VST3: the host has to turn them into parameter
+// changes. The controller can only be asked on the main thread, so the table is made there, and the audio thread
+// looks things up in it.
+struct midi_mapping {
+	static constexpr int32_t CHANNELS    = 16;
+	static constexpr int32_t CONTROLLERS = Steinberg::Vst::kCountCtrlNumber;
+	int32_t buses = 0;
+	std::vector<int64_t> ids; // [bus][channel][controller]: the ParamID, or -1.
+	[[nodiscard]] auto find(int32_t bus, int32_t channel, int32_t controller) const -> std::optional<Steinberg::Vst::ParamID> {
+		if (bus < 0 || bus >= buses || channel < 0 || channel >= CHANNELS || controller < 0 || controller >= CONTROLLERS) {
+			return std::nullopt;
+		}
+		const auto id = ids[(size_t(bus) * CHANNELS + size_t(channel)) * CONTROLLERS + size_t(controller)];
+		if (id < 0) {
+			return std::nullopt;
+		}
+		return Steinberg::Vst::ParamID(id);
+	}
+};
+
+// A note which the plugin is holding, as far as the host knows. VST3 addresses a note's expressions (and its note off)
+// by its note ID, but scuff's events can address a note by its port, channel and key instead, so the host has to know
+// the ID of each note it has started.
+struct active_note {
+	int16_t port;
+	int16_t channel;
+	int16_t key;
+	int32_t note_id;
+};
+
+static constexpr size_t MAX_ACTIVE_NOTES = 1024;
 
 struct device_flags {
 	enum e {
@@ -79,8 +123,14 @@ struct device_service_audio {
 	Steinberg::Vst::EventList output_events{EVENT_PORT_SIZE};
 	Steinberg::Vst::ProcessContext context{};
 	Steinberg::Vst::ProcessData process{};
-	// The events which the audio thread copied out of the shared memory for this cycle.
+	// The events which the audio thread copied out of the shared memory for this cycle. The sysex events which go to
+	// the plugin point into these, so they last until the next cycle.
 	scuff::event_buffer shm_input_events;
+	// The input events of this cycle, made into VST3 events, before they're sorted.
+	boost::container::static_vector<Steinberg::Vst::Event, EVENT_PORT_SIZE * 2> converted_events;
+	boost::container::static_vector<active_note, MAX_ACTIVE_NOTES> active_notes;
+	// The note IDs which the host gives the notes which come without one. (Out of the way of the ones the client gives.)
+	int32_t next_note_id = 0x40000000;
 };
 
 struct device_service_data {
@@ -135,6 +185,7 @@ struct device {
 	immer::box<std::string> name;
 	// The controller's parameters, in its order. dev.param_info is made from these, so the indices are the same.
 	immer::vector<Steinberg::Vst::ParameterInfo> params;
+	immer::box<vst3::midi_mapping> midi_map;
 	device_service service;
 };
 
