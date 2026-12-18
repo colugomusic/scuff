@@ -7,7 +7,8 @@
 // - The controller's edits (performEdit, from its GUI) go to the processor in the next process() call, and to the client.
 // - The processor's output parameter changes go to the controller on the main thread, and to the client.
 // An inactive processor can't be processed, so the changes made while it's inactive are kept, and it's given them when
-// it's next activated.
+// it's next activated. Loading a state forgets the changes which haven't reached the processor or the controller yet:
+// they came before the state.
 //
 // Parameter values: the client sees a VST3 parameter's value normalized, 0..1, or for a stepped parameter, the
 // step, 0..step_count.
@@ -193,6 +194,63 @@ auto is_active(ez::safe_t, const vst3::device& dev) -> bool {
 	return dev.flags.value & device_flags::active;
 }
 
+// Parameter changes between the processor and the controller ///////////////////////////////////////////////////////
+
+static
+// A change for an active processor, from the main thread. It's given to the processor in the next cycle. If there's no
+// room for it in the queue then it waits on the main thread (see retry_waiting_changes), as do any later changes to the
+// same parameter, so that they reach the processor in order.
+auto send_to_processor(ez::main_t, device_service_data* data, sv::ParamID id, sv::ParamValue value) -> void {
+	const auto generation = data->load_generation.load(std::memory_order_relaxed);
+	if (data->waiting_for_processor.contains(id) || !data->to_processor.try_enqueue({id, value, generation})) {
+		data->waiting_for_processor[id] = value;
+	}
+}
+
+static
+// Once a frame, while the device is active: the changes which didn't fit in the processor's queue are tried again.
+auto retry_waiting_changes(ez::main_t, device_service_data* data) -> void {
+	const auto generation = data->load_generation.load(std::memory_order_relaxed);
+	auto& waiting = data->waiting_for_processor;
+	while (!waiting.empty()) {
+		const auto it = waiting.begin();
+		if (!data->to_processor.try_enqueue({it->first, it->second, generation})) {
+			return;
+		}
+		waiting.erase(it);
+	}
+}
+
+static
+// A change which the controller has to be told about, from the audio thread. It's told on the main thread's next frame
+// (see vst3::update.) Only the latest value of each parameter is kept until then.
+auto send_to_controller(ez::audio_t, device_service_data* data, sv::ParamID id, sv::ParamValue value) -> void {
+	if (!data->to_controller.put(id, value)) {
+		std::ignore = data->to_controller_overflow.try_enqueue({id, value});
+	}
+}
+
+static
+// The changes which the controller hasn't been told about yet are forgotten. (A state has been loaded, which they
+// came before.)
+auto discard_changes_for_controller(ez::main_t, device_service_data* data) -> void {
+	data->to_controller.discard();
+	param_change change;
+	while (data->to_controller_overflow.try_dequeue(change)) {}
+}
+
+static
+// The controller is told what the host and the processor changed.
+auto tell_controller(ez::main_t, device_service_data* data) -> void {
+	data->to_controller.take([data](sv::ParamID id, sv::ParamValue value) {
+		data->controller->setParamNormalized(id, value);
+	});
+	param_change change;
+	while (data->to_controller_overflow.try_dequeue(change)) {
+		data->controller->setParamNormalized(change.id, change.value);
+	}
+}
+
 // The client is told about the controller's edits (its GUI's), as output events, so that it can record automation.
 static
 auto send_edit_to_client(ez::main_t, sbox::app* app, id::device dev_id, sv::ParamID id, std::optional<double> normalized, scuff::events::type type) -> void {
@@ -217,25 +275,25 @@ auto send_edit_to_client(ez::main_t, sbox::app* app, id::device dev_id, sv::Para
 	app->msgs_out.lock()->push_back(scuff::msg::out::device_events{dev_id.value, {event}});
 }
 
-// The plugin's controller calls these on the main thread.
+// The plugin's controller calls these on the main thread (the VST3 "UI thread".) A call from any other thread is
+// ignored, because they touch things which only the main thread may, and the plugin's mistake is reported (once for
+// each function.)
 class component_handler : public Steinberg::U::Implements<Steinberg::U::Directly<sv::IComponentHandler, sv::IComponentHandler2>> {
 public:
 	explicit component_handler(device_service_data* data) : data_{data} {}
 	// The device is being destroyed. A plugin which calls after this is ignored.
 	auto detach() -> void { data_ = nullptr; }
 	Steinberg::tresult PLUGIN_API beginEdit(sv::ParamID id) override {
-		if (!data_) { return Steinberg::kResultFalse; }
+		if (!usable(fn::begin_edit)) { return Steinberg::kResultFalse; }
 		send_edit_to_client(ez::main, data_->app, data_->dev_id, id, std::nullopt, scuff::events::type::param_gesture_begin);
 		return Steinberg::kResultOk;
 	}
 	Steinberg::tresult PLUGIN_API performEdit(sv::ParamID id, sv::ParamValue value) override {
-		if (!data_) { return Steinberg::kResultFalse; }
+		if (!usable(fn::perform_edit)) { return Steinberg::kResultFalse; }
 		value = std::clamp(value, 0.0, 1.0);
 		const auto dev = find(ez::main, *data_->app, data_->dev_id);
 		if (dev && is_active(ez::main, *dev)) {
-			if (!data_->to_processor.try_enqueue({id, value})) {
-				fu::debug_log("WARNING: A parameter edit was dropped because the processor's queue is full.");
-			}
+			send_to_processor(ez::main, data_, id, value);
 		}
 		else {
 			data_->pending_for_processor[id] = value;
@@ -245,19 +303,19 @@ public:
 		return Steinberg::kResultOk;
 	}
 	Steinberg::tresult PLUGIN_API endEdit(sv::ParamID id) override {
-		if (!data_) { return Steinberg::kResultFalse; }
+		if (!usable(fn::end_edit)) { return Steinberg::kResultFalse; }
 		send_edit_to_client(ez::main, data_->app, data_->dev_id, id, std::nullopt, scuff::events::type::param_gesture_end);
 		return Steinberg::kResultOk;
 	}
 	Steinberg::tresult PLUGIN_API restartComponent(Steinberg::int32 flags) override {
-		if (!data_) { return Steinberg::kResultFalse; }
+		if (!usable(fn::restart_component)) { return Steinberg::kResultFalse; }
 		// It's done on the main thread's next frame (see vst3::update), not here, where the plugin is in the middle of
 		// something (it may well be inside a call from the host.)
 		data_->restart_flags.fetch_or(flags);
 		return Steinberg::kResultOk;
 	}
 	Steinberg::tresult PLUGIN_API setDirty(Steinberg::TBool state) override {
-		if (!data_) { return Steinberg::kResultFalse; }
+		if (!usable(fn::set_dirty)) { return Steinberg::kResultFalse; }
 		if (state) { data_->sbox_service->dirty_marker++; }
 		return Steinberg::kResultOk;
 	}
@@ -265,7 +323,28 @@ public:
 	Steinberg::tresult PLUGIN_API startGroupEdit() override                       { return Steinberg::kResultOk; }
 	Steinberg::tresult PLUGIN_API finishGroupEdit() override                      { return Steinberg::kResultOk; }
 private:
+	enum class fn { begin_edit, perform_edit, end_edit, restart_component, set_dirty };
+	// Whether the call can be acted on: the device is still there, and it's the main thread.
+	auto usable(fn f) -> bool {
+		const auto data = data_;
+		if (!data) {
+			return false;
+		}
+		if (data->app->main_thread_id == std::this_thread::get_id()) {
+			return true;
+		}
+		const auto bit = 1u << uint32_t(f);
+		if (!(reported_.fetch_or(bit) & bit)) {
+			static constexpr const char* names[] = {"beginEdit", "performEdit", "endEdit", "restartComponent", "setDirty"};
+			std::array<char, 256> text;
+			const auto end = std::format_to_n(text.data(), text.size() - 1, "Device {} called IComponentHandler::{} from a thread other than the UI thread. The call was ignored.", data->dev_id.value, names[uint32_t(f)]).out;
+			*end = '\0';
+			sbox::log(ez::safe, data->app, data->sbox_service.get(), log_severity::warning, text.data());
+		}
+		return false;
+	}
 	device_service_data* data_;
+	std::atomic<uint32_t> reported_ = 0;
 };
 
 // The editor's frame /////////////////////////////////////////////////////////////////////////////////////////////
@@ -349,6 +428,60 @@ auto retrieve_bus_info(ez::main_t, sv::IComponent* component) -> bus_info {
 		out.event_outputs.push_back(get_name(sv::kOutput, i));
 	}
 	return out;
+}
+
+[[nodiscard]] static
+// The arrangement of a bus with this many channels, if there's one which goes without saying.
+auto speaker_arrangement_for(uint32_t channels) -> std::optional<sv::SpeakerArrangement> {
+	if (channels == 1) { return sv::SpeakerArr::kMono; }
+	if (channels == 2) { return sv::SpeakerArr::kStereo; }
+	return std::nullopt;
+}
+
+static
+// The host proposes the arrangement it wants before the plugin is first activated (setBusArrangements), so that, say, a
+// plugin whose buses are mono until it's told otherwise doesn't play on the left channel only. Every audio bus is
+// proposed the group's channel count, if that's mono or stereo (there's no one arrangement for more channels than that,
+// so the plugin is left as it is then.) A plugin which won't have that for every bus is asked about its main buses only
+// (the first each way), and one which won't have that either keeps what it has (or what it chose instead.) Only while the
+// plugin is inactive, and only when it's made: a plugin which changes its buses later (kIoChanged) has chosen to.
+auto propose_bus_arrangements(ez::main_t, sv::IComponent* component, sv::IAudioProcessor* processor, uint32_t channel_count) -> void {
+	const auto wanted = speaker_arrangement_for(channel_count);
+	if (!wanted) {
+		return;
+	}
+	const auto ins  = std::max(0, component->getBusCount(sv::kAudio, sv::kInput));
+	const auto outs = std::max(0, component->getBusCount(sv::kAudio, sv::kOutput));
+	auto in_arrs    = std::vector<sv::SpeakerArrangement>(size_t(ins));
+	auto out_arrs   = std::vector<sv::SpeakerArrangement>(size_t(outs));
+	const auto read_current = [&] {
+		auto all_wanted = true;
+		for (Steinberg::int32 i = 0; i < ins; i++) {
+			if (processor->getBusArrangement(sv::kInput, i, in_arrs[size_t(i)]) != Steinberg::kResultOk) { in_arrs[size_t(i)] = sv::SpeakerArr::kEmpty; }
+			all_wanted = all_wanted && in_arrs[size_t(i)] == *wanted;
+		}
+		for (Steinberg::int32 i = 0; i < outs; i++) {
+			if (processor->getBusArrangement(sv::kOutput, i, out_arrs[size_t(i)]) != Steinberg::kResultOk) { out_arrs[size_t(i)] = sv::SpeakerArr::kEmpty; }
+			all_wanted = all_wanted && out_arrs[size_t(i)] == *wanted;
+		}
+		return all_wanted;
+	};
+	if (ins + outs == 0 || read_current()) {
+		return;
+	}
+	const auto propose = [&] {
+		return processor->setBusArrangements(in_arrs.data(), ins, out_arrs.data(), outs) == Steinberg::kResultTrue;
+	};
+	std::ranges::fill(in_arrs, *wanted);
+	std::ranges::fill(out_arrs, *wanted);
+	if (propose()) {
+		return;
+	}
+	// The plugin may have changed some of its buses to what it could do instead, so it's asked again from there.
+	std::ignore = read_current();
+	if (ins > 0)  { in_arrs[0]  = *wanted; }
+	if (outs > 0) { out_arrs[0] = *wanted; }
+	std::ignore = propose();
 }
 
 // Every bus is used. (The host has to give the plugin buffers for every bus anyway, active or not, and an inactive one
@@ -478,7 +611,7 @@ auto stop_processing(ez::safe_t, const vst3::device& dev) -> bool {
 }
 
 static
-auto add_param_change(Steinberg::Vst::ParameterChanges* changes, sv::ParamID id, Steinberg::int32 offset, sv::ParamValue value) -> void {
+auto add_param_change(fixed_param_changes* changes, sv::ParamID id, Steinberg::int32 offset, sv::ParamValue value) -> void {
 	Steinberg::int32 index = 0;
 	if (const auto queue = changes->addParameterData(id, index)) {
 		queue->addPoint(offset, value, index);
@@ -487,11 +620,14 @@ auto add_param_change(Steinberg::Vst::ParameterChanges* changes, sv::ParamID id,
 
 // Notes and MIDI in ///////////////////////////////////////////////////////////////////////////////////////////////
 
+// Returns false if there's no room for it this cycle.
 static
-auto add_event(device_service_audio* audio, const sv::Event& event) -> void {
+auto add_event(device_service_audio* audio, const sv::Event& event) -> bool {
 	if (audio->converted_events.size() < audio->converted_events.capacity()) {
 		audio->converted_events.push_back(event);
+		return true;
 	}
+	return false;
 }
 
 [[nodiscard]] static
@@ -519,13 +655,15 @@ auto note_on(device_service_audio* audio, Steinberg::int32 offset, const scuff::
 		return;
 	}
 	auto note_id = e.note_id;
-	if (note_id == -1) {
-		note_id = audio->next_note_id;
-		audio->next_note_id = audio->next_note_id == std::numeric_limits<int32_t>::max() ? 0x40000000 : audio->next_note_id + 1;
-	}
 	if (audio->active_notes.size() < audio->active_notes.capacity()) {
+		if (note_id == -1) {
+			note_id = audio->next_note_id;
+			audio->next_note_id = audio->next_note_id == std::numeric_limits<int32_t>::max() ? 0x40000000 : audio->next_note_id + 1;
+		}
 		audio->active_notes.push_back({e.port_index, e.channel, e.key, note_id, e.note_id == -1});
 	}
+	// Otherwise the host can't keep track of the note. One without an ID goes without one, so that its note off (which
+	// can only say which note it's for by its port, channel and key) is for the same note.
 	auto ev = make_event(offset, e.port_index, sv::Event::kNoteOnEvent);
 	ev.noteOn.channel  = e.channel;
 	ev.noteOn.pitch    = e.key;
@@ -537,9 +675,11 @@ auto note_on(device_service_audio* audio, Steinberg::int32 offset, const scuff::
 }
 
 // A note off (or choke) goes to every note it's about: VST3 has no wildcards, so one with any is a note off for each of
-// the notes the host knows of which it matches.
+// the notes the host knows of which it matches. A note is only forgotten once its note off has gone, so if there isn't
+// room for them all this cycle, the rest are still known of (and a panic gets them next time.) Returns false if any
+// were left.
 static
-auto note_off(device_service_audio* audio, Steinberg::int32 offset, int32_t note_id, int16_t port, int16_t channel, int16_t key, double velocity) -> void {
+auto note_off(device_service_audio* audio, Steinberg::int32 offset, int32_t note_id, int16_t port, int16_t channel, int16_t key, double velocity) -> bool {
 	auto& notes = audio->active_notes;
 	auto found  = false;
 	for (size_t i = 0; i < notes.size();) {
@@ -554,7 +694,9 @@ auto note_off(device_service_audio* audio, Steinberg::int32 offset, int32_t note
 		ev.noteOff.velocity = float(std::clamp(velocity, 0.0, 1.0));
 		ev.noteOff.noteId   = notes[i].note_id;
 		ev.noteOff.tuning   = 0.0f;
-		add_event(audio, ev);
+		if (!add_event(audio, ev)) {
+			return false;
+		}
 		if (notes[i].host_id && audio->ended_host_notes.size() < audio->ended_host_notes.capacity()) {
 			audio->ended_host_notes.push_back(notes[i]);
 		}
@@ -567,8 +709,9 @@ auto note_off(device_service_audio* audio, Steinberg::int32 offset, int32_t note
 		ev.noteOff.pitch    = key;
 		ev.noteOff.velocity = float(std::clamp(velocity, 0.0, 1.0));
 		ev.noteOff.noteId   = note_id;
-		add_event(audio, ev);
+		return add_event(audio, ev);
 	}
+	return true;
 }
 
 // VST3's note expression types (ivstnoteexpression.h), and how a value of scuff's (CLAP's) is made into one of VST3's.
@@ -623,8 +766,8 @@ static
 auto note(device_service_audio* audio, Steinberg::int32 offset, const scuff::events::note& e) -> void {
 	switch (e.header.event_type) {
 		case scuff::events::type::note_on:    { note_on(audio, offset, e); return; }
-		case scuff::events::type::note_off:   { note_off(audio, offset, e.note_id, e.port_index, e.channel, e.key, e.velocity); return; }
-		case scuff::events::type::note_choke: { note_off(audio, offset, e.note_id, e.port_index, e.channel, e.key, 0.0); return; }
+		case scuff::events::type::note_off:   { std::ignore = note_off(audio, offset, e.note_id, e.port_index, e.channel, e.key, e.velocity); return; }
+		case scuff::events::type::note_choke: { std::ignore = note_off(audio, offset, e.note_id, e.port_index, e.channel, e.key, 0.0); return; }
 		default:                              { return; }
 	}
 }
@@ -638,7 +781,7 @@ auto midi_controller(const sbox::device& dev, const vst3::device& vst3_dev, devi
 		return;
 	}
 	add_param_change(&audio->input_params, *id, offset, value);
-	std::ignore = vst3_dev.service.data->to_controller.try_enqueue({*id, value});
+	send_to_controller(ez::audio, vst3_dev.service.data.get(), *id, value);
 	dev.service->dirty_marker++;
 }
 
@@ -761,19 +904,25 @@ static
 // notes and MIDI become VST3 events. The controller is told about the parameter changes from the shared memory.
 auto prepare_inputs(ez::audio_t, const sbox::device& dev, const vst3::device& vst3_dev, device_service_audio* audio) -> void {
 	auto& data = *vst3_dev.service.data;
-	audio->input_params.clearQueue();
+	audio->input_params.clear();
 	audio->input_events.clear();
 	audio->converted_events.clear();
 	audio->ended_host_notes.clear();
 	param_change change;
-	while (data.to_processor.try_dequeue(change)) {
-		add_param_change(&audio->input_params, change.id, 0, change.value);
+	const auto generation = data.load_generation.load(std::memory_order_relaxed);
+	for (size_t n = 0; n < MAX_CHANGES_FROM_MAIN && data.to_processor.try_dequeue(change); n++) {
+		// A change from before the latest state was loaded would undo part of the state.
+		if (change.generation == generation) {
+			add_param_change(&audio->input_params, change.id, 0, change.value);
+		}
 	}
 	// The plugin was asked to stop every note (panic.) VST3 has no reset, so it's given a note off for each one the host
-	// knows of.
+	// knows of. If there are more than there's room for this cycle, the rest go next cycle.
 	if (is_flag_set(*data.atomic_flags, device_atomic_flags::schedule_panic)) {
 		unset_flags(data.atomic_flags, device_atomic_flags::schedule_panic);
-		note_off(audio, 0, -1, -1, -1, -1, 0.0);
+		if (!note_off(audio, 0, -1, -1, -1, -1, 0.0)) {
+			set_flags(data.atomic_flags, device_atomic_flags::schedule_panic);
+		}
 	}
 	auto& source = audio->shm_input_events;
 	read_shm_events_in(dev, &source);
@@ -793,7 +942,7 @@ auto prepare_inputs(ez::audio_t, const sbox::device& dev, const vst3::device& vs
 			const auto id    = sv::ParamID(info.id.value);
 			const auto value = to_normalized(info, pv->value);
 			add_param_change(&audio->input_params, id, offset, value);
-			std::ignore = data.to_controller.try_enqueue({id, value});
+			send_to_controller(ez::audio, &data, id, value);
 			dev.service->dirty_marker++;
 			continue;
 		}
@@ -1112,7 +1261,7 @@ auto take_output_params(ez::audio_t, const sbox::device& dev, const vst3::device
 			continue;
 		}
 		value = std::clamp(value, 0.0, 1.0);
-		std::ignore = data.to_controller.try_enqueue({id, value});
+		send_to_controller(ez::audio, &data, id, value);
 		// A parameter we don't know (yet) can't be given an index, so the client isn't told.
 		const auto index = dev.param_index.find(id);
 		if (!index) {
@@ -1125,7 +1274,7 @@ auto take_output_params(ez::audio_t, const sbox::device& dev, const vst3::device
 		}
 		std::ignore = events_out.push_back(make_param_value_event(uint32_t(std::max(0, offset)), {*index}, from_normalized(info, value)));
 	}
-	changes.clearQueue();
+	changes.clear();
 }
 
 static
@@ -1230,7 +1379,7 @@ auto activate(ez::main_t, sbox::app* app, id::device dev_id, double sr, scuff::r
 	set_flags(data.atomic_flags, device_atomic_flags::plugin_activated);
 	// The changes which were made while it was inactive.
 	for (const auto& [id, value] : data.pending_for_processor) {
-		std::ignore = data.to_processor.try_enqueue({id, value});
+		send_to_processor(ez::main, &data, id, value);
 	}
 	data.pending_for_processor.clear();
 	app->model.update_publish(ez::main, [dev_id, sr](model&& m) {
@@ -1275,10 +1424,19 @@ auto deactivate(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 	unset_flags(data.atomic_flags, device_atomic_flags::plugin_activated);
 	// Anything the processor was going to be given which it wasn't is kept for the next activation. (The controller
 	// already has it.)
+	auto& d = *vst3_dev.service.data;
+	const auto generation = d.load_generation.load(std::memory_order_relaxed);
 	param_change change;
-	while (vst3_dev.service.data->to_processor.try_dequeue(change)) {
-		vst3_dev.service.data->pending_for_processor[change.id] = change.value;
+	while (d.to_processor.try_dequeue(change)) {
+		if (change.generation == generation) {
+			d.pending_for_processor[change.id] = change.value;
+		}
 	}
+	// (Later than anything in the queue for the same parameter.)
+	for (const auto& [id, value] : d.waiting_for_processor) {
+		d.pending_for_processor[id] = value;
+	}
+	d.waiting_for_processor.clear();
 }
 
 [[nodiscard]] static
@@ -1350,7 +1508,17 @@ auto load_state(ez::main_t, const device_service_data& data, const std::vector<s
 // Returns false if the state couldn't be loaded.
 auto load(ez::main_t, sbox::app* app, id::device dev_id, const std::vector<std::byte>& state) -> bool {
 	const auto dev = app->model.read(ez::main).vst3_devices.at(dev_id);
-	return load_state(ez::main, *dev.service.data, state);
+	auto& data     = *dev.service.data;
+	if (!load_state(ez::main, data, state)) {
+		return false;
+	}
+	// The parameter changes which were on their way to the processor or the controller came before the state, and
+	// would undo part of it (and leave the two of them disagreeing.)
+	data.load_generation.fetch_add(1, std::memory_order_relaxed);
+	data.pending_for_processor.clear();
+	data.waiting_for_processor.clear();
+	discard_changes_for_controller(ez::main, &data);
+	return true;
 }
 
 // Asks the controller about its parameters again, and tells the client.
@@ -1505,15 +1673,14 @@ auto update(ez::main_t, sbox::app* app, const sbox::device& dev) -> void {
 		return;
 	}
 	auto& data = *vst3_dev->service.data;
-	// The controller is told what the host and the processor changed.
-	param_change change;
-	while (data.to_controller.try_dequeue(change)) {
-		data.controller->setParamNormalized(change.id, change.value);
-	}
+	tell_controller(ez::main, &data);
 	if (const auto flags = data.restart_flags.exchange(0)) {
 		do_restart(ez::main, app, dev.id, flags);
 	}
-	if (!is_active(ez::main, *app, dev.id)) {
+	if (is_active(ez::main, *app, dev.id)) {
+		retry_waiting_changes(ez::main, &data);
+	}
+	else {
 		flush_inactive_device_events(ez::main, app, app->model.read(ez::main).devices.at(dev.id), *vst3_dev);
 	}
 }
@@ -1703,12 +1870,14 @@ auto make_instance(ez::main_t, sbox::app* app, id::device dev_id, const std::sha
 			data->controller->setComponentState(stream);
 		}
 	}
+	propose_bus_arrangements(ez::main, data->component, data->processor, get_audio_config(*app).channel_count);
 	auto out = instance{};
 	out.buses = retrieve_bus_info(ez::main, data->component);
 	activate_buses(ez::main, data->component, out.buses);
 	out.name     = info->name();
 	out.params   = retrieve_params(ez::main, data->controller);
 	out.midi_map = retrieve_midi_mapping(ez::main, data->controller, out.buses);
+	data->to_controller.reset(out.params.size());
 	out.data     = std::move(data);
 	teardown_guard.armed = false;
 	module_guard.disarm();
@@ -1735,7 +1904,7 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::fil
 	// It has a GUI if it makes an editor view which can go in this platform's windows. (The view is only made to find
 	// out, and let go of straight away. It's made again when the editor is opened.)
 	if (const auto view = Steinberg::owned(data->controller->createView(sv::ViewType::kEditor))) {
-		if (view->isPlatformTypeSupported(os::get_vst3_platform_type()) == Steinberg::kResultTrue) {
+		if (view->isPlatformTypeSupported(scuff::os::get_vst3_platform_type()) == Steinberg::kResultTrue) {
 			dev.flags.value |= scuff::device_flags::has_gui;
 		}
 	}
@@ -1783,7 +1952,8 @@ auto take_reload_request(ez::main_t, const sbox::app& app, id::device dev_id) ->
 }
 
 static
-// Throws if the plugin can't be made again, in which case the device keeps the old one.
+// Throws if the plugin can't be made again (or the old one can't save the state which the new one would be given), in
+// which case the device keeps the old one, and carries on as it was.
 auto reload(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 	const auto m          = app->model.read(ez::main);
 	const auto dev        = m.devices.at(dev_id);
@@ -1792,52 +1962,69 @@ auto reload(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 	if (was_active) {
 		deactivate(ez::main, app, dev_id);
 	}
-	const auto state = save(ez::main, app, dev_id);
-	auto inst = std::optional<instance>{};
-	try {
-		inst = make_instance(ez::main, app, dev_id, dev.service, old.service.data->module_path, old.service.data->class_id.toString());
-	}
-	catch (...) {
-		// The old plugin carries on.
-		if (was_active) {
-			std::ignore = activate(ez::main, app, dev_id, dev.sample_rate, old.service.data->render_mode);
+	// Until the new plugin has taken its place, anything which goes wrong leaves the old one, activated again if it was.
+	struct old_plugin_guard {
+		sbox::app* app; id::device dev_id; double sr; scuff::render_mode mode; bool reactivate; bool armed = true;
+		~old_plugin_guard() {
+			if (!armed || !reactivate) { return; }
+			try {
+				if (!activate(ez::main, app, dev_id, sr, mode)) {
+					app->msgs_out.lock()->push_back(scuff::msg::out::report_error{std::format("Failed to activate device {}", dev_id.value)});
+				}
+			}
+			catch (const std::exception& err) {
+				app->msgs_out.lock()->push_back(scuff::msg::out::report_error{std::format("Failed to activate device {}: {}", dev_id.value, err.what())});
+			}
 		}
-		throw;
+	} old_plugin_guard{app, dev_id, dev.sample_rate, old.service.data->render_mode, was_active};
+	const auto state = save(ez::main, app, dev_id);
+	if (!state) {
+		// A plugin made again without its state would have lost whatever the user had done with it.
+		throw std::runtime_error(std::format("Device '{}' asked to be reloaded, but it couldn't save its state, which the new plugin would have been given. It was left as it was.", *dev.name));
 	}
-	if (state && !load_state(ez::main, *inst->data, *state)) {
+	auto inst = make_instance(ez::main, app, dev_id, dev.service, old.service.data->module_path, old.service.data->class_id.toString());
+	struct instance_guard { sbox::app* app; device_service_data* data; bool armed = true; ~instance_guard() { if (armed) { teardown_instance(ez::main, app, data); } } } instance_guard{app, inst.data.get()};
+	if (!load_state(ez::main, *inst.data, *state)) {
 		app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("Device '{}' was reloaded, but it wouldn't take back the state it had.", *dev.name)});
 	}
-	inst->data->render_mode = old.service.data->render_mode;
+	inst.data->render_mode = old.service.data->render_mode;
 	// The changes which were made while the device was inactive haven't reached the old processor yet (see
 	// pending_for_processor), so they aren't in the state. The new plugin is given them: the controller now, and the
 	// processor when it's activated.
-	inst->data->pending_for_processor = old.service.data->pending_for_processor;
-	for (const auto& [id, value] : inst->data->pending_for_processor) {
-		inst->data->controller->setParamNormalized(id, value);
+	inst.data->pending_for_processor = old.service.data->pending_for_processor;
+	for (const auto& [id, value] : inst.data->pending_for_processor) {
+		inst.data->controller->setParamNormalized(id, value);
 	}
-	const auto audio = make_audio(ez::main, dev.service->shm, inst->buses);
+	const auto audio = make_audio(ez::main, dev.service->shm, inst.buses);
 	sbox::device new_dev;
 	app->model.update_publish(ez::main, [dev_id, &inst, &audio, &new_dev](model&& m) {
 		auto v          = m.vst3_devices.at(dev_id);
-		v.params        = inst->params;
-		v.midi_map      = inst->midi_map;
-		v.service.data  = inst->data;
-		v.service.buses = inst->buses;
+		v.params        = inst.params;
+		v.midi_map      = inst.midi_map;
+		v.service.data  = inst.data;
+		v.service.buses = inst.buses;
 		v.service.audio = audio;
-		new_dev         = init_local_params(ez::main, sbox::device{m.devices.at(dev_id)}, inst->params);
+		new_dev         = init_local_params(ez::main, sbox::device{m.devices.at(dev_id)}, inst.params);
 		m.vst3_devices  = m.vst3_devices.insert(v);
 		m.devices       = m.devices.insert(new_dev);
 		return m;
 	});
-	publish_audio_port_counts(ez::main, dev.service->shm, inst->buses.audio_inputs.size(), inst->buses.audio_outputs.size());
+	// The device has the new plugin now.
+	instance_guard.armed   = false;
+	old_plugin_guard.armed = false;
+	publish_audio_port_counts(ez::main, dev.service->shm, inst.buses.audio_inputs.size(), inst.buses.audio_outputs.size());
 	// The audio thread may still have the old plugin. When it's done with the cycle it's in, it never will again. (It
-	// isn't processing: it was deactivated, or was never active.)
-	if (!wait_for_audio_cycle(ez::main, app)) {
-		throw std::runtime_error(std::format("Timed out waiting for the audio thread to let go of the old plugin of device {}.", dev_id.value));
+	// isn't processing: it was deactivated, or was never active.) If it seems to be stuck, the old plugin is taken down
+	// when it gets going again, and the device carries on with the new one in the meantime.
+	if (wait_for_audio_cycle(ez::main, app)) {
+		teardown_instance(ez::main, app, old.service.data.get());
 	}
-	teardown_instance(ez::main, app, old.service.data.get());
+	else {
+		defer_until_audio_cycle(ez::main, app, [app, data = old.service.data] { teardown_instance(ez::main, app, data.get()); });
+		app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("The audio thread seems to be stuck. The old plugin of device '{}', which was reloaded, will be let go of when it gets going again.", *dev.name)});
+	}
 	// The new plugin may not be quite the same as the old one.
-	if (inst->buses.audio_inputs.size() > MAX_AUDIO_PORTS || inst->buses.audio_outputs.size() > MAX_AUDIO_PORTS) {
+	if (inst.buses.audio_inputs.size() > MAX_AUDIO_PORTS || inst.buses.audio_outputs.size() > MAX_AUDIO_PORTS) {
 		app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("Device '{}' has more than {} audio ports. Only the first {} are used.", *dev.name, MAX_AUDIO_PORTS, MAX_AUDIO_PORTS)});
 	}
 	app->msgs_out.lock()->push_back(scuff::msg::out::device_flags{dev_id.value, new_dev.flags.value});
@@ -1845,7 +2032,7 @@ auto reload(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 	app->msgs_out.lock()->push_back(scuff::msg::out::device_port_info{dev_id.value, make_device_port_info(ez::main, *app, dev_id)});
 	track_info_changed(ez::main, app, dev_id);
 	if (was_active) {
-		if (activate(ez::main, app, dev_id, dev.sample_rate, inst->data->render_mode)) {
+		if (activate(ez::main, app, dev_id, dev.sample_rate, inst.data->render_mode)) {
 			set_flags(&dev.service->atomic_flags, device_atomic_flags::schedule_latency_report);
 		}
 		else {
@@ -1885,7 +2072,7 @@ auto create_gui(ez::main_t, sbox::app* app, const sbox::device& dev, std::option
 		fu::log("ERROR: IEditController::createView failed");
 		return {};
 	}
-	if (view->isPlatformTypeSupported(os::get_vst3_platform_type()) != Steinberg::kResultTrue) {
+	if (view->isPlatformTypeSupported(scuff::os::get_vst3_platform_type()) != Steinberg::kResultTrue) {
 		fu::log("ERROR: The VST3 editor can't go in this platform's windows.");
 		return {};
 	}
@@ -1921,7 +2108,7 @@ auto setup_editor_window(ez::main_t, sbox::app* app, const sbox::device& dev) ->
 	if (!data.view || !dev.ui.window) {
 		return false;
 	}
-	if (data.view->attached(os::get_vst3_parent(dev.ui.window), os::get_vst3_platform_type()) != Steinberg::kResultOk) {
+	if (data.view->attached(os::get_vst3_parent(dev.ui.window), scuff::os::get_vst3_platform_type()) != Steinberg::kResultOk) {
 		fu::log("ERROR: IPlugView::attached failed");
 		return false;
 	}

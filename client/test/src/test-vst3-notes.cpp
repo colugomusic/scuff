@@ -166,6 +166,33 @@ TEST_CASE("vst3 notes: a synth plays the notes it's given, and stops them") {
 	CHECK(r.violations() == 0.0);
 }
 
+TEST_CASE("vst3 notes: a panic stops every note, even more than can be stopped in one cycle") {
+	synth_rig r;
+	// The host knows of every note it was given, but the synth only holds 64. The notes are on every channel and key,
+	// a few at a time (one cycle can only take so many events.)
+	const auto send_notes = [&r](int first, int count) {
+		for (int i = first; i < first + count; i++) {
+			r.send(note_on(int16_t(i % 128), 0.01, -1, 0, int16_t(i / 128)));
+			if ((i - first) % 64 == 63) { r.host.process(); }
+		}
+		r.host.process();
+	};
+	// The first 64 are held, and the next 300 aren't (the synth is full.)
+	send_notes(0, 64 + 300);
+	REQUIRE(r.holds(64));
+	// Now the synth holds nothing, and then holds the last 64. They're the last of the 364 notes which the host knows of.
+	for (int i = 0; i < 64; i++) {
+		r.send(note_off(int16_t(i % 128), -1, 0, int16_t(i / 128)));
+	}
+	REQUIRE(r.holds(0));
+	send_notes(364, 64);
+	REQUIRE(r.holds(64));
+	scuff::panic();
+	CHECK(r.holds(0));
+	CHECK(r.settles_at(0.0f));
+	CHECK(r.violations() == 0.0);
+}
+
 TEST_CASE("vst3 notes: notes with the client's own note IDs") {
 	synth_rig r;
 	r.send(note_on(60, 0.5, 7));

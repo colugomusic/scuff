@@ -3,6 +3,7 @@
 // VST3 test plugin (client/test/plugin/test-vst3-plugin.cpp), whose comments say what it does.
 
 #include "test-utils.hpp"
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <format>
@@ -201,6 +202,66 @@ TEST_CASE("vst3: a state which isn't a .vstpreset for the plugin isn't loaded") 
 	CHECK(violations(dev.id()) == 0.0);
 }
 
+TEST_CASE("vst3: a parameter change which hasn't reached the processor yet doesn't undo a state loaded after it") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto a    = scuff::managed_device{make_vst3_device(sbox)};
+	const auto b    = scuff::managed_device{make_vst3_device(sbox)};
+	set_param(a.id(), PARAM_GAIN, gain_value(0.75));
+	REQUIRE(value_becomes(a.id(), PARAM_GAIN, gain_value(0.75)));
+	test::host host{rig.group.id()};
+	host.add(a.id(), 1.0f);
+	host.add(b.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	REQUIRE(settles_at(&host, a.id(), 0.75f));
+	const auto state = scuff::save(a.id());
+	scuff::deactivate(rig.group.id());
+	// The processor can't be given this until it's activated.
+	set_param(b.id(), PARAM_GAIN, gain_value(0.25));
+	REQUIRE(value_becomes(b.id(), PARAM_GAIN, gain_value(0.25)));
+	REQUIRE(scuff::load(b.id(), state).has_value());
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	// The processor and the controller agree, on what was loaded.
+	CHECK(settles_at(&host, b.id(), 0.75f));
+	CHECK(value_becomes(b.id(), PARAM_GAIN, gain_value(0.75)));
+	scuff::deactivate(rig.group.id());
+	CHECK(violations(b.id()) == 0.0);
+}
+
+TEST_CASE("vst3: however many parameter changes there are, the controller ends up with the latest value of each") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_vst3_device(sbox)};
+	constexpr auto EXTRA = size_t{64};
+	set_param(dev.id(), PARAM_EXTRA_PARAMS, double(EXTRA));
+	REQUIRE(test::wait_until([&] { return scuff::get_param_count(dev.id()) == FIXED_PARAMS + EXTRA; }));
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	REQUIRE(settles_at(&host, dev.id(), 1.0f));
+	// Many more changes than the sandbox's main loop can see one at a time.
+	constexpr auto CYCLES = 200;
+	const auto value = [](int cycle, size_t i) { return double((cycle * 7 + int(i) * 13) % 1000) / 1000.0; };
+	for (int c = 0; c < CYCLES; c++) {
+		for (size_t i = 0; i < EXTRA; i++) {
+			set_param(&host, dev.id(), scuff::idx::param{FIXED_PARAMS + i}, 1.0 - value(c, i));
+			set_param(&host, dev.id(), scuff::idx::param{FIXED_PARAMS + i}, value(c, i));
+		}
+		host.process();
+	}
+	const auto all_latest = [&] {
+		for (size_t i = 0; i < EXTRA; i++) {
+			if (scuff::get_value(dev.id(), scuff::idx::param{FIXED_PARAMS + i}) != doctest::Approx(value(CYCLES - 1, i))) {
+				return false;
+			}
+		}
+		return true;
+	};
+	CHECK(test::wait_until(all_latest));
+	scuff::deactivate(rig.group.id());
+	CHECK(violations(dev.id()) == 0.0);
+}
+
 TEST_CASE("vst3: when the plugin changes its buses, it's restarted and the host is told about its new ports") {
 	rig rig;
 	const auto sbox = rig.add_sandbox();
@@ -231,6 +292,25 @@ TEST_CASE("vst3: when the plugin changes its buses, it's restarted and the host 
 		CHECK(settles_at(&host, dev.id(), 0.5f, 1));
 		scuff::deactivate(rig.group.id());
 	}
+	CHECK(violations(dev.id()) == 0.0);
+}
+
+TEST_CASE("vst3: a plugin whose buses start out mono is asked for the group's channel count") {
+	rig rig;
+	test::set_env("SCUFF_TEST_PLUGIN_MONO", "1");
+	const auto sbox = rig.add_sandbox();
+	test::set_env("SCUFF_TEST_PLUGIN_MONO", nullptr);
+	const auto dev = scuff::managed_device{make_vst3_device(sbox)};
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	set_param(&host, dev.id(), PARAM_GAIN, gain_value(0.5));
+	REQUIRE(settles_at(&host, dev.id(), 0.5f));
+	// Both channels (the group's are stereo), not just the left.
+	const auto& out = host.output(dev.id());
+	REQUIRE(out.size() == size_t(host.config.vector_size) * 2);
+	CHECK(out[host.config.vector_size] == doctest::Approx(0.5f));
+	scuff::deactivate(rig.group.id());
 	CHECK(violations(dev.id()) == 0.0);
 }
 
@@ -350,6 +430,35 @@ TEST_CASE("vst3: a device which is reloaded while it's running carries on runnin
 	}
 	// The new processor was terminated too, when the device went. (Then the file can be removed: nothing else writes to it.)
 	CHECK(test::wait_until([&] { return lines() == std::vector<std::string>{"0", "0"}; }));
+}
+
+TEST_CASE("vst3: a device whose plugin can't save its state isn't reloaded, and carries on as it was") {
+	rig rig;
+	test::set_env("SCUFF_TEST_PLUGIN_REJECT_SAVE", "1");
+	const auto sbox = rig.add_sandbox();
+	test::set_env("SCUFF_TEST_PLUGIN_REJECT_SAVE", nullptr);
+	const auto dev = scuff::managed_device{make_vst3_device(sbox)};
+	auto errors = std::vector<std::string>{};
+	auto ui     = test::make_group_ui();
+	ui.on_sbox_error = [&](scuff::id::sandbox, std::string_view error) { errors.emplace_back(error); };
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	set_param(&host, dev.id(), PARAM_GAIN, gain_value(1.5));
+	REQUIRE(settles_at(&host, dev.id(), 1.5f));
+	const auto before = created(dev.id());
+	set_param(&host, dev.id(), PARAM_RELOAD, 1.0);
+	CHECK(host.process_until([&] {
+		scuff::ui_update(rig.group.id(), ui);
+		return std::ranges::any_of(errors, [](const std::string& e) { return e.find("couldn't save its state") != std::string::npos; });
+	}));
+	// It's the same plugin, still running, with its gain.
+	CHECK(created(dev.id()) == before);
+	CHECK(settles_at(&host, dev.id(), 1.5f));
+	set_param(&host, dev.id(), PARAM_GAIN, gain_value(0.5));
+	CHECK(settles_at(&host, dev.id(), 0.5f));
+	scuff::deactivate(rig.group.id());
+	CHECK(violations(dev.id()) == 0.0);
 }
 
 TEST_CASE("vst3: a device whose editor is open when it's reloaded has it opened again") {

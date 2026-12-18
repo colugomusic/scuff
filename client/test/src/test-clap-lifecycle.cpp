@@ -412,6 +412,59 @@ TEST_CASE("a sandbox which has crashed can be restarted") {
 	REQUIRE(settles_at(&host, dev.id(), 0.5f));
 }
 
+TEST_CASE("a sandbox restarted after a state was loaded brings back that state") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto a    = scuff::managed_device{make_device(sbox)};
+	const auto b    = scuff::managed_device{make_device(sbox)};
+	test::host host{rig.group.id()};
+	host.add(a.id(), 1.0f);
+	host.add(b.id(), 1.0f);
+	// So that the only saves of b are the ones the test makes.
+	REQUIRE_NOTHROW(scuff::set_autosave_interval(b.id(), std::chrono::hours(1)));
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	set_gain(&host, a.id(), 0.5);
+	set_gain(&host, b.id(), 0.25);
+	REQUIRE(settles_at(&host, a.id(), 0.5f));
+	REQUIRE(settles_at(&host, b.id(), 0.25f));
+	const auto state_a = scuff::save(a.id());
+	std::ignore        = scuff::save(b.id());
+	// The plugin doesn't say that its state has changed, because it was the host which changed it.
+	REQUIRE(scuff::load(b.id(), state_a).has_value());
+	REQUIRE(settles_at(&host, b.id(), 0.5f));
+	test::kill_all_sandboxes();
+	REQUIRE(test::wait_until([&] { return !scuff::is_running(sbox); }));
+	int restored = 0;
+	auto ui = test::make_group_ui();
+	ui.on_device_late_create = [&](scuff::create_device_result r) { restored += r.has_value(); };
+	REQUIRE_NOTHROW(scuff::restart(sbox, test::sbox_exe_path()));
+	REQUIRE(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return restored == 2; }, std::chrono::seconds(20)));
+	CHECK(settles_at(&host, b.id(), 0.5f));
+}
+
+TEST_CASE("a device is autosaved after a state is loaded into it") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	std::atomic<int> saves = 0;
+	REQUIRE_NOTHROW(scuff::set_autosave_callback(dev.id(), [&](const scuff::bytes&) { saves++; }));
+	REQUIRE_NOTHROW(scuff::set_autosave_interval(dev.id(), std::chrono::milliseconds(50)));
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	const auto ui = test::make_group_ui();
+	set_gain(&host, dev.id(), 0.5);
+	REQUIRE(host.process_until([&] { scuff::ui_update(rig.group.id(), ui); return saves > 0; }));
+	const auto state = scuff::save(dev.id());
+	// Nothing changes now, so there's nothing more to autosave.
+	for (int i = 0; i < 20; i++) { host.process(); scuff::ui_update(rig.group.id(), ui); std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+	saves = 0;
+	for (int i = 0; i < 20; i++) { host.process(); scuff::ui_update(rig.group.id(), ui); std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+	REQUIRE(saves == 0);
+	REQUIRE(scuff::load(dev.id(), state).has_value());
+	CHECK(host.process_until([&] { scuff::ui_update(rig.group.id(), ui); return saves > 0; }));
+}
+
 TEST_CASE("restarting a group which was never activated doesn't activate it at zero hertz") {
 	rig rig;
 	const auto sbox = rig.add_sandbox();

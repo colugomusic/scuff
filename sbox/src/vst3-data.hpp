@@ -17,10 +17,14 @@
 #include <pluginterfaces/vst/ivstmidicontrollers.h>
 #include <pluginterfaces/vst/ivstprocesscontext.h>
 #include <public.sdk/source/vst/hosting/eventlist.h>
-#include <public.sdk/source/vst/hosting/parameterchanges.h>
+#include <pluginterfaces/base/funknownimpl.h>
+#include <pluginterfaces/vst/ivstparameterchanges.h>
 #include <public.sdk/source/vst/utility/uid.h>
 #include <boost/container/static_vector.hpp>
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <optional>
 #include <filesystem>
 #include <map>
@@ -40,7 +44,157 @@ namespace scuff::sbox::vst3 {
 struct param_change {
 	Steinberg::Vst::ParamID id = 0;
 	Steinberg::Vst::ParamValue value = 0.0;
+	// For a change on its way to the processor: the device's load_generation when the change was made. A change from
+	// before the latest state was loaded is out of date, and is dropped.
+	uint32_t generation = 0;
 };
+
+// The latest value of each parameter which has changed, for one thread (the audio thread) to give to another (the main
+// thread.) Only the latest value of a parameter matters, so a change replaces the one before it, if that hasn't been
+// taken yet, and nothing is ever dropped however many changes there are (as long as there's a slot for each parameter.)
+// It never allocates once it's made. A slot is given to a parameter the first time it changes, and is its slot from
+// then on.
+class param_slots {
+public:
+	// Makes room for this many parameters (or more.) Only before either thread uses it.
+	auto reset(size_t params) -> void {
+		slots_ = std::vector<slot>(std::bit_ceil(std::max<size_t>(params * 2, 512)));
+		mask_  = slots_.size() - 1;
+		any_changed_.store(false);
+	}
+	// Forgets the changes which haven't been taken. Consumer only.
+	auto discard() -> void { take([](Steinberg::Vst::ParamID, Steinberg::Vst::ParamValue) {}); }
+	// Producer only. Returns false if a parameter which doesn't have a slot can't be given one (they're all taken.)
+	auto put(Steinberg::Vst::ParamID id, Steinberg::Vst::ParamValue value) -> bool {
+		const auto key = uint64_t(id) + 1;
+		for (size_t n = 0, i = hash(id); n < slots_.size(); n++, i = (i + 1) & mask_) {
+			auto& slot = slots_[i];
+			const auto k = slot.key.load(std::memory_order_relaxed); // (Only this thread writes it.)
+			if (k != key && k != 0) {
+				continue;
+			}
+			slot.value.store(value, std::memory_order_relaxed);
+			slot.changed.store(true, std::memory_order_release);
+			if (k == 0) {
+				slot.key.store(key, std::memory_order_release);
+			}
+			any_changed_.store(true, std::memory_order_release);
+			return true;
+		}
+		return false;
+	}
+	// Consumer only. Calls fn(id, value) for each parameter which has changed since the last time.
+	template <typename Fn>
+	auto take(Fn&& fn) -> void {
+		if (!any_changed_.exchange(false, std::memory_order_acq_rel)) {
+			return;
+		}
+		for (auto& slot : slots_) {
+			const auto key = slot.key.load(std::memory_order_acquire);
+			if (key == 0 || !slot.changed.exchange(false, std::memory_order_acq_rel)) {
+				continue;
+			}
+			fn(Steinberg::Vst::ParamID(key - 1), slot.value.load(std::memory_order_relaxed));
+		}
+	}
+private:
+	struct slot {
+		std::atomic<uint64_t> key = 0; // The parameter's ID + 1, or zero if the slot isn't anyone's yet.
+		std::atomic<Steinberg::Vst::ParamValue> value = 0.0;
+		std::atomic<bool> changed = false;
+	};
+	[[nodiscard]] auto hash(Steinberg::Vst::ParamID id) const -> size_t { return size_t(uint32_t(id) * 2654435761u) & mask_; }
+	std::vector<slot> slots_;
+	size_t mask_ = 0;
+	std::atomic<bool> any_changed_ = false;
+};
+
+// The parameter changes of one cycle (IParameterChanges), with room for a fixed number of parameters, each with room for
+// a fixed number of points. Unlike the VST3 SDK's ParameterChanges it never allocates, so it can be filled on the audio
+// thread. A parameter which there's no room for is dropped. A point which there's no room for replaces the last one, if
+// it comes after it (so the parameter still ends up with the value it should), or else it's dropped.
+class fixed_param_queue : public Steinberg::U::ImplementsNonDestroyable<Steinberg::U::Directly<Steinberg::Vst::IParamValueQueue>> {
+public:
+	static constexpr Steinberg::int32 MAX_POINTS = 8;
+	auto reset(Steinberg::Vst::ParamID id) -> void { id_ = id; count_ = 0; }
+	Steinberg::Vst::ParamID PLUGIN_API getParameterId() override { return id_; }
+	Steinberg::int32 PLUGIN_API getPointCount() override { return count_; }
+	Steinberg::tresult PLUGIN_API getPoint(Steinberg::int32 index, Steinberg::int32& offset, Steinberg::Vst::ParamValue& value) override {
+		if (index < 0 || index >= count_) { return Steinberg::kInvalidArgument; }
+		offset = points_[index].offset;
+		value  = points_[index].value;
+		return Steinberg::kResultTrue;
+	}
+	// In order of offset. A point at the same offset as one which is there already replaces it.
+	Steinberg::tresult PLUGIN_API addPoint(Steinberg::int32 offset, Steinberg::Vst::ParamValue value, Steinberg::int32& index) override {
+		auto dest = count_;
+		for (Steinberg::int32 i = 0; i < count_; i++) {
+			if (points_[i].offset == offset) {
+				points_[i].value = value;
+				index = i;
+				return Steinberg::kResultTrue;
+			}
+			if (points_[i].offset > offset) {
+				dest = i;
+				break;
+			}
+		}
+		if (count_ == MAX_POINTS) {
+			if (dest < count_) {
+				return Steinberg::kResultFalse;
+			}
+			dest = count_ - 1;
+		}
+		else {
+			std::move_backward(points_.begin() + dest, points_.begin() + count_, points_.begin() + count_ + 1);
+			count_++;
+		}
+		points_[dest] = {offset, value};
+		index = dest;
+		return Steinberg::kResultTrue;
+	}
+private:
+	struct point { Steinberg::int32 offset = 0; Steinberg::Vst::ParamValue value = 0.0; };
+	Steinberg::Vst::ParamID id_ = 0;
+	Steinberg::int32 count_ = 0;
+	std::array<point, MAX_POINTS> points_;
+};
+
+class fixed_param_changes : public Steinberg::U::ImplementsNonDestroyable<Steinberg::U::Directly<Steinberg::Vst::IParameterChanges>> {
+public:
+	explicit fixed_param_changes(size_t max_params) : queues_(max_params) {}
+	auto clear() -> void { count_ = 0; }
+	Steinberg::int32 PLUGIN_API getParameterCount() override { return count_; }
+	Steinberg::Vst::IParamValueQueue* PLUGIN_API getParameterData(Steinberg::int32 index) override {
+		return index >= 0 && index < count_ ? &queues_[size_t(index)] : nullptr;
+	}
+	Steinberg::Vst::IParamValueQueue* PLUGIN_API addParameterData(const Steinberg::Vst::ParamID& id, Steinberg::int32& index) override {
+		for (Steinberg::int32 i = 0; i < count_; i++) {
+			if (queues_[size_t(i)].getParameterId() == id) {
+				index = i;
+				return &queues_[size_t(i)];
+			}
+		}
+		if (size_t(count_) == queues_.size()) {
+			return nullptr;
+		}
+		queues_[size_t(count_)].reset(id);
+		index = count_;
+		return &queues_[size_t(count_++)];
+	}
+private:
+	std::vector<fixed_param_queue> queues_;
+	Steinberg::int32 count_ = 0;
+};
+
+// How many of the changes from the main thread (to_processor) the processor is given in one cycle, at most. The rest
+// wait for the next cycle. With the host's events (each of which is at most one parameter change), this is what bounds
+// the number of parameters which can change in one cycle.
+static constexpr size_t MAX_CHANGES_FROM_MAIN = 256;
+// Room for every parameter which can change in one cycle (see above), so none of the host's changes are dropped.
+static constexpr size_t MAX_INPUT_PARAM_CHANGES = MAX_CHANGES_FROM_MAIN + 2 * EVENT_PORT_SIZE;
+// The processor's own (meters, and the like.)
+static constexpr size_t MAX_OUTPUT_PARAM_CHANGES = 256;
 
 // The plugin's buses, as it described them.
 struct bus_info {
@@ -93,6 +247,9 @@ struct active_note {
 };
 
 static constexpr size_t MAX_ACTIVE_NOTES = 1024;
+// The most VST3 events which the plugin is given in a cycle. (One of the host's events can become many: a note off with
+// wildcards is one for each note it's about.)
+static constexpr size_t CONVERTED_EVENTS = EVENT_PORT_SIZE * 2;
 
 struct device_flags {
 	enum e {
@@ -122,9 +279,10 @@ struct device_service_audio {
 	std::vector<std::vector<float*>> extra_arrays;
 	std::vector<Steinberg::Vst::AudioBusBuffers> inputs;
 	std::vector<Steinberg::Vst::AudioBusBuffers> outputs;
-	Steinberg::Vst::ParameterChanges input_params{64};
-	Steinberg::Vst::ParameterChanges output_params{64};
-	Steinberg::Vst::EventList input_events{EVENT_PORT_SIZE};
+	fixed_param_changes input_params{MAX_INPUT_PARAM_CHANGES};
+	fixed_param_changes output_params{MAX_OUTPUT_PARAM_CHANGES};
+	// (As many as converted_events can hold, which are what go into it.)
+	Steinberg::Vst::EventList input_events{int32_t(CONVERTED_EVENTS)};
 	Steinberg::Vst::EventList output_events{EVENT_PORT_SIZE};
 	Steinberg::Vst::ProcessContext context{};
 	Steinberg::Vst::ProcessData process{};
@@ -132,7 +290,7 @@ struct device_service_audio {
 	// the plugin point into these, so they last until the next cycle.
 	scuff::event_buffer shm_input_events;
 	// The input events of this cycle, made into VST3 events, before they're sorted.
-	boost::container::static_vector<Steinberg::Vst::Event, EVENT_PORT_SIZE * 2> converted_events;
+	boost::container::static_vector<Steinberg::Vst::Event, CONVERTED_EVENTS> converted_events;
 	boost::container::static_vector<active_note, MAX_ACTIVE_NOTES> active_notes;
 	// The notes with IDs the host gave them which ended this cycle. What the plugin outputs about them in the same
 	// cycle (its note offs, if it passes notes through) still has to be given back to the client without those IDs.
@@ -180,9 +338,18 @@ struct device_service_data {
 	// Parameter changes for the processor which didn't come with the events of a cycle: the controller's edits
 	// (performEdit), and the changes which were made while the device was inactive. Main thread -> audio thread.
 	rwq<param_change> to_processor{1024};
+	// The controller's edits which didn't fit in to_processor. They're tried again on the next frame (see vst3::update.)
+	// Main thread only.
+	std::map<Steinberg::Vst::ParamID, Steinberg::Vst::ParamValue> waiting_for_processor;
+	// Counts the states which have been loaded. Changes on their way to the processor from before the latest one are
+	// dropped (see param_change.) Written by the main thread.
+	std::atomic<uint32_t> load_generation = 0;
 	// Parameter changes which the controller has to be told about: the host's changes to an active device, and the
-	// processor's output parameter changes. Audio thread -> main thread.
-	rwq<param_change> to_controller{1024};
+	// processor's output parameter changes. Audio thread -> main thread. Made with room for the plugin's parameters.
+	// A parameter which there's no room for (the plugin has more parameters than it had when it was made) goes in
+	// to_controller_overflow instead, which drops changes when it's full.
+	param_slots to_controller;
+	rwq<param_change> to_controller_overflow{1024};
 	// The latest value of each parameter which was changed while the device was inactive. The processor is given them
 	// when the device is activated (an inactive VST3 processor can't be processed.) Main thread only.
 	std::map<Steinberg::Vst::ParamID, Steinberg::Vst::ParamValue> pending_for_processor;

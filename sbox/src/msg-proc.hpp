@@ -26,10 +26,12 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::crash& ms
 static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_create& msg) -> void {
 	fu::debug_log("INFO: msg::in::device_create");
-	auto created = false;
+	const auto dev_id  = id::device{msg.dev_id};
+	const auto in_model = [app, dev_id] { return app->model.read(ez::main).devices.find(dev_id) != nullptr; };
+	// (A device with this ID which is already there isn't this one, and mustn't be erased if this one fails.)
+	const auto existed = in_model();
 	try {
-		const auto dev = op::device_create(ez::main, app, msg.type, id::device{msg.dev_id}, msg.plugfile_path, msg.plugin_id);
-		created = true;
+		const auto dev = op::device_create(ez::main, app, msg.type, dev_id, msg.plugfile_path, msg.plugin_id);
 		fu::debug_log("msg out -> device_flags");
 		fu::debug_log("msg out -> device_port_info");
 		fu::debug_log("msg out -> device_param_info");
@@ -44,9 +46,12 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_cr
 		fu::debug_log(std::format("INFO: Passing flags to client: {}", dev.flags.value));
 	}
 	catch (const std::exception& err) {
-		if (created) {
-			// The client is told that the device couldn't be created, so it's never going to erase it.
-			try                               { op::device_erase(ez::main, app, id::device{msg.dev_id}); }
+		// The device may have got as far as the model (op::device_create does more once it's there, which can fail too.)
+		// The client is told that it couldn't be created, so it's never going to erase it.
+		if (!existed && in_model()) {
+			// The client won't take over its shared memory either (see make_shm_device), so it goes with it.
+			app->model.read(ez::main).devices.at(dev_id).service->shm.seg.remove_when_done = true;
+			try                               { op::device_erase(ez::main, app, dev_id); }
 			catch (const std::exception& err) { fu::log(std::format("ERROR: Failed to destroy device {}: {}", msg.dev_id, err.what())); }
 		}
 		fu::debug_log("msg out -> device_create_fail");

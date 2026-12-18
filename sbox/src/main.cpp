@@ -30,6 +30,7 @@ auto shut_down(sbox::app* app) -> void {
 	gui::close_all_editors(ez::main, app);
 	gui::destroy_closed_windows(ez::main, app);
 	stop_audio(ez::main, app);
+	run_deferred_work(ez::main, app, true);
 	op::destroy_all_devices(ez::main, app);
 	edwin::process_messages();
 }
@@ -193,6 +194,7 @@ auto sandbox(sbox::app* app) -> int {
 		frame_step(app, "Processing window messages", [] { edwin::process_messages(); });
 		frame_step(app, "Checking the heartbeat",     [app] { check_heartbeat(app); });
 		frame_step(app, "Updating devices",           [app] { op::update(ez::main, app); });
+		frame_step(app, "Deferred work",              [app] { run_deferred_work(ez::main, app, false); });
 		frame_step(app, "Autosave",                   [app] { autosave(ez::main, app); });
 		frame_step(app, "Garbage collection",         [app] { collect_garbage(app); });
 		frame_step(app, "Sending messages",           [app] { send_msgs_out(app); });

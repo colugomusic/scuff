@@ -20,6 +20,7 @@
 #include <edwin.hpp>
 #include <ez.hpp>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <thread>
@@ -130,6 +131,13 @@ struct vst3_module_ref {
 	int refs = 0;
 };
 
+// Something which has to wait until the audio thread has finished a cycle which it seemed to be stuck in (see
+// defer_until_audio_cycle.)
+struct deferred_work {
+	uint64_t audio_cycle; // What the counter was when it was deferred.
+	std::function<void()> fn;
+};
+
 struct app {
 	sbox::options                     options;
 	sbox::mode                        mode;
@@ -167,6 +175,8 @@ struct app {
 	// Windows which were closed by the user, which edwin doesn't destroy itself on every platform. They are
 	// destroyed on the next frame, not in the middle of the platform's handling of the close.
 	std::vector<edwin::window*>       windows_to_destroy;
+	// See defer_until_audio_cycle. Main thread only.
+	std::vector<deferred_work>        deferred;
 	msg::out::buf                     reusable_msg_out_buf;
 	sbox::icon                        window_icon;
 };

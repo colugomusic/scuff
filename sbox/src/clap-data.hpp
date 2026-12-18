@@ -175,10 +175,10 @@ struct device_service_data {
 	size_t output_sysex_bytes_used = 0;
 	event_queue_context input_events_context;
 	event_queue_context output_events_context;
-	// Hashes of the extensions which the plugin asked for and we don't support, which have been reported, so that each
-	// one is only reported once. (Plugins can ask for the same one many times, from any thread, so this doesn't lock or
-	// allocate.) Zero is an empty slot.
-	std::array<std::atomic<size_t>, 32> reported_unsupported_extensions{};
+	// Hashes of the plugin's mistakes which have been reported (the extensions it asked for which we don't support, and
+	// the main thread functions it called from other threads), so that each one is only reported once. (Plugins can
+	// make the same one many times, from any thread, so this doesn't lock or allocate.) Zero is an empty slot.
+	std::array<std::atomic<size_t>, 32> reported_problems{};
 };
 
 struct device_service {

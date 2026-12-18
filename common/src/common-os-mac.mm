@@ -68,6 +68,10 @@ auto get_clap_window_api() -> const char* {
 	return CLAP_WINDOW_API_COCOA;
 }
 
+auto get_vst3_platform_type() -> const char* {
+	return "NSView";
+}
+
 auto get_env_search_paths(char path_delimiter) -> std::vector<std::filesystem::path> {
 	std::vector<std::filesystem::path> paths;
 	if (const auto p = getenv("CLAP_PATH")) {

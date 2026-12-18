@@ -107,6 +107,10 @@ auto get_clap_window_api() -> const char* {
 	return CLAP_WINDOW_API_WIN32;
 }
 
+auto get_vst3_platform_type() -> const char* {
+	return "HWND";
+}
+
 auto get_env_search_paths(char path_delimiter) -> std::vector<std::filesystem::path> {
 	// The wide version, because the narrow one is in the ANSI code page, and a directory whose name isn't would be lost.
 	std::vector<std::filesystem::path> paths;

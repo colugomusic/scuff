@@ -1,5 +1,6 @@
 #include "common-clap.hpp"
 #include "common-constants.hpp"
+#include "common-os.hpp"
 #include "common-os-dso.hpp"
 #include "common-plugin-type.hpp"
 #include "common-util.hpp"
@@ -410,16 +411,6 @@ auto scan_clap_plugfile_full(const plugfile& pf) -> void {
 
 // VST3 ///////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-// The window type which scuff gives a plugin's editor on this platform.
-static const auto VST3_PLATFORM_TYPE =
-#if SMTG_OS_WINDOWS
-	Steinberg::kPlatformTypeHWND;
-#elif SMTG_OS_MACOS
-	Steinberg::kPlatformTypeNSView;
-#else
-	Steinberg::kPlatformTypeX11EmbedWindowID;
-#endif
-
 [[nodiscard]] static
 auto split_subcategories(const std::string& str) -> std::vector<std::string> {
 	std::vector<std::string> out;
@@ -529,7 +520,7 @@ auto scan_vst3_plugin(const plugfile& pf, const VST3::Hosting::PluginFactory& fa
 	// out, and let go of straight away.)
 	const auto has_gui = stream_redirector::call([&] {
 		const auto view = owned(g.controller->createView(ViewType::kEditor));
-		return view && view->isPlatformTypeSupported(VST3_PLATFORM_TYPE) == kResultTrue;
+		return view && view->isPlatformTypeSupported(scuff::os::get_vst3_platform_type()) == kResultTrue;
 	});
 	report_plugin(pf, desc, has_gui, has_params);
 }

@@ -89,6 +89,9 @@ private:
 // it (which the Windows debug CRT does when abort() is called, or an assertion fails.)
 auto disable_crash_dialogs() -> void;
 [[nodiscard]] auto get_clap_window_api() -> const char*;
+// The type of window which scuff gives a VST3 editor view on this platform (the VST3 SDK's kPlatformTypeHWND,
+// kPlatformTypeNSView or kPlatformTypeX11EmbedWindowID, which are these strings.)
+[[nodiscard]] auto get_vst3_platform_type() -> const char*;
 // The CLAP_PATH environment variable's paths. (VST3 has no environment variable.)
 [[nodiscard]] auto get_env_search_paths(char path_delimiter) -> std::vector<std::filesystem::path>;
 [[nodiscard]] auto get_process_id() -> int;

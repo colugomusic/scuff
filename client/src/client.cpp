@@ -2062,7 +2062,15 @@ static
 auto load_async(ez::nort_t, const model& m, const scuff::device& dev, const scuff::bytes& state, return_load_device_result fn) -> std::chrono::steady_clock::time_point {
 	const auto sbox     = m.sandboxes.at(dev.sbox);
 	const auto deadline = state_request_deadline(state.size());
-	const auto callback = sbox.service->return_buffers.device_load_results.put(fn, deadline);
+	// Once the state has been loaded, it's the one to restore the device with if the sandbox has to be restarted. Most
+	// plugins don't report a change of state which the host made, so otherwise a restart would bring back the state
+	// from before the load. (The sandbox autosaves after a load too, which replaces this with what the plugin made of
+	// it.)
+	const auto wrapper = [dev_id = dev.id, state, fn](load_device_result result) {
+		if (result) { update_saved_state_with_returned_bytes(ez::nort, dev_id, state); }
+		fn(result);
+	};
+	const auto callback = sbox.service->return_buffers.device_load_results.put(wrapper, deadline);
 	sbox.service->enqueue(msg::in::device_load{dev.id.value, state, callback});
 	return deadline;
 }

@@ -82,6 +82,38 @@ auto wait_for_audio_cycle(ez::main_t, sbox::app* app) -> bool {
 }
 
 static
+// For when wait_for_audio_cycle has timed out: `fn` is called once the audio thread has finished the cycle it was in
+// (see run_deferred_work), however long that takes, or when the sandbox shuts down (after the audio thread has stopped.)
+// What it takes down is never freed if the audio thread never finishes the cycle, but nothing it might still be using
+// is taken away from under it.
+auto defer_until_audio_cycle(ez::main_t, sbox::app* app, std::function<void()> fn) -> void {
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+	app->deferred.push_back({app->audio_cycle.load(std::memory_order_seq_cst), std::move(fn)});
+}
+
+static
+// Once a frame, and with `all` when the audio thread has stopped.
+auto run_deferred_work(ez::main_t, sbox::app* app, bool all) -> void {
+	if (app->deferred.empty()) {
+		return;
+	}
+	const auto cycle = app->audio_cycle.load(std::memory_order_seq_cst);
+	auto ready = std::vector<deferred_work>{};
+	std::erase_if(app->deferred, [&](deferred_work& work) {
+		// Deferred in the middle of a cycle (an odd count), it's ready once the count has moved on.
+		if (all || work.audio_cycle % 2 == 0 || cycle != work.audio_cycle) {
+			ready.push_back(std::move(work));
+			return true;
+		}
+		return false;
+	});
+	for (auto& work : ready) {
+		try                               { work.fn(); }
+		catch (const std::exception& err) { fu::log(std::format("ERROR: {}", err.what())); }
+	}
+}
+
+static
 // Gets the audio thread to call stop_processing on every device which isn't active, and waits for it to be done.
 auto request_stop_processing_on_audio_thread(ez::main_t, sbox::app* app) -> void {
 	if (!app->audio_thread.joinable()) {

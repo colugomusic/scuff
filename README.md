@@ -16,7 +16,7 @@ Here is the interface of the client library in its current state: [client/includ
 ## Current status
 
 ### The scanner ✔️
-Finished for CLAP plugins.
+Finished for CLAP and VST3 plugins.
 
 ### The sandboxing backend and framework ✔️
 It's done. By this I'm talking about all the sandbox process management, shared memory management, interprocess communication, and the client API. Everything appears to work well on Windows. On macOS and Linux the editor windows are a bit iffy.
@@ -30,7 +30,7 @@ Likewise on Linux, I'm not sure if there is a way to set a "parent" for the edit
 Done.
 
 ### VST3 support ❌
-Not started at all because I don't need it for my own project yet but everything is sort of written with this in mind.
+In progress!
 
 ## Some technical/philosophical answers
 

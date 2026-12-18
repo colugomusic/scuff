@@ -22,10 +22,6 @@ auto get_vst3_parent(edwin::window* wnd) -> void* {
 	return reinterpret_cast<void*>(static_cast<uintptr_t>(edwin::get_xwindow(*wnd)));
 }
 
-auto get_vst3_platform_type() -> Steinberg::FIDString {
-	return Steinberg::kPlatformTypeX11EmbedWindowID;
-}
-
 namespace {
 
 // A VST3 editor's run loop. Its timers and file descriptors go in with the device's others, which the main loop calls

@@ -227,11 +227,21 @@ auto update(ez::main_t, sbox::app* app) -> void {
 [[nodiscard]] static
 // Returns false if the state couldn't be loaded.
 auto load(ez::main_t, sbox::app* app, id::device dev_id, const std::vector<std::byte>& state) -> bool {
-	switch (get_device_type(*app, dev_id)) {
-		case plugin_type::clap: { return clap::load(ez::main, app, dev_id, state); }
-		case plugin_type::vst3: { return vst3::load(ez::main, app, dev_id, state); }
-		default:                { return false; }
+	const auto loaded = [&] {
+		switch (get_device_type(*app, dev_id)) {
+			case plugin_type::clap: { return clap::load(ez::main, app, dev_id, state); }
+			case plugin_type::vst3: { return vst3::load(ez::main, app, dev_id, state); }
+			default:                { return false; }
+		}
+	}();
+	if (loaded) {
+		// Most plugins don't say that their state has changed when it's the host which changed it. The client has to be
+		// sent what the plugin made of the state (which isn't always the same bytes), for when the sandbox is restarted.
+		if (const auto dev = app->model.read(ez::main).devices.find(dev_id)) {
+			dev->service->dirty_marker++;
+		}
 	}
+	return loaded;
 }
 
 [[nodiscard]] static

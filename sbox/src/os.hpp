@@ -10,9 +10,6 @@ namespace scuff::sbox::os {
 [[nodiscard]] auto make_clap_window_ref(edwin::window* wnd) -> clap_window_t;
 // The window, as a VST3 editor view is given it (IPlugView::attached): an X11 window ID, an HWND or an NSView*.
 [[nodiscard]] auto get_vst3_parent(edwin::window* wnd) -> void*;
-// The type of window which a VST3 editor view is given (kPlatformTypeX11EmbedWindowID, kPlatformTypeHWND or
-// kPlatformTypeNSView.)
-[[nodiscard]] auto get_vst3_platform_type() -> Steinberg::FIDString;
 // What a platform adds to a VST3 editor's frame: interfaces which the frame doesn't implement itself. (On Linux, where
 // there's no event loop which every program in the process shares, the editor's run loop (Linux::IRunLoop), whose timers
 // and file descriptors the main loop calls back. Nothing on the other platforms.)

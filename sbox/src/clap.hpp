@@ -86,12 +86,12 @@ auto log(ez::safe_t, clap::device_service_data* service, clap_log_severity sever
 	sbox::log(ez::safe, service->host_data.app, service->sbox_service.get(), to_log_severity(severity), msg);
 }
 
-// Returns true the first time it's called for each extension ID (as far as it can remember: if it has too many to keep
-// track of, every one is new.)
+// Returns true the first time it's called for each key (an extension ID, or the name of a host function), so that each
+// problem is only reported once (as far as it can remember: if it has too many to keep track of, every one is new.)
 [[nodiscard]] static
-auto first_request_for_unsupported_extension(clap::device_service_data* service, std::string_view extension_id) -> bool {
-	const auto hash = std::hash<std::string_view>{}(extension_id) | 1; // Never zero, which is an empty slot.
-	for (auto& slot : service->reported_unsupported_extensions) {
+auto first_report(clap::device_service_data* service, std::string_view key) -> bool {
+	const auto hash = std::hash<std::string_view>{}(key) | 1; // Never zero, which is an empty slot.
+	for (auto& slot : service->reported_problems) {
 		auto current = slot.load(std::memory_order_relaxed);
 		if (current == 0 && slot.compare_exchange_strong(current, hash, std::memory_order_relaxed)) {
 			return true;
@@ -129,7 +129,7 @@ auto get_extension(ez::safe_t, const device_host_data& hd, std::string_view exte
 		// https://github.com/free-audio/clap/blob/main/include/clap/ext/tail.h
 		return nullptr;
 	}
-	if (!hd.service || !first_request_for_unsupported_extension(hd.service, extension_id)) {
+	if (!hd.service || !first_report(hd.service, extension_id)) {
 		return nullptr;
 	}
 	// Reported like a warning which the plugin logged (through the device's message queue, which doesn't allocate.)
@@ -143,6 +143,23 @@ auto get_extension(ez::safe_t, const device_host_data& hd, std::string_view exte
 [[nodiscard]] static
 auto get_host_data(const clap_host_t* host) -> device_host_data& {
 	return *static_cast<device_host_data*>(host->host_data);
+}
+
+[[nodiscard]] static
+// For the host functions which CLAP says are for the main thread only. Returns false if it's another thread, in which
+// case the call has to be ignored (they touch things which only the main thread may), and the plugin's mistake is
+// reported (once for each function.) It doesn't lock or allocate: it might be the audio thread.
+auto check_main_thread(const device_host_data& hd, std::string_view function) -> bool {
+	if (hd.app->main_thread_id == std::this_thread::get_id()) {
+		return true;
+	}
+	if (hd.service && first_report(hd.service, function)) {
+		std::array<char, 256> text;
+		const auto end = std::format_to_n(text.data(), text.size() - 1, "Device '{}' called {} from a thread other than the main thread. The call was ignored.", hd.dev_id.value, function).out;
+		*end = '\0';
+		log(ez::safe, hd.service, CLAP_LOG_WARNING, text.data());
+	}
+	return false;
 }
 
 static
@@ -218,11 +235,9 @@ auto cb_get_track_info(ez::main_t, sbox::app* app, id::device dev_id, clap_track
 }
 
 static
-auto cb_state_mark_dirty(ez::main_t, sbox::app* app, id::device dev_id) -> void {
-	fu::debug_log("Plugin explicitly indicated that the plugin state is dirty");
-	if (const auto dev = app->model.read(ez::main).devices.find(dev_id)) {
-		dev->service->dirty_marker++;
-	}
+// The device's own data, so that it isn't lost if it's called during create_plugin or init (see above.) Thread-safe.
+auto cb_state_mark_dirty(ez::safe_t, const device_host_data& hd) -> void {
+	hd.service->sbox_service->dirty_marker++;
 }
 
 static
@@ -1165,6 +1180,9 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	host_data->iface.audio_ports.rescan = [](const clap_host* host, uint32_t flags) -> void {
 		return guard_callback("audio_ports.rescan", []{}, [&]{
 			const auto& hd = get_host_data(host);
+			if (!check_main_thread(hd, "audio_ports.rescan")) {
+				return;
+			}
 			rescan_audio_ports(ez::main, hd.app, hd.dev_id, flags);
 		});
 	};
@@ -1240,8 +1258,7 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	host_data->iface.note_ports.rescan = [](const clap_host* host, uint32_t flags) -> void {
 		return guard_callback("note_ports.rescan", []{}, [&]{
 			const auto& hd = get_host_data(host);
-			// It's a main thread function, and it changes the model, which only the main thread may do.
-			if (hd.app->main_thread_id != std::this_thread::get_id()) {
+			if (!check_main_thread(hd, "note_ports.rescan")) {
 				return;
 			}
 			rescan_note_ports(ez::main, hd.app, hd.dev_id, flags);
@@ -1274,7 +1291,7 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	host_data->iface.state.mark_dirty = [](const clap_host* host) -> void {
 		return guard_callback("state.mark_dirty", []{}, [&]{
 			const auto& hd = get_host_data(host);
-			cb_state_mark_dirty(ez::main, hd.app, hd.dev_id);
+			cb_state_mark_dirty(ez::safe, hd);
 		});
 	};
 	// THREAD CHECK _____________________________________________________________
@@ -1291,7 +1308,7 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	host_data->iface.timer_support.register_timer = [](const clap_host* host, uint32_t period_ms, clap_id* timer_id) -> bool {
 		return guard_callback("timer_support.register_timer", false, [&]{
 			const auto& hd = get_host_data(host);
-			if (!timer_id || !hd.service || hd.app->main_thread_id != std::this_thread::get_id()) {
+			if (!timer_id || !hd.service || !check_main_thread(hd, "timer_support.register_timer")) {
 				return false;
 			}
 			const auto app    = hd.app;
@@ -1306,7 +1323,7 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	host_data->iface.timer_support.unregister_timer = [](const clap_host* host, clap_id timer_id) -> bool {
 		return guard_callback("timer_support.unregister_timer", false, [&]{
 			const auto& hd = get_host_data(host);
-			if (!hd.service || hd.app->main_thread_id != std::this_thread::get_id()) {
+			if (!hd.service || !check_main_thread(hd, "timer_support.unregister_timer")) {
 				return false;
 			}
 			return unregister_timer(ez::main, hd.service->sbox_service.get(), timer_id);
@@ -1317,7 +1334,7 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	host_data->iface.posix_fd_support.register_fd = [](const clap_host* host, int fd, clap_posix_fd_flags_t flags) -> bool {
 		return guard_callback("posix_fd_support.register_fd", false, [&]{
 			const auto& hd = get_host_data(host);
-			if (!hd.service || hd.app->main_thread_id != std::this_thread::get_id() || fd < 0) {
+			if (!hd.service || fd < 0 || !check_main_thread(hd, "posix_fd_support.register_fd")) {
 				return false;
 			}
 			auto& fds = hd.service->sbox_service->fds;
@@ -1333,7 +1350,7 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	host_data->iface.posix_fd_support.modify_fd = [](const clap_host* host, int fd, clap_posix_fd_flags_t flags) -> bool {
 		return guard_callback("posix_fd_support.modify_fd", false, [&]{
 			const auto& hd = get_host_data(host);
-			if (!hd.service || hd.app->main_thread_id != std::this_thread::get_id()) {
+			if (!hd.service || !check_main_thread(hd, "posix_fd_support.modify_fd")) {
 				return false;
 			}
 			for (auto& r : hd.service->sbox_service->fds) {
@@ -1345,7 +1362,7 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	host_data->iface.posix_fd_support.unregister_fd = [](const clap_host* host, int fd) -> bool {
 		return guard_callback("posix_fd_support.unregister_fd", false, [&]{
 			const auto& hd = get_host_data(host);
-			if (!hd.service || hd.app->main_thread_id != std::this_thread::get_id()) {
+			if (!hd.service || !check_main_thread(hd, "posix_fd_support.unregister_fd")) {
 				return false;
 			}
 			return std::erase_if(hd.service->sbox_service->fds, [fd](const auto& r) { return r.fd == fd; }) > 0;
@@ -1355,6 +1372,9 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	host_data->iface.track_info.get = [](const clap_host* host, clap_track_info_t* info) -> bool {
 		return guard_callback("track_info.get", false, [&]{
 			const auto& hd = get_host_data(host);
+			if (!info || !check_main_thread(hd, "track_info.get")) {
+				return false;
+			}
 			cb_get_track_info(ez::main, hd.app, hd.dev_id, info);
 			return true;
 		});

@@ -112,6 +112,12 @@
 // SCUFF_TEST_PLUGIN_LINGERING_CHILD: the module starts a child process (POSIX only) which keeps the process's stdout
 //                                    and stderr open for a while after the process which loaded it has gone.
 // SCUFF_TEST_PLUGIN_REJECT_STATE:    every state load fails.
+// SCUFF_TEST_PLUGIN_REJECT_SAVE:     the processor can't save its state (getState fails.)
+// SCUFF_TEST_PLUGIN_MONO:            the processor's buses start out mono (1 channel), not stereo.
+//
+// Bus arrangements: the processor takes any arrangement the host proposes (setBusArrangements) in which every bus has
+// the same arrangement, of 1 to 64 channels (mono, stereo, or for more, that many speakers from the first.) Its buses
+// then have that many channels. It refuses anything else.
 // SCUFF_TEST_PLUGIN_VIOLATION_LOG:   the path of a file to which a processor appends its violation count when it's
 //                                    terminated (after which the parameter can't be asked for.)
 
@@ -383,6 +389,7 @@ public:
 		live_instances++;
 		created_instances++;
 		setControllerClass(k == kind::gain ? GAIN_CONTROLLER_UID : k == kind::stall ? STALL_CONTROLLER_UID : SYNTH_CONTROLLER_UID);
+		if (std::getenv("SCUFF_TEST_PLUGIN_MONO")) { wanted_.channels = 1; }
 		for (uint32 i = 0; i < MAX_EXTRA_PARAMS; i++) { extra_values_[i] = double(i); }
 	}
 	~test_processor() override {
@@ -440,11 +447,17 @@ public:
 	tresult PLUGIN_API setBusArrangements(SpeakerArrangement* inputs, int32 num_ins, SpeakerArrangement* outputs, int32 num_outs) override {
 		check_main_thread();
 		if (active_) { violation(); }
-		// Only the arrangements it already has.
-		if (num_ins != int32(audioInputs.size()) || num_outs != int32(audioOutputs.size())) { return kResultFalse; }
-		const auto arr = arrangement_for(current_.channels);
+		// The same arrangement for every bus, which has to be one of its own.
+		if (num_ins != int32(audioInputs.size()) || num_outs != int32(audioOutputs.size()) || num_ins + num_outs == 0) { return kResultFalse; }
+		const auto arr      = num_outs > 0 ? outputs[0] : inputs[0];
+		const auto channels = uint32(SpeakerArr::getChannelCount(arr));
+		if (channels < 1 || channels > MAX_CHANNELS || arr != arrangement_for(channels)) { return kResultFalse; }
 		for (int32 i = 0; i < num_ins; i++)  { if (inputs[i] != arr)  { return kResultFalse; } }
 		for (int32 i = 0; i < num_outs; i++) { if (outputs[i] != arr) { return kResultFalse; } }
+		if (channels != current_.channels) {
+			wanted_.channels = channels;
+			rebuild_buses();
+		}
 		return kResultTrue;
 	}
 	tresult PLUGIN_API activateBus(MediaType type, BusDirection dir, int32 index, TBool state) override {
@@ -527,7 +540,7 @@ public:
 	}
 	tresult PLUGIN_API getState(IBStream* stream) override {
 		check_main_thread();
-		if (!stream) { return kResultFalse; }
+		if (!stream || std::getenv("SCUFF_TEST_PLUGIN_REJECT_SAVE")) { return kResultFalse; }
 		const double header[3] = {gain_, stall_ms_, double(MAX_EXTRA_PARAMS)};
 		const auto ok =
 			write_all(stream, &PROCESSOR_STATE_MAGIC, sizeof(PROCESSOR_STATE_MAGIC)) &&

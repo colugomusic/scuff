@@ -21,10 +21,6 @@ auto get_vst3_parent(edwin::window* wnd) -> void* {
 	return edwin::get_hwnd(*wnd);
 }
 
-auto get_vst3_platform_type() -> Steinberg::FIDString {
-	return Steinberg::kPlatformTypeHWND;
-}
-
 auto make_vst3_frame_ext(sbox::device_service*, Steinberg::FUnknown*) -> std::unique_ptr<vst3_frame_ext> {
 	return nullptr;
 }
