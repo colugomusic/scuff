@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -392,11 +393,9 @@ TEST_CASE("vst3: a device which is reloaded while it's running carries on runnin
 	// it's terminated. (Which also shows that it was terminated, not just let go of.)
 	const auto log = std::filesystem::temp_directory_path() / std::format("scuff-test-vst3-reload-{}.txt", scuff::os::get_process_id());
 	std::filesystem::remove(log);
-	test::set_env("SCUFF_TEST_PLUGIN_VIOLATION_LOG", log.string().c_str());
 	struct cleanup {
 		std::filesystem::path log;
 		~cleanup() {
-			test::set_env("SCUFF_TEST_PLUGIN_VIOLATION_LOG", nullptr);
 			std::error_code ec;
 			std::filesystem::remove(log, ec);
 		}
@@ -408,8 +407,11 @@ TEST_CASE("vst3: a device which is reloaded while it's running carries on runnin
 		return out;
 	};
 	{
+		// (After the rig is made: the plugins may be scanned then, and the scanner terminates processors too.)
 		rig rig;
+		test::set_env("SCUFF_TEST_PLUGIN_VIOLATION_LOG", log.string().c_str());
 		const auto sbox = rig.add_sandbox();
+		test::set_env("SCUFF_TEST_PLUGIN_VIOLATION_LOG", nullptr);
 		const auto dev  = scuff::managed_device{make_vst3_device(sbox)};
 		test::host host{rig.group.id()};
 		host.add(dev.id(), 1.0f);
@@ -459,6 +461,54 @@ TEST_CASE("vst3: a device whose plugin can't save its state isn't reloaded, and 
 	CHECK(settles_at(&host, dev.id(), 0.5f));
 	scuff::deactivate(rig.group.id());
 	CHECK(violations(dev.id()) == 0.0);
+}
+
+TEST_CASE("vst3: a device erased while the audio thread is stuck is destroyed when it gets going again") {
+	// A processor writes a line to this file when it's terminated (see the reload test above.)
+	const auto log = std::filesystem::temp_directory_path() / std::format("scuff-test-vst3-stuck-erase-{}.txt", scuff::os::get_process_id());
+	std::filesystem::remove(log);
+	struct cleanup {
+		std::filesystem::path log;
+		~cleanup() {
+			std::error_code ec;
+			std::filesystem::remove(log, ec);
+		}
+	} cleanup{log};
+	const auto terminated = [&log] {
+		std::vector<std::string> out;
+		std::ifstream file{log};
+		for (std::string line; std::getline(file, line);) { out.push_back(line); }
+		return out;
+	};
+	// (After the rig is made: the plugins may be scanned then, and the scanner terminates processors too.)
+	rig rig;
+	test::set_env("SCUFF_TEST_PLUGIN_VIOLATION_LOG", log.string().c_str());
+	const auto sbox  = rig.add_sandbox();
+	test::set_env("SCUFF_TEST_PLUGIN_VIOLATION_LOG", nullptr);
+	const auto stall = scuff::managed_device{make_vst3_device(sbox, test::VST3_STALL_PLUGIN)};
+	auto gain        = std::optional<scuff::managed_device>{make_vst3_device(sbox)};
+	auto warnings    = std::vector<std::string>{};
+	auto ui          = test::make_group_ui();
+	ui.on_sbox_warning = [&](scuff::id::sandbox, std::string_view text) { warnings.emplace_back(text); };
+	test::host host{rig.group.id()};
+	host.add(stall.id(), 1.0f);
+	host.add(gain->id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	REQUIRE(settles_at(&host, gain->id(), 1.0f));
+	// The stall plugin's process() takes 12 seconds, from this cycle on. (No more cycles are run.)
+	set_param(&host, stall.id(), PARAM_STALL_MS, 12000.0 / 100000.0);
+	host.process();
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	gain.reset();
+	// The sandbox gives up waiting for the audio thread, and says so. The plugin can't be destroyed yet.
+	CHECK(test::wait_until([&] {
+		scuff::ui_update(rig.group.id(), ui);
+		return std::ranges::any_of(warnings, [](const std::string& w) { return w.find("will be destroyed when it gets going again") != std::string::npos; });
+	}, std::chrono::seconds(20)));
+	CHECK(terminated().empty());
+	// Once the cycle is over, it's taken down properly (terminated), without breaking any rules.
+	CHECK(test::wait_until([&] { return terminated() == std::vector<std::string>{"0"}; }, std::chrono::seconds(20)));
+	CHECK(violations(stall.id()) == 0.0);
 }
 
 TEST_CASE("vst3: a device whose editor is open when it's reloaded has it opened again") {

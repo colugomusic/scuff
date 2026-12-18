@@ -492,11 +492,16 @@ auto device_erase(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 		m.device_processing_order = make_device_processing_order(m.devices);
 		return m;
 	});
-	// The audio thread may still be using the device. When it's done with the cycle it's in, it never will again.
-	if (!wait_for_audio_cycle(ez::main, app)) {
-		throw std::runtime_error(std::format("Timed out waiting for the audio thread to let go of device {}.", dev_id.value));
+	// The audio thread may still be using the device. When it's done with the cycle it's in, it never will again. If it
+	// seems to be stuck (in a plugin, say), the plugin is destroyed when it gets going again, or when the sandbox shuts
+	// down. The device is gone as far as everything else is concerned.
+	if (wait_for_audio_cycle(ez::main, app)) {
+		destroy(ez::main, app, format_dev);
+		return;
 	}
-	destroy(ez::main, app, format_dev);
+	// (The device goes with it, so that its shared memory is kept until then too.)
+	defer_until_audio_cycle(ez::main, app, [app, format_dev, dev] { destroy(ez::main, app, format_dev); });
+	app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("The audio thread seems to be stuck. Device '{}', which was erased, will be destroyed when it gets going again.", *dev->name)});
 }
 
 static
