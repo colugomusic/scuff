@@ -9,6 +9,7 @@
 #include <clap/id.h>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <iterator>
 #include <variant>
 #include <vector>
@@ -24,7 +25,7 @@ struct close_all_editors      {};
 struct crash                  {}; // Tell the sandbox process to crash. Important for testing.
 struct deactivate             {};
 struct device_connect         { int64_t out_dev_id; size_t out_port; int64_t in_dev_id; size_t in_port; };
-struct device_create          { id::device::type dev_id; plugin_type type; std::string plugfile_path; std::string plugin_id; size_t callback; };
+struct device_create          { id::device::type dev_id; plugin_type type; std::filesystem::path plugfile_path; std::string plugin_id; size_t callback; };
 struct device_disconnect      { int64_t out_dev_id; size_t out_port; int64_t in_dev_id; size_t in_port; };
 struct device_erase           { id::device::type dev_id; };
 struct device_gui_hide        { id::device::type dev_id; };
@@ -34,7 +35,6 @@ struct device_request_state   { id::device::type dev_id; size_t callback; };
 struct event                  { id::device::type dev_id; scuff::event event; };
 struct get_param_value        { id::device::type dev_id; size_t param_idx; size_t callback; };
 struct get_param_value_text   { id::device::type dev_id; size_t param_idx; double value; size_t callback; };
-struct heartbeat              {}; // Sandbox shuts itself down if this isn't received within a certain time.
 struct panic                  {}; // "Panic" all devices.
 struct quit                   {}; // Shut down cleanly (deactivate and destroy every plugin) and exit.
 struct set_autosave_interval  { id::device::type dev_id; double interval_in_ms; };
@@ -58,7 +58,6 @@ using msg = std::variant<
 	event,
 	get_param_value,
 	get_param_value_text,
-	heartbeat,
 	panic,
 	quit,
 	set_autosave_interval,

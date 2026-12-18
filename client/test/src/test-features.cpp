@@ -92,6 +92,20 @@ TEST_CASE("a plugin's log messages reach the host with their severity") {
 	CHECK(!reports::has(r.info, long_text));
 }
 
+TEST_CASE("what a plugin asks of the host during init isn't lost, even though the device isn't finished yet") {
+	rig rig;
+	test::set_env("SCUFF_TEST_PLUGIN_TALK_DURING_INIT", "1");
+	const auto sbox = rig.add_sandbox();
+	test::set_env("SCUFF_TEST_PLUGIN_TALK_DURING_INIT", nullptr);
+	const auto dev = scuff::managed_device{make_device(sbox)};
+	reports r{sbox};
+	CHECK(test::wait_until([&] {
+		scuff::ui_update(rig.group.id(), r.ui);
+		return reports::has(r.info, "init") && reports::has(r.info, "callback after init");
+	}));
+	CHECK(scuff::get_value(dev.id(), PARAM_VIOLATIONS) == 0.0);
+}
+
 TEST_CASE("what a plugin does on the audio thread reaches the host: a log message and an output event") {
 	rig rig;
 	const auto sbox = rig.add_sandbox();

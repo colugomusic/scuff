@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <format>
 #include <span>
 #include <type_traits>
@@ -64,6 +65,13 @@ auto deserialize(std::span<const std::byte>* bytes, std::string* out) -> void {
 	const auto data = reinterpret_cast<const char*>(bytes->data());
 	*out = std::string(data, size);
 	*bytes = bytes->subspan(size * sizeof(char));
+}
+
+static
+auto deserialize(std::span<const std::byte>* bytes, std::filesystem::path* out) -> void {
+	std::string utf8;
+	deserialize(bytes, &utf8);
+	*out = std::filesystem::path{std::u8string_view{reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()}};
 }
 
 static
@@ -143,6 +151,13 @@ auto serialize(std::string_view value, std::vector<std::byte>* bytes) -> void {
 static
 auto serialize(const std::string& value, std::vector<std::byte>* bytes) -> void {
 	serialize(std::string_view{value}, bytes);
+}
+
+// A path goes between processes as UTF-8, whatever the platform's native encoding is.
+static
+auto serialize(const std::filesystem::path& value, std::vector<std::byte>* bytes) -> void {
+	const auto utf8 = value.u8string();
+	serialize(std::string_view{reinterpret_cast<const char*>(utf8.data()), utf8.size()}, bytes);
 }
 
 static

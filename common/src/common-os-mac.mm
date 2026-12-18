@@ -12,6 +12,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <sys/types.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 namespace scuff::os::dso {
@@ -130,12 +131,21 @@ auto kill_processes_named(std::string_view name) -> void {
 	}
 }
 
+// The stream's file descriptor is pointed at /dev/null (the FILE itself is left alone, so if anything goes wrong it
+// still works.) Returns a copy of the original descriptor, for restore_stream, or -1 if nothing was redirected.
 auto redirect_stream(FILE* stream) -> int {
 	fflush(stream);
-	// Save the current stdout
 	const auto old = dup(fileno(stream));
-	// Redirect stdout to /dev/null on Unix-like systems
-	FILE* null_file = freopen("/dev/null", "w", stream);
+	if (old == -1) {
+		return -1;
+	}
+	const auto null_fd = open("/dev/null", O_WRONLY);
+	if (null_fd == -1 || dup2(null_fd, fileno(stream)) == -1) {
+		if (null_fd != -1) { close(null_fd); }
+		close(old);
+		return -1;
+	}
+	close(null_fd);
 	return old;
 }
 

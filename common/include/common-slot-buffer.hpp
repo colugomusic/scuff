@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory_resource>
 #include <mutex>
 #include <unordered_map>
@@ -16,11 +17,20 @@ template <typename T>
 struct slot_buffer {
 	using clock     = std::chrono::steady_clock;
 	using time_point = clock::time_point;
+	using value_type = T;
 	// Can be passed as a callback ID to indicate that no callback is wanted.
 	static constexpr auto NO_SLOT = SIZE_MAX;
 	// `deadline` is when the value is given up on (see take_expired.) By default, never.
+	// If the buffer has been closed then the value isn't kept: it is given to the closed buffer's handler straight away
+	// (on this thread), and NO_SLOT is returned.
 	auto put(T value, time_point deadline = time_point::max()) -> size_t {
 		auto lock = std::unique_lock(mutex_);
+		if (on_closed_) {
+			auto on_closed = on_closed_;
+			lock.unlock();
+			on_closed(std::move(value));
+			return NO_SLOT;
+		}
 		const auto id = next_id_++;
 		entries_.emplace(id, entry{std::move(value), deadline});
 		return id;
@@ -40,6 +50,20 @@ struct slot_buffer {
 	// Removes every pending value and returns them.
 	auto take_all() -> std::vector<T> {
 		auto lock = std::unique_lock(mutex_);
+		std::vector<T> out;
+		out.reserve(entries_.size());
+		for (auto& [id, e] : entries_) {
+			out.push_back(std::move(e.value));
+		}
+		entries_.clear();
+		return out;
+	}
+	// Removes every pending value and returns them, like take_all. From now on, put() hands values to `on_closed`
+	// instead of keeping them. (For values which are never going to be taken, because whatever would have answered them
+	// has gone. Without this, a value which is put in just after take_all would be left there forever.)
+	auto close(std::function<void(T)> on_closed) -> std::vector<T> {
+		auto lock = std::unique_lock(mutex_);
+		on_closed_ = std::move(on_closed);
 		std::vector<T> out;
 		out.reserve(entries_.size());
 		for (auto& [id, e] : entries_) {
@@ -74,6 +98,7 @@ private:
 	};
 	mutable std::mutex mutex_;
 	size_t next_id_ = 0;
+	std::function<void(T)> on_closed_;
 	// An entry is put in for every request which is waiting for an answer, and taken out again when the answer arrives,
 	// so the map's nodes come from a pool which reuses them. The table is only touched under mutex_, so the pool doesn't
 	// need its own synchronization. (It has to be declared before the map, which uses it until it's destroyed.)

@@ -171,8 +171,36 @@ using event = std::variant<
 
 // Whether an event which came from another process can be used. Events cross between processes (in messages and in
 // shared memory), and the other process might have gone wrong, so nothing about them is believed without checking.
+// Whether the type in the event's header is one which the kind of event it is can have. (A plugin is given an event of
+// whatever type its header says, so a mismatch would have it read the event as something it isn't, e.g. a midi event
+// whose header says it's sysex would have it read a buffer pointer from past the end of the event.)
+[[nodiscard]] inline
+auto has_valid_type(const event& e) -> bool {
+	using t = events::type;
+	struct visitor {
+		auto operator()(const events::midi_sysex& e) const -> bool      { return e.header.event_type == t::midi_sysex; }
+		auto operator()(const events::midi& e) const -> bool            { return e.header.event_type == t::midi; }
+		auto operator()(const events::midi2& e) const -> bool           { return e.header.event_type == t::midi2; }
+		auto operator()(const events::note_expression& e) const -> bool { return e.header.event_type == t::note_expression; }
+		auto operator()(const events::param_gesture& e) const -> bool   { return e.header.event_type == t::param_gesture_begin || e.header.event_type == t::param_gesture_end; }
+		auto operator()(const events::param_mod& e) const -> bool       { return e.header.event_type == t::param_mod; }
+		auto operator()(const events::param_value& e) const -> bool     { return e.header.event_type == t::param_value; }
+		auto operator()(const events::transport& e) const -> bool       { return e.header.event_type == t::transport; }
+		auto operator()(const events::note& e) const -> bool {
+			switch (e.header.event_type) {
+				case t::note_on: case t::note_off: case t::note_choke: case t::note_end: return true;
+				default:                                                                 return false;
+			}
+		}
+	};
+	return std::visit(visitor{}, e);
+}
+
 [[nodiscard]] inline
 auto is_valid(const event& e) -> bool {
+	if (!has_valid_type(e)) {
+		return false;
+	}
 	if (const auto sysex = std::get_if<events::midi_sysex>(&e)) {
 		return sysex->size <= events::MAX_SYSEX_SIZE;
 	}

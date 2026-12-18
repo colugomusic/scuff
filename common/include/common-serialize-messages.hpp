@@ -149,7 +149,7 @@ template <> inline
 auto serialize<scuff::msg::in::device_create>(const scuff::msg::in::device_create& msg, std::vector<std::byte>* bytes) -> void {
 	serialize(msg.dev_id, bytes);
 	serialize(msg.type, bytes);
-	serialize(std::string_view{msg.plugfile_path}, bytes);
+	serialize(msg.plugfile_path, bytes);
 	serialize(std::string_view{msg.plugin_id}, bytes);
 	serialize(msg.callback, bytes);
 }

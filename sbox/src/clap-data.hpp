@@ -69,10 +69,15 @@ struct param {
 	flags_t flags;
 };
 
+struct device_service_data;
+
 struct device_host_data {
 	sbox::app* app;
 	iface_host iface;
 	id::device dev_id;
+	// The data which this is part of. Callbacks which only touch it go straight to it, rather than looking the device
+	// up in the model, because a plugin can call them before the device is in the model (during create_plugin and init.)
+	device_service_data* service = nullptr;
 };
 
 struct device_flags {
@@ -90,6 +95,10 @@ struct device_atomic_flags {
 		schedule_param_flush = 1 << 3,
 		schedule_process     = 1 << 4,
 		schedule_panic       = 1 << 5,
+		// The plugin has been activated and not deactivated since. Main thread only. (Not the same as device_flags::active,
+		// which says whether the audio thread may process it. A deactivation which couldn't get the audio thread out of
+		// the plugin clears that, but leaves the plugin activated, so it has to be deactivated later.)
+		plugin_activated     = 1 << 6,
 	};
 	std::atomic<int> value = 0;
 };

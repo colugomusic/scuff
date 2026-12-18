@@ -53,7 +53,7 @@ struct plugfile {
 
 struct options {
 	std::vector<std::filesystem::path> additional_search_paths;
-	std::string file_to_scan;
+	std::filesystem::path file_to_scan;
 };
 
 [[nodiscard]] static
@@ -61,7 +61,7 @@ auto make_path_list(std::string_view str) -> std::vector<std::filesystem::path> 
 	if (str.empty()) { return {}; }
 	return flux::from(str)
 		.split_string(';')
-		.map([](const auto& s) { return std::filesystem::path(s); })
+		.map([](const auto& s) { return scuff::util::path_from_utf8(std::string_view{s}); })
 		.to<std::vector<std::filesystem::path>>();
 }
 
@@ -70,14 +70,17 @@ auto parse_options(int argc, const char* argv[]) -> options {
 	auto options = scanner::options{};
 	try {
 		std::string search_paths;
+		std::string file_to_scan;
 		po::options_description desc("Allowed options");
 		desc.add_options()
-			("file",         po::value<std::string>(&options.file_to_scan), "Plugin file to scan")
+			("file",         po::value<std::string>(&file_to_scan), "Plugin file to scan")
 			("search-paths", po::value<std::string>(&search_paths),         "List of additional search paths, separated by ';'")
 			;
 		po::variables_map vm;
 		po::store(po::parse_command_line(argc, argv, desc), vm);
 		po::notify(vm);
+		// Command line arguments are UTF-8 (see os::start_child_process.)
+		options.file_to_scan            = scuff::util::path_from_utf8(file_to_scan);
 		options.additional_search_paths = make_path_list(search_paths);
 	}
 	catch (...) {}
@@ -248,6 +251,11 @@ auto scan_clap_plugin(const plugfile& pf, const clap_plugin_factory_t& factory, 
 	host.url              = "https://github.com/colugomusic/scuff";
 	host.vendor           = "Moron Enterprises";
 	host.version          = "0.0.0";
+	if (!desc->id || !has_null_within_allowed_size(desc->id, CLAP_NAME_SIZE)) {
+		// Without an ID the plugin can't be created, or found again.
+		report_broken_plugin(pf, *desc, "The plugin's descriptor has no ID.");
+		return;
+	}
 	const auto device = stream_redirector::invoke(factory, &clap_plugin_factory_t::create_plugin, &factory, &host, desc->id);
 	if (!device) {
 		report_broken_plugin(pf, *desc, "clap_plugin_factory.create_plugin failed");
@@ -278,7 +286,8 @@ auto scan_clap_plugfile_full(const plugfile& pf) -> void {
 		report_broken_plugfile(pf, "Couldn't resolve clap_entry");
 		return;
 	}
-	if (!stream_redirector::invoke(*entry, &clap_plugin_entry_t::init, pf.path.string().c_str())) {
+	// UTF-8, like the path which the sandbox gives it.
+	if (!stream_redirector::invoke(*entry, &clap_plugin_entry_t::init, scuff::util::path_to_utf8(pf.path).c_str())) {
 		report_broken_plugfile(pf, "clap_plugin_entry.init failed");
 		return;
 	}
@@ -359,13 +368,30 @@ auto main(int argc, const char* argv[]) -> int {
 
 } // scanner
 
-#if defined(_WIN32) && !SCUFF_SCAN_CONSOLE
+#if defined(_WIN32)
 #include <Windows.h>
-int CALLBACK WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
-	int argc = __argc;
-	const char** argv = const_cast<const char**>(__argv);
-	return scanner::main(argc, argv);
+#include "common-os.hpp"
+// The arguments (plugin file paths) are UTF-8, but the narrow command line which Windows gives a program is in the
+// ANSI code page. So the wide one is converted instead.
+static auto main_with_utf8_args() -> int {
+	std::vector<std::string> args;
+	try             { args = scuff::os::get_utf8_command_line(); }
+	catch (...)     { return EXIT_FAILURE; }
+	std::vector<const char*> argv;
+	for (const auto& arg : args) {
+		argv.push_back(arg.c_str());
+	}
+	return scanner::main(static_cast<int>(argv.size()), argv.data());
 }
+#if !SCUFF_SCAN_CONSOLE
+int CALLBACK WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+	return main_with_utf8_args();
+}
+#else
+auto main(int, const char*[]) -> int {
+	return main_with_utf8_args();
+}
+#endif
 #else
 auto main(int argc, const char* argv[]) -> int {
 	return scanner::main(argc, argv);

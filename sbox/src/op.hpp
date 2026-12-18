@@ -21,7 +21,7 @@ auto get_device_type(const sbox::app& app, id::device dev_id) -> plugin_type {
 // to the devices which it is connected to in the same vector: a device always comes before the devices its outputs feed.
 // (Kahn's algorithm.) If devices are connected in a loop then one of them has to run before the device which feeds it,
 // and the signal which goes around the loop is delayed by one vector. Which one that is must not depend on anything
-// but the connections, so loops are always broken at the device with the lowest id.
+// but the connections, so loops are always broken at the device with the lowest id which is part of a loop.
 [[nodiscard]] static
 auto make_device_processing_order(immer::table<device> devices) -> immer::vector<id::device> {
 	// Ordered containers, so that the result is the same for the same connections, always.
@@ -52,9 +52,25 @@ auto make_device_processing_order(immer::table<device> devices) -> immer::vector
 	immer::vector_transient<id::device> order;
 	while (done.size() < unprocessed_inputs.size()) {
 		if (ready.empty()) {
-			// Everything which is left is waiting for something else which is left. This is a loop.
+			// Everything which is left is waiting for something else which is left, so there is a loop. It's broken at
+			// the device with the lowest id which is part of a loop. (Not just the lowest id which is left: that could be
+			// a device which is only downstream of the loop, and it would be delayed for nothing.)
+			const auto is_in_a_loop = [&](id::device start) {
+				std::pmr::set<id::device> seen{&arena};
+				std::pmr::vector<id::device> stack{&arena};
+				stack.push_back(start);
+				while (!stack.empty()) {
+					const auto id = stack.back();
+					stack.pop_back();
+					for (const auto succ : successors[id]) {
+						if (succ == start) { return true; }
+						if (!done.contains(succ) && seen.insert(succ).second) { stack.push_back(succ); }
+					}
+				}
+				return false;
+			};
 			for (const auto& [id, count] : unprocessed_inputs) {
-				if (!done.contains(id)) { ready.insert(id); break; }
+				if (!done.contains(id) && is_in_a_loop(id)) { ready.insert(id); break; }
 			}
 		}
 		const auto next = *ready.begin();
@@ -188,7 +204,7 @@ auto device_disconnect(ez::main_t, sbox::app* app, id::device out_dev_id, size_t
 }
 
 static
-auto device_create(ez::main_t, sbox::app* app, plugin_type type, id::device dev_id, std::string_view plugfile_path, std::string_view plugin_id) -> sbox::device {
+auto device_create(ez::main_t, sbox::app* app, plugin_type type, id::device dev_id, const std::filesystem::path& plugfile_path, std::string_view plugin_id) -> sbox::device {
 	if (type == plugin_type::clap) {
 		clap::create_device(ez::main, app, dev_id, plugfile_path, plugin_id);
 		app->model.update_publish(ez::main, [dev_id](model&& m){
@@ -291,7 +307,7 @@ auto panic(ez::main_t, sbox::app* app, id::device dev_id, double sr) -> void {
 		event.data[0]           = uint8_t(0xB0 | channel);
 		event.data[1]           = 0x78;
 		event.data[2]           = 0;
-		service->input_events_from_main.enqueue(event);
+		std::ignore = service->input_events_from_main.try_enqueue(event);
 	}
 	switch (dev.type) {
 		case plugin_type::clap: { clap::panic(ez::main, app, dev_id, sr); break; }

@@ -7,6 +7,8 @@
 #include "jthread.hpp"
 #include "ui-types.hpp"
 #include <atomic>
+#include <exception>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <mutex>
@@ -89,6 +91,25 @@ auto fail_pending(scuff::return_buffers* buffers) -> void {
 	fail_all(&buffers->strings);
 }
 
+// Fail every request which is still waiting for a reply, and every request which is made from now on. For a sandbox
+// process which is going away (retired), whose replies are never going to come. A request can still be made to it by
+// a thread which took its copy of the model before the process was retired.
+static
+auto close_pending(scuff::return_buffers* buffers) -> void {
+	auto close = [](auto* buffer) {
+		using pending_t = typename std::remove_pointer_t<decltype(buffer)>::value_type;
+		const auto fail = [](pending_t pending) { if (pending) { pending.fail(request_error::sandbox_not_running); } };
+		for (auto& pending : buffer->close(fail)) {
+			fail(std::move(pending));
+		}
+	};
+	close(&buffers->device_create_results);
+	close(&buffers->device_load_results);
+	close(&buffers->doubles);
+	close(&buffers->states);
+	close(&buffers->strings);
+}
+
 // Fail the requests which have been waiting for too long. (The sandbox is alive but it isn't answering.)
 static
 auto fail_expired(scuff::return_buffers* buffers, std::chrono::steady_clock::time_point now) -> void {
@@ -147,13 +168,20 @@ struct sandbox_service {
 		}
 		alive_.store(false, std::memory_order_release);
 	}
-	// A message for a process which has stopped is dropped. Nobody would ever take it. (Whoever is waiting for
-	// an answer to it gets told that the sandbox isn't running.)
+	// A message for a process which has stopped, or has been retired, is dropped. Nobody would ever take it. (Whoever
+	// is waiting for an answer to it gets told that the sandbox isn't running.)
 	auto enqueue(msg::in::msg msg) -> void {
-		if (!is_alive()) {
+		if (!is_alive() || retired_.load(std::memory_order_acquire)) {
 			return;
 		}
 		msg_sender_.enqueue(std::move(msg));
+	}
+	// The process is no longer wanted. It is asked to quit, and nothing more is sent to it after that. Every request
+	// which is waiting for it, or is made to it from now on, fails.
+	auto retire() -> void {
+		enqueue(msg::in::quit{});
+		retired_.store(true, std::memory_order_release);
+		close_pending(&return_buffers);
 	}
 	[[nodiscard]]
 	auto get_shmid() const -> std::string_view {
@@ -186,6 +214,7 @@ private:
 	std::mutex proc_mutex_;
 	bp::v1::child proc_;
 	std::atomic_bool alive_ = false;
+	std::atomic_bool retired_ = false;
 	msg::sender<msg::in::msg> msg_sender_;
 	msg::receiver<msg::out::msg> msg_receiver_;
 };
@@ -206,6 +235,13 @@ struct group_service {
 	// Events for devices whose sandbox isn't running audio. The audio thread can't send messages (that allocates)
 	// so it leaves them here for the poll thread to send. Only the audio thread adds to this, and only the poll thread takes from it.
 	moodycamel::ReaderWriterQueue<scuff::input_event> deferred_events{1024};
+	// Events for devices whose sandbox is running audio, but which the audio thread couldn't write yet (the sandbox was
+	// still busy with an earlier cycle, or the device's event buffer was full.) They're written at the next cycle which
+	// can take them, in order, and ahead of any newer events for the same devices. (If they were sent another way, newer
+	// events could get there first: a note-off before its note-on.) The capacity is reserved up front, so the audio
+	// thread never allocates. If it's full then new events are dropped. Audio thread only.
+	static constexpr size_t EVENT_BACKLOG_SIZE = 1024;
+	std::vector<scuff::input_event> event_backlog;
 	// Events which plugins output on their sandbox's main thread (they came in messages.) The audio thread gives them to
 	// the host. Only the poll thread adds to this, and only the audio thread takes from it. If nobody is taking them
 	// (the host isn't calling audio_process for the group) then once it's full, new ones are dropped.
@@ -241,7 +277,7 @@ struct device {
 	plugin_type type;
 	return_create_device_result creation_callback;
 	uint32_t latency = 0;
-	std::chrono::system_clock::duration autosave_interval = std::chrono::milliseconds{DEFAULT_AUTOSAVE_MS};
+	std::chrono::steady_clock::duration autosave_interval = std::chrono::milliseconds{DEFAULT_AUTOSAVE_MS};
 	return_bytes autosave_callback;
 	// Remembered so that they can be given to the device again if its sandbox is restarted.
 	immer::box<std::string> track_name;
@@ -337,7 +373,7 @@ struct plugfile {
 	id::plugfile id;
 	plugin_type type;
 	immer::box<std::string> error;
-	immer::box<std::string> path;
+	immer::box<std::filesystem::path> path;
 };
 
 struct model {
@@ -388,10 +424,26 @@ static std::unique_ptr<data> DATA_;
 // in the order they were added.
 struct effects {
 	auto add(std::function<void()> fn) -> void { list_.push_back(std::move(fn)); }
+	// Every effect is run, even if an earlier one throws. (The model has already been published by then, so the
+	// effects which go with it all have to happen, or the model and the world would disagree.) If any of them threw
+	// then the first exception is rethrown once they have all run.
 	auto run() -> void {
 		auto list = std::move(list_);
 		list_.clear();
-		for (auto& fn : list) { fn(); }
+		std::exception_ptr first_error;
+		for (auto& fn : list) {
+			try {
+				fn();
+			}
+			catch (...) {
+				if (!first_error) {
+					first_error = std::current_exception();
+				}
+			}
+		}
+		if (first_error) {
+			std::rethrow_exception(first_error);
+		}
 	}
 private:
 	std::vector<std::function<void()>> list_;
@@ -400,8 +452,10 @@ private:
 // Applies a pure function to the model: `fn(model&&, effects&) -> model`.
 //
 // fn works on a private copy of the model, so if it throws then the model is left exactly as it was
-// (strong exception safety) and none of the effects it queued are run. fn can be called while the model
-// is locked so it must not do anything which has side effects, it should queue them with effects::add.
+// (strong exception safety) and none of the effects it queued are run. Once the model has been published every effect
+// is run, and if one of them throws, the exception comes out of transact after the rest of them have run.
+// fn can be called while the model is locked so it must not do anything which has side effects, it should queue them
+// with effects::add.
 // The read-modify-write happens under the model's lock so no concurrent change can ever be lost.
 template <typename Fn>
 auto transact(Fn fn) -> void {

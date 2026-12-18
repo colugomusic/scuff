@@ -16,8 +16,8 @@ static auto scan_exe_path_ = fs::path{SCAN_EXE_PATH};
 
 namespace test {
 
-auto sbox_exe_path() -> std::string { return sbox_exe_path_.string(); }
-auto scan_exe_path() -> std::string { return scan_exe_path_.string(); }
+auto sbox_exe_path() -> std::filesystem::path { return sbox_exe_path_; }
+auto scan_exe_path() -> std::filesystem::path { return scan_exe_path_; }
 
 // The tests that rely on specific third-party plugins being installed on the machine are only run on request.
 auto external_plugins_enabled() -> bool { return std::getenv("SCUFF_TEST_EXTERNAL_PLUGINS") != nullptr; }
@@ -98,11 +98,11 @@ TEST_CASE("reload failed device" * doctest::skip(!test::external_plugins_enabled
 	scuff::create_device_result device;
 	const auto ext_id = scuff::ext::id::plugin{"studio.kx.distrho.MaGigaverb"};
 	REQUIRE_NOTHROW(group_id = scuff::create_group(nullptr));
-	REQUIRE_NOTHROW(sbox_id = scuff::create_sandbox(group_id, sbox_exe_path_.string()));
+	REQUIRE_NOTHROW(sbox_id = scuff::create_sandbox(group_id, sbox_exe_path_));
 	REQUIRE_NOTHROW(device = scuff::create_device(sbox_id, scuff::plugin_type::clap, ext_id));
 	REQUIRE(!device.has_value());
 	REQUIRE(!scuff::was_created_successfully(scuff::device_id(device)));
-	REQUIRE_NOTHROW(scuff::scan(scan_exe_path_.string(), {scuff::scan_flags::retry_failed_devices}));
+	REQUIRE_NOTHROW(scuff::scan(scan_exe_path_, {scuff::scan_flags::retry_failed_devices}));
 	bool scanning_done = false;
 	bool device_late_created = false;
 	auto ui = make_empty_ui_reporter();
@@ -131,8 +131,8 @@ TEST_CASE("synchronous device duplication" * doctest::skip(!test::external_plugi
 	scuff::create_device_result src_device, dst_device;
 	REQUIRE_NOTHROW(group1_id = scuff::create_group(nullptr));
 	REQUIRE_NOTHROW(group2_id = scuff::create_group(nullptr));
-	REQUIRE_NOTHROW(sbox1_id = scuff::create_sandbox(group1_id, sbox_exe_path_.string()));
-	REQUIRE_NOTHROW(sbox2_id = scuff::create_sandbox(group2_id, sbox_exe_path_.string()));
+	REQUIRE_NOTHROW(sbox1_id = scuff::create_sandbox(group1_id, sbox_exe_path_));
+	REQUIRE_NOTHROW(sbox2_id = scuff::create_sandbox(group2_id, sbox_exe_path_));
 	REQUIRE_NOTHROW(src_device = scuff::create_device(sbox1_id, scuff::plugin_type::clap, {"studio.kx.distrho.MaGigaverb"}));
 	REQUIRE(src_device.has_value());
 	REQUIRE(scuff::was_created_successfully(scuff::device_id(src_device)));
@@ -177,7 +177,7 @@ auto create_a_bunch_of_devices(scuff::id::sandbox sbox) -> std::vector<scuff::id
 
 TEST_CASE("studio.kx.distrho.MaGigaverb" * doctest::skip(!test::external_plugins_enabled())) {
 	const auto group  = scuff::managed_group{scuff::create_group(nullptr)};
-	const auto sbox   = scuff::managed_sandbox{scuff::create_sandbox(group.id(), sbox_exe_path_.string())};
+	const auto sbox   = scuff::managed_sandbox{scuff::create_sandbox(group.id(), sbox_exe_path_)};
 	const auto ext_id = scuff::ext::id::plugin{"studio.kx.distrho.MaGigaverb"};
 	const auto plugin = scuff::find({ext_id});
 	for (int i = 0; i < 10; i++) {
@@ -190,7 +190,7 @@ TEST_CASE("studio.kx.distrho.MaGigaverb" * doctest::skip(!test::external_plugins
 TEST_CASE("com.FabFilter.preset-discovery.Saturn.2" * doctest::skip(!test::external_plugins_enabled())) {
 	// This plugin has a lot of parameters
 	const auto group  = scuff::managed_group{scuff::create_group(nullptr)};
-	const auto sbox   = scuff::managed_sandbox{scuff::create_sandbox(group.id(), sbox_exe_path_.string())};
+	const auto sbox   = scuff::managed_sandbox{scuff::create_sandbox(group.id(), sbox_exe_path_)};
 	const auto ext_id = scuff::ext::id::plugin{"com.FabFilter.preset-discovery.Saturn.2"};
 	const auto plugin = scuff::find({ext_id});
 	const auto device = scuff::create_device(sbox.id(), scuff::plugin_type::clap, ext_id);
@@ -202,10 +202,10 @@ TEST_CASE("lifetimes (external plugins)" * doctest::skip(!test::external_plugins
 	scuff::id::group group1;
 	scuff::id::sandbox sbox1, sbox2;
 	CHECK_NOTHROW(group1 = scuff::create_group(nullptr));
-	CHECK_NOTHROW(sbox1  = scuff::create_sandbox(group1, sbox_exe_path_.string()));
+	CHECK_NOTHROW(sbox1  = scuff::create_sandbox(group1, sbox_exe_path_));
 	CHECK_NOTHROW(scuff::activate(group1, 44100.0));
 	CHECK_NOTHROW(scuff::erase(group1));
-	CHECK_NOTHROW(sbox2 = scuff::create_sandbox(group1, sbox_exe_path_.string()));
+	CHECK_NOTHROW(sbox2 = scuff::create_sandbox(group1, sbox_exe_path_));
 	CHECK_NOTHROW(device1 = scuff::create_device(sbox1, scuff::plugin_type::clap, {"studio.kx.distrho.MaGigaverb"}));
 	REQUIRE      (device1.has_value());
 	CHECK_NOTHROW(scuff::erase(sbox1));
@@ -217,7 +217,7 @@ TEST_CASE("lifetimes (external plugins)" * doctest::skip(!test::external_plugins
 	CHECK_NOTHROW(scuff::erase(sbox2));
 	CHECK_THROWS (scuff::erase(scuff::device_id(device3)));
 	CHECK_THROWS (device4 = scuff::create_device(sbox1, scuff::plugin_type::clap, {"studio.kx.distrho.MaGigaverb"}));
-	CHECK_THROWS (sbox1 = scuff::create_sandbox(group1, sbox_exe_path_.string()));
+	CHECK_THROWS (sbox1 = scuff::create_sandbox(group1, sbox_exe_path_));
 }
 
 TEST_CASE("single-sandbox rack connections (external plugins)" * doctest::skip(!test::external_plugins_enabled())) {
@@ -225,7 +225,7 @@ TEST_CASE("single-sandbox rack connections (external plugins)" * doctest::skip(!
 	scuff::id::group group1;
 	scuff::id::sandbox sbox1;
 	CHECK_NOTHROW(group1 = scuff::create_group(nullptr));
-	CHECK_NOTHROW(sbox1  = scuff::create_sandbox(group1, sbox_exe_path_.string()));
+	CHECK_NOTHROW(sbox1  = scuff::create_sandbox(group1, sbox_exe_path_));
 	CHECK_NOTHROW(scuff::activate(group1, 44100.0));
 	CHECK_NOTHROW(device1 = scuff::create_device(sbox1, scuff::plugin_type::clap, {"studio.kx.distrho.MaGigaverb"}));
 	CHECK_NOTHROW(device2 = scuff::create_device(sbox1, scuff::plugin_type::clap, {"studio.kx.distrho.MaGigaverb"}));
@@ -274,7 +274,7 @@ TEST_CASE("single-sandbox rack connections (external plugins)" * doctest::skip(!
 
 //TEST_CASE("stress test") {
 //	auto group = scuff::managed_group{scuff::create_group(nullptr)};
-//	const auto sbox    = scuff::managed_sandbox{scuff::create_sandbox(group.id(), sbox_exe_path_.string())};
+//	const auto sbox    = scuff::managed_sandbox{scuff::create_sandbox(group.id(), sbox_exe_path_)};
 //	scuff::activate(group.id(), 44100.0);
 //	SUBCASE ("erase the group") {
 //		group = {};

@@ -276,8 +276,34 @@ TEST_CASE("duplicate a device") {
 	const auto result = scuff::duplicate(src.id(), sbox2);
 	REQUIRE(result.has_value());
 	const auto dst = scuff::managed_device{scuff::device_id(result)};
-	// The copy has the same state. (The load which follows the creation has no callback of its own.)
-	REQUIRE(test::wait_until([&] { return std::abs(scuff::get_value(dst.id(), {0}) - 0.5) < 1e-9; }));
+	// The result only arrives once the state has been loaded, so the copy already has the same state.
+	CHECK(std::abs(scuff::get_value(dst.id(), {0}) - 0.5) < 1e-9);
+}
+
+TEST_CASE("a duplicate whose plugin rejects the state says so, and still exists") {
+	rig rig;
+	const auto sbox1 = rig.add_sandbox();
+	test::set_env("SCUFF_TEST_PLUGIN_REJECT_STATE", "1");
+	const auto sbox2 = rig.add_sandbox();
+	test::set_env("SCUFF_TEST_PLUGIN_REJECT_STATE", nullptr);
+	const auto src = scuff::managed_device{make_device(sbox1)};
+	SUBCASE("synchronous") {
+		const auto result = scuff::duplicate(src.id(), sbox2);
+		REQUIRE_FALSE(result.has_value());
+		CHECK(result.error().error == scuff::request_error::state_load_failed);
+		const auto dst = scuff::managed_device{result.error().id};
+		const auto devices = scuff::get_devices(sbox2);
+		CHECK(std::ranges::find(devices, dst.id()) != devices.end());
+	}
+	SUBCASE("asynchronous") {
+		std::optional<scuff::create_device_result> result;
+		const auto dst = scuff::managed_device{scuff::duplicate_async(src.id(), sbox2, [&](scuff::create_device_result r) { result = r; })};
+		auto ui = test::make_group_ui();
+		REQUIRE(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return result.has_value(); }));
+		REQUIRE_FALSE(result->has_value());
+		CHECK(result->error().error == scuff::request_error::state_load_failed);
+		CHECK(result->error().id == dst.id());
+	}
 }
 
 TEST_CASE("erasing a device removes it from its sandbox") {

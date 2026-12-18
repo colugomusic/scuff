@@ -426,6 +426,9 @@ auto to_scuff_(const clap_event_transport_t& e, const Conv& fns) -> scuff::event
 
 template <scuff_to_clap_conversion Conv> [[nodiscard]] static
 auto from_scuff(const scuff::event& e, const Conv& fns) -> event {
+	if (!scuff::has_valid_type(e)) {
+		throw std::runtime_error("scuff::events::clap::from_scuff: The event's type doesn't match what kind of event it is");
+	}
 	return fast_visit([&fns](const auto& e) -> event { return from_scuff_(e, fns); }, e);
 }
 

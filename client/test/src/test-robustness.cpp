@@ -12,6 +12,7 @@ static constexpr auto PARAM_STALL_MS  = scuff::idx::param{1};
 // The test plugin's read-only parameter whose value is the number of plugin instances alive in its process.
 static constexpr auto PARAM_INSTANCES = scuff::idx::param{7};
 static constexpr auto CRASH_ON_INIT   = "SCUFF_TEST_PLUGIN_CRASH_ON_INIT";
+static constexpr auto LINGERING_CHILD = "SCUFF_TEST_PLUGIN_LINGERING_CHILD";
 
 using test::rig;
 using test::make_device;
@@ -160,6 +161,19 @@ TEST_CASE("a plugin file which crashes the scanner is reported as broken") {
 	const auto working_again = scuff::get_working_plugins();
 	CHECK(std::ranges::find(working_again, plugin) != working_again.end());
 }
+
+#if !defined(_WIN32)
+TEST_CASE("a scan finishes even if a plugin leaves something behind which keeps the scanner's output open") {
+	test::ensure_scanned();
+	set_env(LINGERING_CHILD, "1");
+	const auto start = test::clock::now();
+	scan_and_wait();
+	set_env(LINGERING_CHILD, nullptr);
+	// The lingering process keeps the pipes open for 20 seconds.
+	CHECK(test::clock::now() - start < std::chrono::seconds(15));
+	CHECK(bool(scuff::find(scuff::ext::id::plugin{test::GAIN_PLUGIN})));
+}
+#endif
 
 TEST_CASE("a state which is too big to send is refused straight away") {
 	rig rig;

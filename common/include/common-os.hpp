@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <utility>
 #include <filesystem>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -97,5 +98,10 @@ auto kill_processes_named(std::string_view name) -> void;
 auto restore_stream(FILE* stream, int old) -> void;
 // Returns false if the priority couldn't be raised (e.g. the process isn't allowed realtime scheduling.)
 [[nodiscard]] auto set_realtime_priority(scuff::jthread* thread) -> bool;
+#if defined(_WIN32)
+// The process's command line arguments, as UTF-8. (The narrow ones which Windows gives a program are in the ANSI code
+// page, which can't represent every path.)
+[[nodiscard]] auto get_utf8_command_line() -> std::vector<std::string>;
+#endif
 
 } // scuff::os

@@ -11,9 +11,11 @@
 #include "common-signaling.hpp"
 #include "jthread.hpp"
 #include "common-slot-buffer.hpp"
+#include "common-util.hpp"
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <tuple>
 #if !defined(_WIN32)
@@ -83,11 +85,25 @@ TEST_CASE("slot_buffer: take_all lets go of everything") {
 	CHECK(count == 0);
 }
 
-TEST_CASE("serialization: device_create keeps its callback") {
+TEST_CASE("slot_buffer: once closed, everything pending and everything put in later is handed back") {
+	slot_buffer<std::function<void(int)>> buffer;
+	std::vector<int> calls;
+	const auto a = buffer.put([&calls](int v) { calls.push_back(v); });
+	auto pending = buffer.close([](std::function<void(int)> fn) { fn(2); });
+	REQUIRE(pending.size() == 1);
+	pending[0](1);
+	CHECK_FALSE(call(buffer, a, 0));
+	// A value which is put in after the buffer was closed (e.g. by a thread which hadn't heard yet) isn't left there.
+	CHECK(buffer.put([&calls](int v) { calls.push_back(v); }) == slot_buffer<std::function<void(int)>>::NO_SLOT);
+	CHECK(buffer.size() == 0);
+	CHECK(calls == std::vector<int>{1, 2});
+}
+
+TEST_CASE("serialization: device_create keeps its callback and its path") {
 	scuff::msg::in::device_create in;
 	in.dev_id        = 7;
 	in.type          = scuff::plugin_type::clap;
-	in.plugfile_path = "/some/path.clap";
+	in.plugfile_path = std::filesystem::path{u8"/some/K\u00f6nig/\u97f3.clap"};
 	in.plugin_id     = "some.plugin";
 	in.callback      = 12;
 	const auto bytes = serialize(scuff::msg::in::msg{in});
@@ -95,7 +111,7 @@ TEST_CASE("serialization: device_create keeps its callback") {
 	deserialize(bytes, &out);
 	const auto& result = std::get<scuff::msg::in::device_create>(out);
 	CHECK(result.dev_id == 7);
-	CHECK(result.plugfile_path == "/some/path.clap");
+	CHECK(result.plugfile_path == in.plugfile_path);
 	CHECK(result.plugin_id == "some.plugin");
 	CHECK(result.callback == 12);
 }
@@ -108,7 +124,7 @@ TEST_CASE("message queue: messages bigger than the ring arrive intact") {
 	std::vector<std::byte> state(3 * size_t(scuff::MSG_BUFFER_SIZE) + 123);
 	for (size_t i = 0; i < state.size(); i++) { state[i] = std::byte(i * 31 + 7); }
 	sender.enqueue(scuff::msg::in::device_load{5, state, 9});
-	sender.enqueue(scuff::msg::in::heartbeat{});
+	sender.enqueue(scuff::msg::in::panic{});
 	std::vector<scuff::msg::in::msg> received;
 	const auto send    = [](const std::byte* bytes, size_t count) { return ring.write(bytes, count); };
 	const auto receive = [](std::byte* bytes, size_t count) { return ring.read(bytes, count); };
@@ -121,7 +137,7 @@ TEST_CASE("message queue: messages bigger than the ring arrive intact") {
 	CHECK(load.dev_id == 5);
 	CHECK(load.callback == 9);
 	CHECK(load.state == state);
-	CHECK(std::holds_alternative<scuff::msg::in::heartbeat>(received[1]));
+	CHECK(std::holds_alternative<scuff::msg::in::panic>(received[1]));
 }
 
 TEST_CASE("message queue: a corrupt size is an error, not a huge allocation") {
@@ -149,6 +165,82 @@ TEST_CASE("message ring: wraps around") {
 	std::vector<std::byte> big(scuff::MSG_BUFFER_SIZE + 10);
 	CHECK(ring.write(big.data(), big.size()) == size_t(scuff::MSG_BUFFER_SIZE));
 	CHECK(ring.write(big.data(), 1) == 0);
+}
+
+namespace {
+// The positions of a ring, as the other process could write them. (They are the first two members.)
+static_assert(std::is_standard_layout_v<scuff::shm::msg_buffer>);
+auto ring_positions(scuff::shm::msg_buffer* ring) -> std::atomic<uint64_t>* {
+	return reinterpret_cast<std::atomic<uint64_t>*>(ring);
+}
+} // namespace
+
+TEST_CASE("message ring: positions which can't be right are an error, not a copy past the end of the ring") {
+	static scuff::shm::msg_buffer ring;
+	std::vector<std::byte> big(4 * size_t(scuff::MSG_BUFFER_SIZE));
+	SUBCASE("the reader is ahead of the writer") {
+		ring_positions(&ring)[0].store(3 << 20);
+		ring_positions(&ring)[1].store(0);
+		CHECK_THROWS_AS(std::ignore = ring.write(big.data(), big.size()), scuff::shm::corrupt_msg_buffer);
+		CHECK_THROWS_AS(std::ignore = ring.read(big.data(), big.size()), scuff::shm::corrupt_msg_buffer);
+	}
+	SUBCASE("the writer is more than a ring ahead of the reader") {
+		ring_positions(&ring)[0].store(0);
+		ring_positions(&ring)[1].store(uint64_t(scuff::MSG_BUFFER_SIZE) + 1);
+		CHECK_THROWS_AS(std::ignore = ring.read(big.data(), big.size()), scuff::shm::corrupt_msg_buffer);
+		CHECK_THROWS_AS(std::ignore = ring.write(big.data(), big.size()), scuff::shm::corrupt_msg_buffer);
+	}
+	SUBCASE("a full ring near the point where the positions wrap is fine") {
+		const auto pos = std::numeric_limits<uint64_t>::max() - 100;
+		ring_positions(&ring)[0].store(pos);
+		ring_positions(&ring)[1].store(pos);
+		CHECK(ring.write(big.data(), big.size()) == size_t(scuff::MSG_BUFFER_SIZE));
+		CHECK(ring.read(big.data(), big.size()) == size_t(scuff::MSG_BUFFER_SIZE));
+	}
+}
+
+TEST_CASE("message queue: a big message is not allocated before its bytes arrive") {
+	// The size says the biggest message there can be, but only a few bytes of it ever turn up.
+	static scuff::shm::msg_buffer ring;
+	const uint64_t size = scuff::MAX_MSG_SIZE;
+	REQUIRE(ring.write(reinterpret_cast<const std::byte*>(&size), sizeof(size)) == sizeof(size));
+	std::vector<std::byte> some(100);
+	REQUIRE(ring.write(some.data(), some.size()) == some.size());
+	scuff::msg::receiver<scuff::msg::in::msg> receiver;
+	size_t biggest_request = 0;
+	const auto receive = [&biggest_request](std::byte* bytes, size_t count) {
+		biggest_request = std::max(biggest_request, count);
+		return ring.read(bytes, count);
+	};
+	CHECK(receiver.receive(receive).empty());
+	CHECK(biggest_request <= size_t(scuff::MSG_BUFFER_SIZE));
+}
+
+TEST_CASE("device shared memory: the client only uses the config it expects") {
+	const auto id     = std::format("scuff-test-dev-{}", scuff::os::get_process_id());
+	const auto config = scuff::audio_config{64, 2};
+	auto sbox_side    = scuff::shm::create_device(id, true, config);
+	SUBCASE("a segment which is too small for the client's config is refused") {
+		CHECK_THROWS(std::ignore = scuff::shm::open_device(id, false, scuff::audio_config{128, 2}));
+	}
+	SUBCASE("a segment with some other config is refused, even if it is big enough") {
+		CHECK_THROWS(std::ignore = scuff::shm::open_device(id, false, scuff::audio_config{32, 2}));
+	}
+	SUBCASE("a config which the sandbox changes afterwards makes no difference to the client") {
+		const auto client_side = scuff::shm::open_device(id, false, config);
+		const auto before_in   = scuff::shm::audio_in(client_side)[1];
+		const auto before_out  = scuff::shm::audio_out(client_side)[1];
+		sbox_side.data->config = scuff::audio_config{scuff::MAX_VECTOR_SIZE, 8};
+		CHECK(scuff::shm::get_config(client_side) == config);
+		CHECK(scuff::shm::audio_in(client_side)[1].data() == before_in.data());
+		CHECK(scuff::shm::audio_out(client_side)[1].data() == before_out.data());
+		CHECK(scuff::shm::audio_out(client_side)[1].size() == scuff::floats_per_buffer(config));
+	}
+	SUBCASE("the audio buffers are shared") {
+		const auto client_side = scuff::shm::open_device(id, false, config);
+		scuff::shm::audio_out(sbox_side)[3][5] = 0.5f;
+		CHECK(scuff::shm::audio_out(client_side)[3][5] == 0.5f);
+	}
 }
 
 TEST_CASE("events: a wait with a timeout times out") {
@@ -556,4 +648,36 @@ TEST_CASE("parent process: this process's parent is alive") {
 	CHECK(process.is_parent);
 #endif
 	CHECK(scuff::os::is_alive(process));
+}
+
+TEST_CASE("events: an event whose header type doesn't match what kind of event it is isn't used") {
+	const auto fns = scuff::events::clap::scuff_to_clap_conversion_fns{
+		[](scuff::idx::param) -> void* { return nullptr; },
+		[](scuff::idx::param) -> clap_id { return 0; }};
+	scuff::events::midi midi{};
+	midi.header.event_type = scuff::events::type::midi_sysex;
+	CHECK_FALSE(scuff::is_valid(scuff::event{midi}));
+	CHECK_THROWS(std::ignore = scuff::events::clap::from_scuff(scuff::event{midi}, fns));
+	midi.header.event_type = scuff::events::type::midi;
+	CHECK(scuff::is_valid(scuff::event{midi}));
+	CHECK(scuff::events::clap::to_header(scuff::events::clap::from_scuff(scuff::event{midi}, fns)).type == CLAP_EVENT_MIDI);
+	scuff::events::param_gesture gesture{};
+	gesture.header.event_type = scuff::events::type::param_gesture_end;
+	CHECK(scuff::is_valid(scuff::event{gesture}));
+	gesture.header.event_type = scuff::events::type::param_value;
+	CHECK_FALSE(scuff::is_valid(scuff::event{gesture}));
+	// And it's dropped on the way through the shared memory.
+	scuff::shm_event_buffer buffer{};
+	midi.header.event_type = scuff::events::type::midi_sysex;
+	REQUIRE(buffer.push_back(scuff::event{midi}));
+	CHECK_FALSE(buffer.get(0).has_value());
+}
+
+TEST_CASE("paths: paths go between processes as UTF-8") {
+	const auto utf8 = std::string{"/plug-ins/K\xc3\xb6nig/\xe9\x9f\xb3.clap"};
+	const auto path = scuff::util::path_from_utf8(utf8);
+	CHECK(path.u8string() == std::u8string{u8"/plug-ins/K\u00f6nig/\u97f3.clap"});
+	CHECK(scuff::util::path_to_utf8(path) == utf8);
+	CHECK(scuff::util::has_extension_case_insensitive(path, ".CLAP"));
+	CHECK(scuff::util::has_extension_case_insensitive(scuff::util::path_from_utf8("\xe9\x9f\xb3.Clap"), ".clap"));
 }

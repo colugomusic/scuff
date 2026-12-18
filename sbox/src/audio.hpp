@@ -28,11 +28,25 @@ auto copy_data_from_connected_outputs(ez::audio_t, const sbox::app& app, const s
 }
 
 static
+// The events which arrived by message were sent before the ones which the client wrote to the shared memory for this
+// cycle, so they go first. They're late, so they happen at the start of the cycle. (The events are sorted by time
+// before the plugin sees them, and the sort keeps events with the same time in order.)
 auto transfer_input_events_from_main(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void {
-	scuff::event event;
+	auto& from_main = dev.service->input_events_from_main;
+	if (!from_main.peek()) {
+		return;
+	}
 	auto& events_in = dev.service->shm.data->events_in;
-	while (!events_in.full() && dev.service->input_events_from_main.try_dequeue(event)) {
+	bc::static_vector<scuff::event, EVENT_PORT_SIZE> direct;
+	events_in.read_into(&direct);
+	events_in.clear();
+	scuff::event event;
+	while (events_in.size() + direct.size() < events_in.max_size() && from_main.try_dequeue(event)) {
+		std::visit([](auto& e) { e.header.time = 0; }, event);
 		std::ignore = events_in.push_back(event);
+	}
+	for (const auto& e : direct) {
+		std::ignore = events_in.push_back(e);
 	}
 }
 

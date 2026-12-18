@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <scuff/client.hpp>
 #include <scuff/device-state.hpp>
@@ -16,8 +17,8 @@
 
 namespace test {
 
-auto sbox_exe_path() -> std::string;
-auto scan_exe_path() -> std::string;
+auto sbox_exe_path() -> std::filesystem::path;
+auto scan_exe_path() -> std::filesystem::path;
 auto external_plugins_enabled() -> bool;
 
 static constexpr auto GAIN_PLUGIN  = "scuff.test.gain";

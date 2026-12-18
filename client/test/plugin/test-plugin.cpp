@@ -34,7 +34,12 @@
 // returns (the plugin scribbles over them straight afterwards) which CLAP allows, so the host has to copy them.
 //
 // If the environment variable SCUFF_TEST_PLUGIN_CRASH_ON_INIT is set, the plugin's entry crashes when it is
-// initialized. (This is how the tests make the scanner crash.)
+// initialized. (This is how the tests make the scanner crash.) If SCUFF_TEST_PLUGIN_LINGERING_CHILD is set, the entry
+// starts a child process (POSIX only) which inherits the process's stdout and stderr, and keeps them open for a while
+// after the process which loaded the plugin has gone. (Like a plugin which starts a helper process.)
+// If SCUFF_TEST_PLUGIN_REJECT_STATE is set, every state load fails.
+// If SCUFF_TEST_PLUGIN_TALK_DURING_INIT is set, the plugin logs "init" (info) and asks for a main thread callback during
+// init, before the host has finished making the device. The first callback logs "callback after init" (info.)
 //
 // The state is a small header, the parameter values, and then an arbitrary blob that the host can use
 // to make the state as large as it likes. Any state which doesn't start with the header is just kept as the blob.
@@ -42,6 +47,10 @@
 // is loaded, and the rest of it is logged with that severity.
 
 #include <algorithm>
+#include <utility>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 #include <atomic>
 #include <iterator>
 #include <chrono>
@@ -113,6 +122,7 @@ struct test_plugin {
 	std::atomic_bool active     = false;
 	std::atomic_bool processing = false;
 	std::atomic_int violations  = 0;
+	bool requested_callback_during_init = false;
 };
 
 auto self(const clap_plugin_t* p) -> test_plugin* { return static_cast<test_plugin*>(p->plugin_data); }
@@ -313,6 +323,9 @@ auto state_save(const clap_plugin_t* p, const clap_ostream_t* stream) -> bool {
 }
 auto state_load(const clap_plugin_t* p, const clap_istream_t* stream) -> bool {
 	const auto t = self(p);
+	if (std::getenv("SCUFF_TEST_PLUGIN_REJECT_STATE")) {
+		return false;
+	}
 	std::vector<std::byte> bytes;
 	std::byte chunk[65536];
 	for (;;) {
@@ -405,6 +418,11 @@ auto init(const clap_plugin_t* p) -> bool {
 	t->host_audio_ports = static_cast<const clap_host_audio_ports_t*>(t->host->get_extension(t->host, CLAP_EXT_AUDIO_PORTS));
 	t->host_params      = static_cast<const clap_host_params_t*>(t->host->get_extension(t->host, CLAP_EXT_PARAMS));
 	fetch_track_info(t);
+	if (std::getenv("SCUFF_TEST_PLUGIN_TALK_DURING_INIT")) {
+		log(t, CLAP_LOG_INFO, "init");
+		t->requested_callback_during_init = true;
+		t->host->request_callback(t->host);
+	}
 	return true;
 }
 auto destroy(const clap_plugin_t* p) -> void {
@@ -481,6 +499,9 @@ auto get_extension(const clap_plugin_t*, const char* id) -> const void* {
 auto on_main_thread_callback(const clap_plugin_t* p) -> void {
 	const auto t = self(p);
 	if (!on_main_thread(t)) { violation(t); }
+	if (std::exchange(t->requested_callback_during_init, false)) {
+		log(t, CLAP_LOG_INFO, "callback after init");
+	}
 	if (const auto n = t->rude_ports.exchange(-1); n >= 0) {
 		// Breaking the rules: the plugin may still be active.
 		apply_ports(t, uint32_t(n));
@@ -512,6 +533,14 @@ auto entry_init(const char*) -> bool {
 	if (std::getenv("SCUFF_TEST_PLUGIN_CRASH_ON_INIT")) {
 		std::abort();
 	}
+#if !defined(_WIN32)
+	if (std::getenv("SCUFF_TEST_PLUGIN_LINGERING_CHILD")) {
+		if (fork() == 0) {
+			sleep(20);
+			_exit(0);
+		}
+	}
+#endif
 	return ++entry_inits == 1;
 }
 auto entry_deinit() -> void { --entry_inits; }

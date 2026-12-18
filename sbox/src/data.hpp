@@ -49,7 +49,10 @@ struct device_service {
 	shm::device shm;
 	std::optional<window_size_f> scheduled_window_resize;
 	// Events which arrived by message, for the audio thread. While the audio thread is running, only it takes from this.
-	rwq<scuff::event> input_events_from_main = rwq<scuff::event>(EVENT_PORT_SIZE);
+	// It never grows: if nothing is taking them (the sandbox is active but the client isn't running cycles) then once
+	// it's full, new ones are dropped, rather than piling up to be delivered long after the fact.
+	static constexpr size_t INPUT_EVENTS_FROM_MAIN_SIZE = 1024;
+	rwq<scuff::event> input_events_from_main = rwq<scuff::event>(INPUT_EVENTS_FROM_MAIN_SIZE);
 	// Events for a device which isn't active, which the audio thread took from the shared memory. The main thread
 	// gives them to the plugin (an inactive plugin's parameters are flushed on the main thread.)
 	rwq<scuff::event> input_events_for_main = rwq<scuff::event>(EVENT_PORT_SIZE);

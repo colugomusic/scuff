@@ -158,7 +158,9 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::event& ms
 	const auto dev_id  = id::device{msg.dev_id};
 	const auto devices = app->model.read(ez::main).devices;
 	const auto dev     = devices.at(dev_id);
-	dev.service->input_events_from_main.enqueue(msg.event);
+	if (!dev.service->input_events_from_main.try_enqueue(msg.event)) {
+		fu::debug_log("WARNING: Dropping an event from the client because the device's queue is full.");
+	}
 }
 
 static
@@ -204,12 +206,6 @@ static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::deactivate& msg) -> void {
 	fu::debug_log("INFO: msg::in::deactivate");
 	op::deactivate(ez::main, app);
-}
-
-static
-auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::heartbeat& msg) -> void {
-	//app->logger->debug("msg::in::heartbeat:");
-	app->last_heartbeat = std::chrono::steady_clock::now();
 }
 
 static
@@ -293,6 +289,11 @@ auto send_queued_msgs_to_client(ez::main_t, sbox::app* app) -> void {
 	try {
 		app->client_msg_sender.send(send);
 	}
+	catch (const shm::corrupt_msg_buffer& err) {
+		// Nothing more can be sent.
+		fu::log(std::format("ERROR: {}", err.what()), std::source_location::current());
+		app->schedule_terminate = true;
+	}
 	catch (const std::exception& err) {
 		fu::log(std::format("ERROR: {}", err.what()), std::source_location::current());
 	}
@@ -317,9 +318,10 @@ auto process_client_messages(ez::main_t, sbox::app* app) -> void {
 		}
 	}
 	catch (const std::exception& err) {
-		// The stream of messages from the client is broken (a message size which makes no sense.)
-		// We have no idea what the client wants.
+		// The stream of messages from the client is broken (a message size which makes no sense, or a corrupt ring.)
+		// We have no idea what the client wants, and there's no way to find the start of the next message again.
 		report_bad_client_message(ez::main, app, err.what());
+		app->schedule_terminate = true;
 	}
 	// Messages which arrived but didn't make sense were dropped. The ones around them were handled.
 	for (const auto& error : app->client_msg_receiver.take_errors()) {

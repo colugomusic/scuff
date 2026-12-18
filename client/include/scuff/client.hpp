@@ -10,6 +10,7 @@
 #include "common-types.hpp"
 #include <chrono>
 #include <expected>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <stdexcept>
@@ -56,7 +57,8 @@ namespace scuff {
 // has succeeded. Things which have to be done first (creating the shared memory of a sandbox, launching the
 // process) are done before the transaction starts, and are undone if it fails.
 // The exceptions: a blocking call which times out has still asked the sandbox to do its work, and the sandbox
-// may still do it.
+// may still do it. And if one of the held-back effects fails (which shouldn't happen, short of running out of
+// memory) the change has already been made: the rest of the effects still happen, and then the error is thrown.
 
 // WHICH EXCEPTION TYPES ARE THROWN?
 // ---------------------------------
@@ -87,6 +89,9 @@ enum class request_error {
 	plugin_not_found,
 	// The sandbox is running but it didn't answer in time (e.g. a plugin is stuck.)
 	timed_out,
+	// A duplicate was created, but the plugin rejected the state of the device it was duplicated from, so it has its
+	// default state. (See duplicate.)
+	state_load_failed,
 };
 
 [[nodiscard]] inline
@@ -96,6 +101,7 @@ auto to_string(request_error error) -> std::string_view {
 		case request_error::failed:              return "The sandbox could not do it.";
 		case request_error::plugin_not_found:    return "The plugin has not been found.";
 		case request_error::timed_out:           return "The sandbox did not answer in time.";
+		case request_error::state_load_failed:   return "The plugin could not load the state.";
 		default:                                 return "Unknown error.";
 	}
 }
@@ -331,7 +337,7 @@ auto create_group(void* parent_window_handle, const audio_config& config) -> id:
 // - Every sandbox has to belong to a group.
 // - Data can travel between sandboxes in the same group.
 [[nodiscard]]
-auto create_sandbox(id::group group, std::string_view sbox_exe_path) -> id::sandbox;
+auto create_sandbox(id::group group, const std::filesystem::path& sbox_exe_path) -> id::sandbox;
 
 // Remove the given connection between two devices. Does nothing if they aren't connected.
 auto disconnect(id::device dev_out, size_t port_out, id::device dev_in, size_t port_in) -> void;
@@ -344,12 +350,16 @@ auto disconnect(id::device dev_out, size_t port_out, id::device dev_in, size_t p
 //   device still exists, in an unloaded state, like one made by create_device for a plugin which isn't known yet.
 // - Like create_device, a duplication which takes too long is request_error::timed_out, and the new device's ID is in
 //   the error.
+// - The result only arrives once the state of the original has been loaded into the duplicate. If the plugin rejects
+//   it, the result is request_error::state_load_failed. The duplicate still exists (its ID is in the error), with the
+//   plugin's default state.
 [[nodiscard]]
 auto duplicate(id::device dev, id::sandbox sbox) -> create_device_result;
 
 // Duplicate a device asynchronously.
 // - When the operation is complete, the callback will be called on the next call to ui_update(group).
 // - Before the operation is complete, the returned device ID will be valid, but the device will be in an unloaded state.
+// - The result is the same as duplicate's, request_error::state_load_failed included.
 [[nodiscard]]
 auto duplicate_async(id::device dev, id::sandbox sbox, return_create_device_result fn) -> id::device;
 
@@ -431,7 +441,7 @@ auto get_name(id::plugin plugin) -> std::string;
 
 // Return the file path of the plugin file.
 [[nodiscard]]
-auto get_path(id::plugfile plugfile) -> std::string;
+auto get_path(id::plugfile plugfile) -> std::filesystem::path;
 
 // Return the plugin file for the given plugin.
 [[nodiscard]]
@@ -558,7 +568,7 @@ auto panic() -> void;
 auto push_event(id::device dev, const scuff::event& event) -> void;
 
 // Restart the sandbox.
-auto restart(id::sandbox sbox, std::string_view sbox_exe_path) -> void;
+auto restart(id::sandbox sbox, const std::filesystem::path& sbox_exe_path) -> void;
 
 // Save the device state.
 [[nodiscard]]
@@ -578,7 +588,7 @@ auto save_async_direct(id::device dev, return_state fn) -> void;
 
 // Scan the system for plugins. If the scanner process is already
 // running, it is restarted.
-auto scan(std::string_view scan_exe_path, scan_flags flags) -> void;
+auto scan(const std::filesystem::path& scan_exe_path, scan_flags flags) -> void;
 
 // Set a function to call each time the device is autosaved.
 // The function is called on the next call to ui_update(group).

@@ -2,6 +2,7 @@
 
 #include "common-os-child-proc.hpp"
 #include "common-plugin-type.hpp"
+#include "common-util.hpp"
 #include "data.hpp"
 #include "ui.hpp"
 #include <boost/process/v1/async_pipe.hpp>
@@ -30,13 +31,16 @@ namespace scan_ {
 // So a scan of one file is limited in how long it can take, and only a few of them are done at once.
 static constexpr auto MAX_CONCURRENT_SCANS  = 4;
 static constexpr auto SCAN_TIMEOUT          = std::chrono::seconds{60};
+// How long the pipes of a scanner which has exited are given to reach the end. Something the plugin started (a helper
+// process) can inherit them and keep them open for ever, and the scan would never finish.
+static constexpr auto PIPE_GRACE_PERIOD     = std::chrono::seconds{2};
 
 // One run of the scanner executable, either listing the plugin files or scanning one of them. Everything it uses
 // (its pipes most of all) is let go as soon as it has finished, so a scan of many files doesn't run out of them.
 struct scan_proc {
 	explicit scan_proc(basio::io_context& context) : out_pipe{context}, err_pipe{context} {}
 	std::vector<std::string> args;
-	std::string path; // The plugin file which is being scanned. Empty if this is the listing.
+	std::filesystem::path path; // The plugin file which is being scanned. Empty if this is the listing.
 	std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
 	basio::streambuf out_buffer;
 	basio::streambuf err_buffer;
@@ -45,18 +49,32 @@ struct scan_proc {
 	bp::v1::child proc;
 	int open_pipes = 2;     // The pipes which haven't reached the end yet. (Each has a read waiting on it until then.)
 	bool timed_out = false;
+	std::optional<std::chrono::steady_clock::time_point> exited_at; // When the poll first saw that the process had exited.
+	bool pipes_closed = false;
 };
+
+// Stops reading the pipes. The reads which are waiting on them finish (with operation_aborted), so open_pipes reaches 0.
+static
+auto close_pipes(scan_proc* proc) -> void {
+	if (proc->pipes_closed) {
+		return;
+	}
+	proc->pipes_closed = true;
+	bsys::error_code ec;
+	proc->out_pipe.close(ec);
+	proc->err_pipe.close(ec);
+}
 
 struct scanner {
 	basio::io_context context;
-	std::string exe_path;
+	std::filesystem::path exe_path;
 	std::list<std::unique_ptr<scan_proc>> procs;
 	scan_flags flags;
-	std::deque<std::string> pending_files;   // Plugin files we know about and haven't scanned yet.
+	std::deque<std::filesystem::path> pending_files; // Plugin files we know about and haven't scanned yet.
 	scan_proc* listing   = nullptr;          // The process which is listing the plugin files (while it's running.)
 	bool listing_started = false;
 	bool listing_ok      = false;            // The listing ran to the end, so every plugin file there is was reported.
-	std::set<std::string> seen_plugfiles;    // The plugin files which were reported in this scan.
+	std::set<std::filesystem::path> seen_plugfiles;  // The plugin files which were reported in this scan.
 	std::set<id::plugin> seen_plugins;       // The plugins which were reported in this scan.
 	// Plugins which were skipped because a newer version of them (by ID) was already known, keyed by the ID of the one
 	// which was known. If that one turns out to have gone (it isn't reported by this scan), the best of these replaces it.
@@ -71,7 +89,7 @@ static auto stdout_respond(scan_::scanner* scanner, const nlohmann::json& j) -> 
 
 // Throws if the process couldn't be started.
 static
-auto start_scanner_process(scan_::scanner* scanner, std::vector<std::string> args, std::string path) -> scan_proc* {
+auto start_scanner_process(scan_::scanner* scanner, std::vector<std::string> args, std::filesystem::path path) -> scan_proc* {
 	auto proc  = std::make_unique<scan_proc>(scanner->context);
 	proc->args = std::move(args);
 	proc->path = std::move(path);
@@ -89,17 +107,24 @@ auto make_exe_args_for_plugin_listing() -> std::vector<std::string> {
 }
 
 [[nodiscard]] static
-auto make_exe_args_for_scanning_plugin(const std::string& path) -> std::vector<std::string> {
+auto make_exe_args_for_scanning_plugin(const std::filesystem::path& path) -> std::vector<std::string> {
 	std::vector<std::string> args;
 	args.push_back("--file");
-	args.push_back(path);
+	// Command line arguments are UTF-8 (see os::start_child_process.)
+	args.push_back(util::path_to_utf8(path));
 	return args;
+}
+
+// Paths come from the scanner as UTF-8.
+[[nodiscard]] static
+auto json_path(const nlohmann::json& j) -> std::filesystem::path {
+	return util::path_from_utf8(j.at("path").get<std::string>());
 }
 
 static
 auto read_broken_plugfile(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 	const std::string plugfile_type = j.at("plugfile-type");
-	const std::string path          = j.at("path");
+	const auto path                 = json_path(j);
 	const std::string error         = j.at("error");
 	scuff::plugfile pf;
 	pf.path  = path;
@@ -120,9 +145,9 @@ auto read_broken_plugfile(scan_::scanner* scanner, const nlohmann::json& j) -> v
 }
 
 [[nodiscard]] static
-auto find_plugfile_from_path(const model& m, std::string_view path) -> id::plugfile {
+auto find_plugfile_from_path(const model& m, const std::filesystem::path& path) -> id::plugfile {
 	for (const auto& pf : m.plugfiles) {
-		if (pf.path == path) {
+		if (*pf.path == path) {
 			return pf.id;
 		}
 	}
@@ -132,7 +157,7 @@ auto find_plugfile_from_path(const model& m, std::string_view path) -> id::plugf
 static
 auto read_broken_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 	const std::string plugfile_type = j.at("plugfile-type");
-	const std::string path          = j.at("path");
+	const auto path                 = json_path(j);
 	const std::string error         = j.at("error");
 	const auto type = scuff::plugin_type_from_string(plugfile_type);
 	if (type == scuff::plugin_type::clap) {
@@ -141,7 +166,7 @@ auto read_broken_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> voi
 		const std::string url     = j.at("url");
 		const std::string vendor  = j.at("vendor");
 		const std::string version = j.at("version");
-		const std::string path    = j.at("path");
+		const auto path           = json_path(j);
 		scuff::plugin plugin;
 		plugin.id       = id::plugin{id_gen_++};
 		plugin.ext_id   = ext::id::plugin{id};
@@ -165,20 +190,20 @@ auto read_broken_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> voi
 }
 
 static
-auto mark_plugfile_broken(const std::string& path, const std::string& error) -> void {
+auto mark_plugfile_broken(const std::filesystem::path& path, const std::string& error) -> void {
 	transact([&path, &error](model&& m, effects&) {
 		const auto id = find_plugfile_from_path(m, path);
 		m.plugfiles = m.plugfiles.update_if_exists(id, [&error](plugfile pf) { pf.error = error; return pf; });
 		return m;
 	});
-	ui::scan_error(ez::nort, std::format("Scanning '{}': {}", path, error));
+	ui::scan_error(ez::nort, std::format("Scanning '{}': {}", util::path_to_utf8(path), error));
 	if (const auto id = find_plugfile_from_path(DATA_->model.read(ez::nort), path)) {
 		ui::on_plugfile_broken(ez::nort, id);
 	}
 }
 
 static
-auto start_scanning_plugfile(scan_::scanner* scanner, const std::string& path) -> void {
+auto start_scanning_plugfile(scan_::scanner* scanner, const std::filesystem::path& path) -> void {
 	try {
 		const auto proc = start_scanner_process(scanner, make_exe_args_for_scanning_plugin(path), path);
 		proc->deadline  = std::chrono::steady_clock::now() + SCAN_TIMEOUT;
@@ -190,7 +215,7 @@ auto start_scanning_plugfile(scan_::scanner* scanner, const std::string& path) -
 }
 
 [[nodiscard]] static
-auto has_error(std::string_view path) -> bool {
+auto has_error(const std::filesystem::path& path) -> bool {
 	const auto m  = DATA_->model.read(ez::nort);
 	const auto id = find_plugfile_from_path(m, path);
 	const auto pf = m.plugfiles.find(id);
@@ -232,9 +257,16 @@ auto update_scans(scan_::scanner* scanner) -> void {
 			proc.timed_out = true;
 			proc.proc.terminate();
 			// Something the plugin started could still have the pipes open, so we don't wait for them to finish.
-			bsys::error_code ec;
-			proc.out_pipe.close(ec);
-			proc.err_pipe.close(ec);
+			close_pipes(&proc);
+		}
+		if (!running && proc.open_pipes > 0) {
+			if (!proc.exited_at) {
+				proc.exited_at = now;
+			}
+			else if (now > *proc.exited_at + PIPE_GRACE_PERIOD) {
+				// The scanner has gone, but something it started still has its pipes open.
+				close_pipes(&proc);
+			}
 		}
 		if (!running && proc.open_pipes == 0) {
 			on_finished(scanner, &proc);
@@ -315,7 +347,7 @@ auto mark_missing_as_broken(scan_::scanner* scanner) -> void {
 static
 auto read_plugfile(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 	const std::string plugfile_type = j.at("plugfile-type");
-	const std::string path          = j.at("path");
+	const auto path                 = json_path(j);
 	plugfile pf;
 	pf.path = path;
 	pf.type = scuff::plugin_type_from_string(plugfile_type);
@@ -403,7 +435,7 @@ auto retry_failed_devices(effects& fx, model&& m, const scuff::plugin& plugin, s
 		dev.creation_callback = {};
 		dev.flags.value      |= client_device_flags::create_sent;
 		m.devices = m.devices.insert(dev);
-		fx.add([service = sbox->service, dev_id = dev.id, type = dev.type, path = std::string{*plugfile.path}, ext_id = plugin.ext_id, fn] {
+		fx.add([service = sbox->service, dev_id = dev.id, type = dev.type, path = *plugfile.path, ext_id = plugin.ext_id, fn] {
 			const auto on_fail  = [fn, dev_id](request_error error) { fn(std::unexpected{create_device_error{dev_id, error}}); };
 			const auto callback = service->return_buffers.device_create_results.put({fn, on_fail}, request_deadline(CREATE_REQUEST_TIMEOUT_MS));
 			service->enqueue(msg::in::device_create{dev_id.value, type, path, ext_id.value, callback});
@@ -415,7 +447,7 @@ auto retry_failed_devices(effects& fx, model&& m, const scuff::plugin& plugin, s
 static
 auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 	const std::string plugfile_type = j.at("plugfile-type");
-	const std::string path          = j.at("path");
+	const auto path                 = json_path(j);
 	const auto type = scuff::plugin_type_from_string(plugfile_type);
 	switch (type) {
 		case scuff::plugin_type::clap: {
@@ -424,7 +456,7 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 			const std::string url                   = j.at("url");
 			const std::string vendor                = j.at("vendor");
 			const std::string version               = j.at("version");
-			const std::string path                  = j.at("path");
+			const auto path                         = json_path(j);
 			const std::vector<std::string> features = j.at("features");
 			const bool has_gui                      = j.at("has-gui");
 			scuff::plugin plugin;
@@ -447,6 +479,11 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 						continue;
 					}
 					if (existing.plugfile != plugin.plugfile) {
+						if (!existing.error->empty()) {
+							// The same plugin in a different file, which is broken. A working one wins, whatever the
+							// versions. (They are both kept, and find() prefers the working one.)
+							continue;
+						}
 						// The same plugin in a different file. The newer version wins.
 						// (And if they're the same, the one which was here first wins.)
 						if (compare_versions(version, *existing.version) <= 0) {
@@ -556,8 +593,9 @@ auto start_reading(scan_::scanner* scanner, scan_proc* proc, bp::v1::async_pipe*
 static
 auto scan_system_for_installed_plugins(scan_::scanner* scanner) -> void {
 	scanner->listing_started = true;
-	if (!(std::filesystem::exists(scanner->exe_path) && std::filesystem::is_regular_file(scanner->exe_path))) {
-		ui::scan_error(ez::nort, std::format("Scanner executable not found: {}", scanner->exe_path));
+	const auto& exe_path = scanner->exe_path;
+	if (!(std::filesystem::exists(exe_path) && std::filesystem::is_regular_file(exe_path))) {
+		ui::scan_error(ez::nort, std::format("Scanner executable not found: {}", util::path_to_utf8(exe_path)));
 		return;
 	}
 	try {
@@ -569,7 +607,7 @@ auto scan_system_for_installed_plugins(scan_::scanner* scanner) -> void {
 }
 
 static
-auto thread(scuff::stop_token token, std::string scan_exe_path, scan_flags flags) -> void {
+auto thread(scuff::stop_token token, std::filesystem::path scan_exe_path, scan_flags flags) -> void {
 	struct scope_exit_t { ~scope_exit_t() { DATA_->scanning = false; } } scope_exit;
 	scan_::scanner scanner;
 	scanner.exe_path = scan_exe_path;
@@ -605,9 +643,9 @@ auto thread(scuff::stop_token token, std::string scan_exe_path, scan_flags flags
 
 // The caller has to hold DATA_->scan_mutex.
 static
-auto start(std::string_view scan_exe_path, scan_flags flags) -> void {
+auto start(const std::filesystem::path& scan_exe_path, scan_flags flags) -> void {
 	DATA_->scanning    = true;
-	DATA_->scan_thread = scuff::jthread{scan_::thread, std::string{scan_exe_path}, flags};
+	DATA_->scan_thread = scuff::jthread{scan_::thread, scan_exe_path, flags};
 }
 
 // The caller has to hold DATA_->scan_mutex.

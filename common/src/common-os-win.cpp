@@ -4,7 +4,10 @@
 #include "common-util.hpp"
 #include <flux.hpp>
 #include <crtdbg.h>
+#include <fcntl.h>
 #include <io.h>
+#include <share.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <optional>
 #include <stdexcept>
@@ -12,6 +15,7 @@
 #include <Windows.h>
 #include <Psapi.h>
 #include <ShlObj.h>
+#include <shellapi.h>
 #include <TlHelp32.h>
 
 
@@ -179,10 +183,10 @@ auto process_is_running(int pid) -> bool {
 		// but the callers of this only ever look at processes of the same kind as ourselves.
 		return GetLastError() == ERROR_ACCESS_DENIED;
 	}
-	DWORD exit_code = 0;
-	const auto ok   = GetExitCodeProcess(handle, &exit_code);
+	// Not GetExitCodeProcess: a process which exited with code 259 (STILL_ACTIVE) would look like it was still running.
+	const auto running = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
 	CloseHandle(handle);
-	return ok && exit_code == STILL_ACTIVE;
+	return running;
 }
 
 auto kill_processes_named(std::string_view name) -> void {
@@ -205,13 +209,24 @@ auto kill_processes_named(std::string_view name) -> void {
 	CloseHandle(snapshot);
 }
 
+// The stream's file descriptor is pointed at NUL (the FILE itself is left alone, so if anything goes wrong it still
+// works.) Returns a copy of the original descriptor, for restore_stream, or -1 if nothing was redirected.
 auto redirect_stream(FILE* stream) -> int {
 	fflush(stream);
-	// Save the current stdout
 	const auto old = _dup(_fileno(stream));
-	// Redirect stdout to NUL on Windows
-	FILE* null_file = nullptr;
-	freopen_s(&null_file, "NUL", "w", stream);
+	if (old == -1) {
+		return -1;
+	}
+	int null_fd = -1;
+	if (_sopen_s(&null_fd, "NUL", _O_WRONLY, _SH_DENYNO, _S_IWRITE) != 0) {
+		null_fd = -1;
+	}
+	if (null_fd == -1 || _dup2(null_fd, _fileno(stream)) == -1) {
+		if (null_fd != -1) { _close(null_fd); }
+		_close(old);
+		return -1;
+	}
+	_close(null_fd);
 	return old;
 }
 
@@ -222,6 +237,26 @@ auto restore_stream(FILE* stream, int old) -> void {
 		_dup2(old, _fileno(stream));
 		_close(old);
 	}
+}
+
+auto get_utf8_command_line() -> std::vector<std::string> {
+	int argc = 0;
+	const auto wargv = CommandLineToArgvW(GetCommandLineW(), &argc);
+	if (!wargv) {
+		throw std::runtime_error(std::format("CommandLineToArgvW failed (error {})", GetLastError()));
+	}
+	std::vector<std::string> args;
+	try {
+		for (int i = 0; i < argc; i++) {
+			args.push_back(util::path_to_utf8(std::filesystem::path{wargv[i]}));
+		}
+	}
+	catch (...) {
+		LocalFree(wargv);
+		throw;
+	}
+	LocalFree(wargv);
+	return args;
 }
 
 auto set_realtime_priority(scuff::jthread* thread) -> bool {

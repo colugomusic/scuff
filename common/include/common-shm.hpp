@@ -13,6 +13,8 @@
 #include <boost/interprocess/containers/string.hpp>
 #include <boost/interprocess/containers/vector.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
+#include <boost/interprocess/mapped_region.hpp>
+#include <boost/interprocess/shared_memory_object.hpp>
 #include <boost/interprocess/segment_manager.hpp>
 #include <boost/interprocess/ipc/message_queue.hpp>
 #include <boost/static_string.hpp>
@@ -29,7 +31,6 @@ namespace fs  = std::filesystem;
 namespace scuff::shm {
 
 static constexpr auto SEGMENT_OVERHEAD = 2048;
-static constexpr auto OBJECT_AUDIO     = "+audio";
 static constexpr auto OBJECT_DATA      = "+data";
 
 struct segment_raii {
@@ -66,9 +67,40 @@ struct segment_raii {
 	}
 };
 
-struct open_or_create_segment_result {
-	bip::managed_shared_memory seg;
-	bool was_created;
+// A plain mapping of a shared memory object, with a fixed layout. Used for the segments which the sandbox makes and
+// the client opens. (A managed segment keeps an index of its objects, and a mutex, in the segment itself, so the client
+// would have to trust the sandbox not to have tampered with them.)
+struct region_raii {
+	bip::mapped_region region;
+	std::string id;
+	bool remove_when_done = false;
+	region_raii() = default;
+	region_raii(const region_raii&) = delete;
+	region_raii& operator=(const region_raii&) = delete;
+	region_raii(region_raii&& rhs) noexcept
+		: region{std::move(rhs.region)}
+		, id{std::move(rhs.id)}
+		, remove_when_done{rhs.remove_when_done}
+	{
+		rhs.remove_when_done = false;
+	}
+	region_raii& operator=(region_raii&& rhs) noexcept {
+		if (this != &rhs) {
+			if (remove_when_done) {
+				bip::shared_memory_object::remove(id.c_str());
+			}
+			region           = std::move(rhs.region);
+			id               = std::move(rhs.id);
+			remove_when_done = rhs.remove_when_done;
+			rhs.remove_when_done = false;
+		}
+		return *this;
+	}
+	~region_raii() {
+		if (remove_when_done) {
+			bip::shared_memory_object::remove(id.c_str());
+		}
+	}
 };
 
 [[nodiscard]] static
@@ -91,29 +123,22 @@ auto create_segment(std::string_view id, size_t segment_size) -> bip::managed_sh
 	}
 }
 
-[[nodiscard]] static
-auto open_or_create_segment(std::string_view id, size_t segment_size) -> open_or_create_segment_result {
-	open_or_create_segment_result result;
-	try {
-		result.seg         = bip::managed_shared_memory{bip::open_only, id.data()};
-		result.was_created = false;
-	}
-	catch (const bip::interprocess_exception&) {
-		result.seg         = create_segment(id, segment_size);
-		result.was_created = true;
-	}
-	return result;
-}
-
 // A lock-free single-producer single-consumer byte ring.
 // There is no mutex, so a process dying in the middle of a read or write can't leave anything locked.
+// Both positions live in shared memory, so the other process can write anything to them (the sandbox is not trusted.)
+// Every copy is bounded by the ring itself, whatever the positions say, and positions which can't be right (more bytes
+// in the ring than it holds) throw corrupt_msg_buffer, so that the caller can stop trusting the other process.
+struct corrupt_msg_buffer : std::runtime_error {
+	corrupt_msg_buffer() : std::runtime_error{"The shared message ring is corrupt."} {}
+};
+
 struct msg_buffer {
 	// Consumer side. Returns the number of bytes read, which is less than `count` if the ring runs out of bytes.
 	[[nodiscard]]
 	auto read(std::byte* bytes, size_t count) -> size_t {
 		const auto read_pos  = read_pos_.load(std::memory_order_relaxed);
 		const auto write_pos = write_pos_.load(std::memory_order_acquire);
-		count = std::min<size_t>(count, size_t(write_pos - read_pos));
+		count = std::min<size_t>(count, used(read_pos, write_pos));
 		if (count == 0) {
 			return 0;
 		}
@@ -130,7 +155,7 @@ struct msg_buffer {
 	auto write(const std::byte* bytes, size_t count) -> size_t {
 		const auto write_pos = write_pos_.load(std::memory_order_relaxed);
 		const auto read_pos  = read_pos_.load(std::memory_order_acquire);
-		count = std::min<size_t>(count, size_t(MSG_BUFFER_SIZE - (write_pos - read_pos)));
+		count = std::min<size_t>(count, MSG_BUFFER_SIZE - used(read_pos, write_pos));
 		if (count == 0) {
 			return 0;
 		}
@@ -142,12 +167,21 @@ struct msg_buffer {
 		return count;
 	}
 private:
+	// The number of bytes in the ring. (The positions only ever go up, so the subtraction is right even when they wrap.)
+	[[nodiscard]] static
+	auto used(uint64_t read_pos, uint64_t write_pos) -> size_t {
+		const auto n = write_pos - read_pos;
+		if (n > uint64_t(MSG_BUFFER_SIZE)) {
+			throw corrupt_msg_buffer{};
+		}
+		return size_t(n);
+	}
 	std::atomic<uint64_t> read_pos_;
 	std::atomic<uint64_t> write_pos_;
 	std::array<std::byte, MSG_BUFFER_SIZE> bytes_;
 };
 
-// The audio buffers of a device live in the device's segment, after device_data:
+// A device segment has a fixed layout: device_data at the start, then the audio buffers at DEVICE_AUDIO_OFFSET:
 // MAX_AUDIO_PORTS input buffers followed by MAX_AUDIO_PORTS output buffers.
 // Each buffer is floats_per_buffer(audio_config) floats, laid out channel after channel.
 struct device_data {
@@ -238,33 +272,38 @@ struct sandbox {
 };
 
 struct device {
-	segment_raii seg;
+	region_raii seg;
 	device_data* data = nullptr;
 	float* audio_floats = nullptr; // The first float of the first buffer (the first input buffer.)
+	// A local copy of the config, taken (and checked) when the segment was made or opened. The copy in the segment can
+	// be changed by the other process at any time, so nothing in here is worked out from it after that.
+	audio_config config;
+	size_t floats_per_buffer = 0;
 };
 
 [[nodiscard]] static
 auto get_config(const device& shm) -> const audio_config& {
-	return shm.data->config;
+	return shm.config;
 }
 
 [[nodiscard]] static
 auto audio_in(const device& shm) -> audio_buffers_view {
-	return audio_buffers_view{shm.audio_floats, floats_per_buffer(shm.data->config), &shm.data->audio_in_count};
+	return audio_buffers_view{shm.audio_floats, shm.floats_per_buffer, &shm.data->audio_in_count};
 }
 
 [[nodiscard]] static
 auto audio_out(const device& shm) -> audio_buffers_view {
-	const auto stride = floats_per_buffer(shm.data->config);
-	return audio_buffers_view{shm.audio_floats + MAX_AUDIO_PORTS * stride, stride, &shm.data->audio_out_count};
+	return audio_buffers_view{shm.audio_floats + MAX_AUDIO_PORTS * shm.floats_per_buffer, shm.floats_per_buffer, &shm.data->audio_out_count};
 }
 
 static constexpr auto GROUP_SEGMENT_SIZE   = sizeof(group_data) + SEGMENT_OVERHEAD;
 static constexpr auto SANDBOX_SEGMENT_SIZE = sizeof(sandbox_data) + SEGMENT_OVERHEAD;
 
+static constexpr size_t DEVICE_AUDIO_OFFSET = (sizeof(device_data) + 63) & ~size_t{63};
+
 [[nodiscard]] static
 auto get_device_segment_size(const audio_config& config) -> size_t {
-	return sizeof(device_data) + 2 * MAX_AUDIO_PORTS * scuff::floats_per_buffer(config) * sizeof(float) + 2 * SEGMENT_OVERHEAD;
+	return DEVICE_AUDIO_OFFSET + 2 * MAX_AUDIO_PORTS * scuff::floats_per_buffer(config) * sizeof(float);
 }
 
 [[nodiscard]] static
@@ -342,45 +381,53 @@ auto receive_bytes_from_sandbox(const sandbox& shm, std::byte* bytes, size_t cou
 }
 
 static
-auto on_device_created(device* shm, const audio_config& config) -> void {
-	shm->data         = shm->seg.seg.construct<device_data>(OBJECT_DATA)();
-	shm->data->config = config;
-	shm->audio_floats = shm->seg.seg.construct<float>(OBJECT_AUDIO)[2 * MAX_AUDIO_PORTS * scuff::floats_per_buffer(config)](0.0f);
+auto set_device_pointers(device* shm, const audio_config& config) -> void {
+	const auto base        = static_cast<std::byte*>(shm->seg.region.get_address());
+	shm->data              = reinterpret_cast<device_data*>(base);
+	shm->audio_floats      = reinterpret_cast<float*>(base + DEVICE_AUDIO_OFFSET);
+	shm->config            = config;
+	shm->floats_per_buffer = scuff::floats_per_buffer(config);
 }
 
-static
-auto on_device_opened(device* shm) -> void {
-	require_shm_obj<device_data>(&shm->seg.seg, OBJECT_DATA, 1, &shm->data);
-	// The sandbox is not trusted. Don't believe anything it says about the size of its buffers without looking.
-	const auto config = shm->data->config;
-	if (!scuff::is_valid(config)) {
-		throw std::runtime_error{"Device shared memory has an invalid audio config."};
-	}
-	require_shm_obj<float>(&shm->seg.seg, OBJECT_AUDIO, 2 * MAX_AUDIO_PORTS * scuff::floats_per_buffer(config), &shm->audio_floats);
-}
-
+// Sandbox side.
 [[nodiscard]] static
-auto open_device(std::string_view id, bool remove_when_done) -> device {
+auto create_device(std::string_view id, bool remove_when_done, const audio_config& config) -> device {
 	device shm;
-	shm.seg.seg              = bip::managed_shared_memory{bip::open_only, id.data()};
+	const auto size = get_device_segment_size(config);
+	auto obj = bip::shared_memory_object{bip::create_only, std::string{id}.c_str(), bip::read_write};
+	// From here on, if anything goes wrong then seg removes what was made, or nobody would ever remove it. (It isn't
+	// set up before the object is made, because an object which was already there isn't ours.)
 	shm.seg.id               = id;
 	shm.seg.remove_when_done = remove_when_done;
-	on_device_opened(&shm);
+	obj.truncate(static_cast<bip::offset_t>(size));
+	shm.seg.region = bip::mapped_region{obj, bip::read_write, 0, size};
+	set_device_pointers(&shm, config);
+	std::construct_at(shm.data);
+	shm.data->config = config;
+	std::uninitialized_fill_n(shm.audio_floats, 2 * MAX_AUDIO_PORTS * shm.floats_per_buffer, 0.0f);
 	return shm;
 }
 
+// Client side. The sandbox is not trusted, so nothing it says about the segment is believed without looking: the
+// segment has to be big enough for the config which the client expects, and the client only ever uses its own config.
 [[nodiscard]] static
-auto open_or_create_device(std::string_view id, bool remove_when_done, const audio_config& config) -> device {
+auto open_device(std::string_view id, bool remove_when_done, const audio_config& expected_config) -> device {
+	if (!scuff::is_valid(expected_config)) {
+		throw std::runtime_error{"Invalid audio config."};
+	}
 	device shm;
-	auto result              = open_or_create_segment(id, get_device_segment_size(config));
-	shm.seg.seg              = std::move(result.seg);
+	auto obj = bip::shared_memory_object{bip::open_only, std::string{id}.c_str(), bip::read_write};
 	shm.seg.id               = id;
 	shm.seg.remove_when_done = remove_when_done;
-	if (result.was_created) {
-		on_device_created(&shm, config);
+	bip::offset_t obj_size = 0;
+	const auto size = get_device_segment_size(expected_config);
+	if (!obj.get_size(obj_size) || obj_size < 0 || static_cast<uint64_t>(obj_size) < size) {
+		throw std::runtime_error{"Device shared memory is too small."};
 	}
-	else {
-		on_device_opened(&shm);
+	shm.seg.region = bip::mapped_region{obj, bip::read_write, 0, size};
+	set_device_pointers(&shm, expected_config);
+	if (shm.data->config != expected_config) {
+		throw std::runtime_error{"Device shared memory has the wrong audio config."};
 	}
 	return shm;
 }

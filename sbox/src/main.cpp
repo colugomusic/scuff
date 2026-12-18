@@ -118,6 +118,8 @@ auto autosave(ez::main_t, sbox::app* app, const sbox::device& dev) -> void {
 	}
 	if (state) {
 		dev.service->autosave_marker = dirty_marker;
+		// If it fails again later, that's reported again.
+		dev.service->autosave_failure_reported = false;
 		fu::debug_log("msg out -> device_autosave");
 		app->msgs_out.lock()->push_back(scuff::msg::out::device_autosave{dev.id.value, std::move(*state)});
 		return;
@@ -136,6 +138,31 @@ auto autosave(ez::main_t, sbox::app* app) -> void {
 	for (const auto& dev : m.devices) {
 		autosave(ez::main, app, dev);
 	}
+}
+
+// One step of a frame of the main loop. An exception must not escape the frame: on Linux it would leave the message
+// loop without a clean shutdown (plugins not deactivated or destroyed), and on Windows the frame is called from a timer
+// callback, where the system would swallow it and skip the rest of the frame. So each step is guarded on its own, and
+// the rest of the frame (sending messages to the client most of all) still happens.
+template <typename Fn>
+auto frame_step(sbox::app* app, const char* what, Fn&& fn) noexcept -> void {
+	const auto report = [app, what](std::string_view error) {
+		try {
+			fu::log(std::format("ERROR: {} failed: {}", what, error), std::source_location::current());
+			app->msgs_out.lock()->push_back(scuff::msg::out::report_error{std::format("{} failed: {}", what, error)});
+		}
+		catch (...) {}
+	};
+	try                               { fn(); }
+	catch (const std::exception& err) { report(err.what()); }
+	catch (...)                       { report("Unknown error"); }
+}
+
+// Old versions of the model are only let go of when this is called. (Erased devices, with their shared memory, are
+// only freed then.) The audio thread doesn't hold on to a version past the end of a cycle.
+static
+auto collect_garbage(sbox::app* app) -> void {
+	app->model.gc(ez::nort);
 }
 
 auto sandbox(sbox::app* app) -> int {
@@ -157,14 +184,15 @@ auto sandbox(sbox::app* app) -> int {
 		throw std::runtime_error(std::format("Bad client PID '{}': {}", app->options.client_pid, err.what()));
 	}
 	auto frame = [app]{
-		process_client_messages(ez::main, app);
-		gui::destroy_closed_windows(ez::main, app);
-		do_scheduled_window_resizes(app);
-		edwin::process_messages();
-		check_heartbeat(app);
-		clap::update(ez::main, app);
-		autosave(ez::main, app);
-		send_msgs_out(app);
+		frame_step(app, "Processing client messages", [app] { process_client_messages(ez::main, app); });
+		frame_step(app, "Destroying closed windows",  [app] { gui::destroy_closed_windows(ez::main, app); });
+		frame_step(app, "Resizing windows",           [app] { do_scheduled_window_resizes(app); });
+		frame_step(app, "Processing window messages", [] { edwin::process_messages(); });
+		frame_step(app, "Checking the heartbeat",     [app] { check_heartbeat(app); });
+		frame_step(app, "Updating devices",           [app] { clap::update(ez::main, app); });
+		frame_step(app, "Autosave",                   [app] { autosave(ez::main, app); });
+		frame_step(app, "Garbage collection",         [app] { collect_garbage(app); });
+		frame_step(app, "Sending messages",           [app] { send_msgs_out(app); });
 		if (app->schedule_terminate) {
 			edwin::app_end();
 		}
@@ -178,7 +206,7 @@ auto sandbox(sbox::app* app) -> int {
 
 static
 auto gui_test(sbox::app* app) -> int {
-	fu::log(std::format("INFO: gui_file: {}", app->options.gui_file));
+	fu::log(std::format("INFO: gui_file: {}", scuff::util::path_to_utf8(app->options.gui_file)));
 	app->main_thread_id = std::this_thread::get_id();
 	auto on_window_closed = [app]{
 		app->schedule_terminate = true;
@@ -186,11 +214,12 @@ auto gui_test(sbox::app* app) -> int {
 	op::device_create(ez::main, app, plugin_type::clap, id::device{1}, app->options.gui_file, app->options.gui_id);
 	gui::show(ez::main, app, id::device{1}, {on_window_closed});
 	auto frame = [app]{
-		gui::destroy_closed_windows(ez::main, app);
-		do_scheduled_window_resizes(app);
-		edwin::process_messages();
-		clap::update(ez::main, app);
-		send_msgs_out(app);
+		frame_step(app, "Destroying closed windows",  [app] { gui::destroy_closed_windows(ez::main, app); });
+		frame_step(app, "Resizing windows",           [app] { do_scheduled_window_resizes(app); });
+		frame_step(app, "Processing window messages", [] { edwin::process_messages(); });
+		frame_step(app, "Updating devices",           [app] { clap::update(ez::main, app); });
+		frame_step(app, "Garbage collection",         [app] { collect_garbage(app); });
+		frame_step(app, "Sending messages",           [app] { send_msgs_out(app); });
 		if (app->schedule_terminate) {
 			edwin::app_end();
 		}
@@ -336,11 +365,18 @@ TEST_CASE("processing order: loops are broken in a stable way") {
 	CHECK(position(mixed, 3) < position(mixed, 4));
 }
 
+TEST_CASE("processing order: a loop is broken at a device which is part of it, not at one downstream of it") {
+	// 5 and 6 are a loop, and the loop feeds 1. 1 has the lowest id, but it isn't part of the loop, so it mustn't be run
+	// before the devices which feed it.
+	const auto order = order_of({1, 5, 6}, {{5, 6}, {6, 5}, {6, 1}});
+	CHECK(order == std::vector<int>{5, 6, 1});
+}
+
 // This needs a specific commercial plugin to be installed in a specific place. It's skipped if it isn't there.
 static const auto SATURN_PATH = std::filesystem::path{"C:\\Program Files\\Common Files\\CLAP\\FabFilter Saturn 2.clap"};
 
 TEST_CASE("com.FabFilter.preset-discovery.Saturn.2" * doctest::skip(!std::filesystem::exists(SATURN_PATH))) {
-	const auto plugfile_path = SATURN_PATH.string();
+	const auto plugfile_path = SATURN_PATH;
 	op::device_create(ez::main, app_, plugin_type::clap, id::device{1}, plugfile_path, "com.FabFilter.preset-discovery.Saturn.2");
 }
 
@@ -362,9 +398,15 @@ auto get_shared_dir(std::wstring& shared_dir) -> void {
 
 #if defined(_WIN32)
 int CALLBACK WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
-	int argc = __argc;
-	char** argv = __argv;
-	return scuff::sbox::main::go(argc, argv);
+	// The narrow command line which Windows gives a program is in the ANSI code page. The arguments are UTF-8.
+	std::vector<std::string> args;
+	try                               { args = scuff::os::get_utf8_command_line(); }
+	catch (const std::exception& err) { fu::log(std::format("ERROR: {}", err.what())); return EXIT_FAILURE; }
+	std::vector<char*> argv;
+	for (auto& arg : args) {
+		argv.push_back(arg.data());
+	}
+	return scuff::sbox::main::go(static_cast<int>(argv.size()), argv.data());
 }
 #else
 auto main(int argc, char* argv[]) -> int {
