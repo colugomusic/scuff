@@ -3,7 +3,12 @@
 // VST3 test plugin (client/test/plugin/test-vst3-plugin.cpp), whose comments say what it does.
 
 #include "test-utils.hpp"
+#include <cmath>
+#include <filesystem>
+#include <format>
+#include <fstream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -21,7 +26,7 @@ static constexpr auto PARAM_EXTRA_PARAMS = scuff::idx::param{6};
 static constexpr auto PARAM_INSTANCES    = scuff::idx::param{7};
 static constexpr auto PARAM_CONNECTED    = scuff::idx::param{10};
 static constexpr auto PARAM_UI_VALUE     = scuff::idx::param{11};
-static constexpr auto FIXED_PARAMS       = size_t{19};
+static constexpr auto FIXED_PARAMS       = size_t{21};
 
 // The value a VST3 parameter has in scuff: normalized, or for a stepped parameter, the step.
 // gain is 0..2, so its normalized value is half of it.
@@ -264,4 +269,104 @@ TEST_CASE("vst3: devices made from the same module share it, and every processor
 	CHECK(scuff::get_value(d.id(), PARAM_INSTANCES) == doctest::Approx(2e-9));
 	CHECK(violations(a.id()) == 0.0);
 	CHECK(violations(d.id()) == 0.0);
+}
+
+namespace {
+
+static constexpr auto PARAM_EDITOR  = scuff::idx::param{12};
+static constexpr auto PARAM_RELOAD  = scuff::idx::param{19};
+static constexpr auto PARAM_CREATED = scuff::idx::param{20};
+
+// How many processors have been made in the sandbox, ever.
+[[nodiscard]]
+auto created(scuff::id::device dev) -> int {
+	return int(std::lround(scuff::get_value(dev, PARAM_CREATED) * 1e9));
+}
+
+} // namespace
+
+TEST_CASE("vst3: when the plugin asks to be reloaded, it's made again, with the state it had") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_vst3_device(sbox)};
+	set_param(dev.id(), PARAM_GAIN, gain_value(1.5));
+	set_param(dev.id(), PARAM_UI_VALUE, 0.25);
+	REQUIRE(value_becomes(dev.id(), PARAM_GAIN, gain_value(1.5)));
+	REQUIRE(value_becomes(dev.id(), PARAM_UI_VALUE, 0.25));
+	const auto before = created(dev.id());
+	set_param(dev.id(), PARAM_RELOAD, 1.0);
+	// A new processor was made, and the old one was let go of.
+	CHECK(test::wait_until([&] { return created(dev.id()) == before + 1; }));
+	CHECK(value_becomes(dev.id(), PARAM_INSTANCES, 1e-9));
+	// Both parts of its state came with it.
+	CHECK(scuff::get_value(dev.id(), PARAM_GAIN) == doctest::Approx(gain_value(1.5)));
+	CHECK(scuff::get_value(dev.id(), PARAM_UI_VALUE) == doctest::Approx(0.25));
+	// (The new plugin doesn't have the old one's request.)
+	CHECK(scuff::get_value(dev.id(), PARAM_RELOAD) == 0.0);
+	CHECK(scuff::get_param_count(dev.id()) == FIXED_PARAMS);
+	CHECK(violations(dev.id()) == 0.0);
+}
+
+TEST_CASE("vst3: a device which is reloaded while it's running carries on running") {
+	// The old processor can't be asked anything once it's gone, so it writes how many rules were broken to a file when
+	// it's terminated. (Which also shows that it was terminated, not just let go of.)
+	const auto log = std::filesystem::temp_directory_path() / std::format("scuff-test-vst3-reload-{}.txt", scuff::os::get_process_id());
+	std::filesystem::remove(log);
+	test::set_env("SCUFF_TEST_PLUGIN_VIOLATION_LOG", log.string().c_str());
+	struct cleanup {
+		std::filesystem::path log;
+		~cleanup() {
+			test::set_env("SCUFF_TEST_PLUGIN_VIOLATION_LOG", nullptr);
+			std::error_code ec;
+			std::filesystem::remove(log, ec);
+		}
+	} cleanup{log};
+	const auto lines = [&log] {
+		std::vector<std::string> out;
+		std::ifstream file{log};
+		for (std::string line; std::getline(file, line);) { out.push_back(line); }
+		return out;
+	};
+	{
+		rig rig;
+		const auto sbox = rig.add_sandbox();
+		const auto dev  = scuff::managed_device{make_vst3_device(sbox)};
+		test::host host{rig.group.id()};
+		host.add(dev.id(), 1.0f);
+		scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+		set_param(&host, dev.id(), PARAM_GAIN, gain_value(1.5));
+		REQUIRE(settles_at(&host, dev.id(), 1.5f));
+		const auto before = created(dev.id());
+		set_param(&host, dev.id(), PARAM_RELOAD, 1.0);
+		CHECK(host.process_until([&] { return created(dev.id()) == before + 1; }));
+		CHECK(host.process_until([&] { return lines() == std::vector<std::string>{"0"}; }));
+		// The new processor has the gain, and is processing.
+		CHECK(settles_at(&host, dev.id(), 1.5f));
+		set_param(&host, dev.id(), PARAM_GAIN, gain_value(0.5));
+		CHECK(settles_at(&host, dev.id(), 0.5f));
+		CHECK(value_becomes(dev.id(), PARAM_INSTANCES, 1e-9));
+		scuff::deactivate(rig.group.id());
+		CHECK(violations(dev.id()) == 0.0);
+	}
+	// The new processor was terminated too, when the device went. (Then the file can be removed: nothing else writes to it.)
+	CHECK(test::wait_until([&] { return lines() == std::vector<std::string>{"0", "0"}; }));
+}
+
+TEST_CASE("vst3: a device whose editor is open when it's reloaded has it opened again") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_vst3_device(sbox, test::VST3_SYNTH_PLUGIN)};
+	auto ui = test::make_group_ui();
+	int shown = 0, hidden = 0;
+	ui.on_device_editor_visible_changed = [&](scuff::id::device id, bool visible, int64_t) {
+		if (id == dev.id()) { (visible ? shown : hidden)++; }
+	};
+	scuff::gui_show(dev.id());
+	REQUIRE(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return shown == 1 && scuff::get_value(dev.id(), PARAM_EDITOR) == 1.0; }));
+	const auto before = created(dev.id());
+	set_param(dev.id(), PARAM_RELOAD, 1.0);
+	// It was closed (the old plugin's editor), and opened again (the new one's.)
+	CHECK(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return created(dev.id()) == before + 1 && hidden == 1 && shown == 2; }));
+	CHECK(test::wait_until([&] { return scuff::get_value(dev.id(), PARAM_EDITOR) == 1.0; }));
+	CHECK(violations(dev.id()) == 0.0);
 }

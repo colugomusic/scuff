@@ -507,12 +507,16 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 	plugin.features = to_immer(features);
 	plugin.has_gui  = has_gui;
 	bool duplicate  = false;
+	// It took the place of a copy in another file which this scan had already reported. (The scanner reports files
+	// concurrently, so the copy which wins can come in after the one which loses.)
+	bool displaced_duplicate = false;
 	id::plugin duplicate_of;
 	const auto candidate_id = id::plugin{id_gen_++};
 	transact([&](model&& m, effects& fx) {
 		plugin.plugfile = find_plugfile_from_path(m, path);
 		plugin.id       = candidate_id;
 		duplicate       = false;
+		displaced_duplicate = false;
 		for (const auto& existing : m.plugins) {
 			if (existing.ext_id != plugin.ext_id || existing.type != plugin.type) {
 				continue;
@@ -532,6 +536,7 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 			}
 			// Update the plugin that's already there instead of making a second one, so its ID stays the same.
 			plugin.id = existing.id;
+			displaced_duplicate = existing.plugfile != plugin.plugfile && scanner->seen_plugins.contains(existing.id);
 			break;
 		}
 		m.plugins = m.plugins.insert(plugin);
@@ -545,6 +550,9 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 		}
 		ui::scan_warning(ez::nort, std::format("The scanner found multiple plugins with the same id: '{}'", id));
 		return;
+	}
+	if (displaced_duplicate) {
+		ui::scan_warning(ez::nort, std::format("The scanner found multiple plugins with the same id: '{}'", id));
 	}
 	scanner->seen_plugins.insert(plugin.id);
 	ui::on_plugin_scanned(ez::nort, plugin.id);

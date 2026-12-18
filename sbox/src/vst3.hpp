@@ -1253,10 +1253,8 @@ auto save(ez::main_t, sbox::app* app, id::device dev_id) -> std::optional<std::v
 }
 
 [[nodiscard]] static
-// Returns false if the state couldn't be loaded.
-auto load(ez::main_t, sbox::app* app, id::device dev_id, const std::vector<std::byte>& state) -> bool {
-	const auto dev   = app->model.read(ez::main).vst3_devices.at(dev_id);
-	const auto& data = *dev.service.data;
+// Loads a state (a .vstpreset) into the plugin. Returns false if it couldn't be.
+auto load_state(ez::main_t, const device_service_data& data, const std::vector<std::byte>& state) -> bool {
 	if (state.empty()) {
 		return false;
 	}
@@ -1264,6 +1262,13 @@ auto load(ez::main_t, sbox::app* app, id::device dev_id, const std::vector<std::
 	auto stream = Steinberg::owned(new Steinberg::MemoryStream(const_cast<std::byte*>(state.data()), Steinberg::TSize(state.size())));
 	const auto cid = Steinberg::FUID::fromTUID(data.class_id.data());
 	return sv::PresetFile::loadPreset(stream, cid, data.component, data.controller);
+}
+
+[[nodiscard]] static
+// Returns false if the state couldn't be loaded.
+auto load(ez::main_t, sbox::app* app, id::device dev_id, const std::vector<std::byte>& state) -> bool {
+	const auto dev = app->model.read(ez::main).vst3_devices.at(dev_id);
+	return load_state(ez::main, *dev.service.data, state);
 }
 
 // Asks the controller about its parameters again, and tells the client.
@@ -1315,7 +1320,10 @@ auto rescan_buses(ez::main_t, sbox::app* app, id::device dev_id) -> bool {
 static
 auto do_restart(ez::main_t, sbox::app* app, id::device dev_id, int32_t flags) -> void {
 	if (flags & sv::kReloadComponent) {
-		app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("Device {} asked to be reloaded (kReloadComponent), which isn't supported yet.", dev_id.value)});
+		// It's reloaded by op::reload, which closes its editor first. Anything else it asked for is moot: the plugin it
+		// was asked about is going.
+		find(ez::main, *app, dev_id)->service.data->reload_requested = true;
+		return;
 	}
 	if (flags & sv::kIoChanged) {
 		// Its buses have changed. It has to be deactivated while they're read again, and then activated again.
@@ -1399,8 +1407,10 @@ auto flush_inactive_device_events(ez::main_t, sbox::app* app, const sbox::device
 		const auto& info  = dev.param_info[pv->param];
 		const auto id     = sv::ParamID(info.id.value);
 		const auto value  = to_normalized(info, pv->value);
-		data.controller->setParamNormalized(id, value);
+		// Kept for the processor first: the controller may change the value itself when it's told (performEdit, e.g. a
+		// button which goes back to off by itself), and then that's the latest.
 		data.pending_for_processor[id] = value;
+		data.controller->setParamNormalized(id, value);
 		dev.service->dirty_marker++;
 	}
 }
@@ -1530,8 +1540,20 @@ auto find_class(const VST3::Hosting::PluginFactory& factory, std::string_view pl
 	return std::nullopt;
 }
 
-static
-auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::filesystem::path& plugfile_path, std::string_view plugin_id) -> void {
+// A plugin, made and set up as far as it can be before it's part of a device: its component and controller, connected,
+// with its buses activated. (Made by create_device, and again by reload.)
+struct instance {
+	std::shared_ptr<device_service_data> data;
+	std::string name;
+	bus_info buses;
+	immer::vector<sv::ParameterInfo> params;
+	midi_mapping midi_map;
+};
+
+[[nodiscard]] static
+// The instance owns its use of the module. (It's let go of in vst3::destroy, or by teardown_instance.) Throws if the
+// plugin can't be made.
+auto make_instance(ez::main_t, sbox::app* app, id::device dev_id, const std::shared_ptr<sbox::device_service>& sbox_service, const std::filesystem::path& plugfile_path, std::string_view plugin_id) -> instance {
 	const auto module = acquire_module(ez::main, app, plugfile_path);
 	// Anything that goes wrong from here has to let go of the module, after the plugin has been taken down.
 	auto module_guard = vst3::module_guard{app, plugfile_path};
@@ -1540,13 +1562,11 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::fil
 	if (!info) {
 		throw std::runtime_error(std::format("The VST3 module has no plugin with the ID '{}'.", plugin_id));
 	}
-	// The generic part of the device is made first: the plugin can log while it's being created, and it goes there.
-	auto dev  = sbox::device{};
 	auto data = std::make_shared<device_service_data>();
 	data->app          = app;
 	data->dev_id       = dev_id;
-	data->sbox_service = dev.service;
-	data->atomic_flags = &dev.service->atomic_flags;
+	data->sbox_service = sbox_service;
+	data->atomic_flags = &sbox_service->atomic_flags;
 	data->module_path  = plugfile_path;
 	data->class_id     = info->ID();
 	data->host_context = Steinberg::owned(static_cast<Steinberg::Vst::IHostApplication*>(new host_application));
@@ -1601,11 +1621,35 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::fil
 			data->controller->setComponentState(stream);
 		}
 	}
-	const auto buses = retrieve_bus_info(ez::main, data->component);
-	if (buses.audio_inputs.size() > MAX_AUDIO_PORTS || buses.audio_outputs.size() > MAX_AUDIO_PORTS) {
+	auto out = instance{};
+	out.buses = retrieve_bus_info(ez::main, data->component);
+	activate_buses(ez::main, data->component, out.buses);
+	out.name     = info->name();
+	out.params   = retrieve_params(ez::main, data->controller);
+	out.midi_map = retrieve_midi_mapping(ez::main, data->controller, out.buses);
+	out.data     = std::move(data);
+	teardown_guard.armed = false;
+	module_guard.disarm();
+	return out;
+}
+
+static
+// Takes down a plugin which has been made but isn't part of a device, and lets go of its use of the module.
+auto teardown_instance(ez::main_t, sbox::app* app, device_service_data* data) -> void {
+	teardown(ez::main, data);
+	release_module(ez::main, app, data->module_path);
+}
+
+static
+auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::filesystem::path& plugfile_path, std::string_view plugin_id) -> void {
+	// The generic part of the device is made first: the plugin can log while it's being created, and it goes there.
+	auto dev  = sbox::device{};
+	auto inst = make_instance(ez::main, app, dev_id, dev.service, plugfile_path, plugin_id);
+	auto& data = inst.data;
+	struct instance_guard { sbox::app* app; device_service_data* data; bool armed = true; ~instance_guard() { if (armed) { teardown_instance(ez::main, app, data); } } } instance_guard{app, data.get()};
+	if (inst.buses.audio_inputs.size() > MAX_AUDIO_PORTS || inst.buses.audio_outputs.size() > MAX_AUDIO_PORTS) {
 		throw std::runtime_error("The plugin has too many audio ports.");
 	}
-	activate_buses(ez::main, data->component, buses);
 	// It has a GUI if it makes an editor view which can go in this platform's windows. (The view is only made to find
 	// out, and let go of straight away. It's made again when the editor is opened.)
 	if (const auto view = Steinberg::owned(data->controller->createView(sv::ViewType::kEditor))) {
@@ -1616,14 +1660,14 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::fil
 	dev.id           = dev_id;
 	dev.type         = plugin_type::vst3;
 	dev.service->shm = make_shm_device(ez::main, app->options.sbox_shmid, dev_id, get_audio_config(*app));
-	publish_audio_port_counts(ez::main, dev.service->shm, buses.audio_inputs.size(), buses.audio_outputs.size());
+	publish_audio_port_counts(ez::main, dev.service->shm, inst.buses.audio_inputs.size(), inst.buses.audio_outputs.size());
 	auto vst3_dev          = vst3::device{};
 	vst3_dev.id            = dev_id;
-	vst3_dev.name          = info->name();
-	vst3_dev.params        = retrieve_params(ez::main, data->controller);
-	vst3_dev.service.buses = buses;
-	vst3_dev.service.audio = make_audio(ez::main, dev.service->shm, buses);
-	vst3_dev.midi_map      = retrieve_midi_mapping(ez::main, data->controller, buses);
+	vst3_dev.name          = inst.name;
+	vst3_dev.params        = inst.params;
+	vst3_dev.service.buses = inst.buses;
+	vst3_dev.service.audio = make_audio(ez::main, dev.service->shm, inst.buses);
+	vst3_dev.midi_map      = inst.midi_map;
 	vst3_dev.service.data  = data;
 	dev.name = vst3_dev.name;
 	dev      = init_local_params(ez::main, std::move(dev), vst3_dev.params);
@@ -1633,8 +1677,7 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::fil
 		return m;
 	});
 	// The device owns the plugin and its use of the module now. (They're let go of in vst3::destroy.)
-	teardown_guard.armed = false;
-	module_guard.disarm();
+	instance_guard.armed = false;
 	// The client takes over the shared memory when it hears that the device was created (see make_shm_device.)
 	if (app->mode == sbox::mode::sandbox) {
 		dev.service->shm.seg.remove_when_done = false;
@@ -1642,6 +1685,91 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::fil
 	// A VST3 plugin doesn't ask about its track: it's told, and the client only says something when there's a change,
 	// so it's told what there is now (nothing, usually.)
 	track_info_changed(ez::main, app, dev_id);
+}
+
+// Reloading //////////////////////////////////////////////////////////////////////////////////////////////////////
+//
+// A plugin can ask to be unloaded completely and loaded again (restartComponent(kReloadComponent).) The device stays as
+// it is (its ID, connections and shared memory), but its plugin is made again, from the same module, and given the
+// state which the old one had. The editor, if it's open, has to be closed first (see op::reload.)
+
+[[nodiscard]] static
+// Whether the plugin asked to be reloaded (see do_restart.) The request is taken.
+auto take_reload_request(ez::main_t, const sbox::app& app, id::device dev_id) -> bool {
+	const auto vst3_dev = find(ez::main, app, dev_id);
+	return vst3_dev && std::exchange(vst3_dev->service.data->reload_requested, false);
+}
+
+static
+// Throws if the plugin can't be made again, in which case the device keeps the old one.
+auto reload(ez::main_t, sbox::app* app, id::device dev_id) -> void {
+	const auto m          = app->model.read(ez::main);
+	const auto dev        = m.devices.at(dev_id);
+	const auto old        = m.vst3_devices.at(dev_id);
+	const auto was_active = is_active(ez::main, old);
+	if (was_active) {
+		deactivate(ez::main, app, dev_id);
+	}
+	const auto state = save(ez::main, app, dev_id);
+	auto inst = std::optional<instance>{};
+	try {
+		inst = make_instance(ez::main, app, dev_id, dev.service, old.service.data->module_path, old.service.data->class_id.toString());
+	}
+	catch (...) {
+		// The old plugin carries on.
+		if (was_active) {
+			std::ignore = activate(ez::main, app, dev_id, dev.sample_rate, old.service.data->render_mode);
+		}
+		throw;
+	}
+	if (state && !load_state(ez::main, *inst->data, *state)) {
+		app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("Device '{}' was reloaded, but it wouldn't take back the state it had.", *dev.name)});
+	}
+	inst->data->render_mode = old.service.data->render_mode;
+	// The changes which were made while the device was inactive haven't reached the old processor yet (see
+	// pending_for_processor), so they aren't in the state. The new plugin is given them: the controller now, and the
+	// processor when it's activated.
+	inst->data->pending_for_processor = old.service.data->pending_for_processor;
+	for (const auto& [id, value] : inst->data->pending_for_processor) {
+		inst->data->controller->setParamNormalized(id, value);
+	}
+	const auto audio = make_audio(ez::main, dev.service->shm, inst->buses);
+	sbox::device new_dev;
+	app->model.update_publish(ez::main, [dev_id, &inst, &audio, &new_dev](model&& m) {
+		auto v          = m.vst3_devices.at(dev_id);
+		v.params        = inst->params;
+		v.midi_map      = inst->midi_map;
+		v.service.data  = inst->data;
+		v.service.buses = inst->buses;
+		v.service.audio = audio;
+		new_dev         = init_local_params(ez::main, sbox::device{m.devices.at(dev_id)}, inst->params);
+		m.vst3_devices  = m.vst3_devices.insert(v);
+		m.devices       = m.devices.insert(new_dev);
+		return m;
+	});
+	publish_audio_port_counts(ez::main, dev.service->shm, inst->buses.audio_inputs.size(), inst->buses.audio_outputs.size());
+	// The audio thread may still have the old plugin. When it's done with the cycle it's in, it never will again. (It
+	// isn't processing: it was deactivated, or was never active.)
+	if (!wait_for_audio_cycle(ez::main, app)) {
+		throw std::runtime_error(std::format("Timed out waiting for the audio thread to let go of the old plugin of device {}.", dev_id.value));
+	}
+	teardown_instance(ez::main, app, old.service.data.get());
+	// The new plugin may not be quite the same as the old one.
+	if (inst->buses.audio_inputs.size() > MAX_AUDIO_PORTS || inst->buses.audio_outputs.size() > MAX_AUDIO_PORTS) {
+		app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("Device '{}' has more than {} audio ports. Only the first {} are used.", *dev.name, MAX_AUDIO_PORTS, MAX_AUDIO_PORTS)});
+	}
+	app->msgs_out.lock()->push_back(scuff::msg::out::device_flags{dev_id.value, new_dev.flags.value});
+	app->msgs_out.lock()->push_back(scuff::msg::out::device_param_info{dev_id.value, op::make_client_param_info(new_dev)});
+	app->msgs_out.lock()->push_back(scuff::msg::out::device_port_info{dev_id.value, make_device_port_info(ez::main, *app, dev_id)});
+	track_info_changed(ez::main, app, dev_id);
+	if (was_active) {
+		if (activate(ez::main, app, dev_id, dev.sample_rate, inst->data->render_mode)) {
+			set_flags(&dev.service->atomic_flags, device_atomic_flags::schedule_latency_report);
+		}
+		else {
+			app->msgs_out.lock()->push_back(scuff::msg::out::report_error{std::format("Failed to activate device {}", dev_id.value)});
+		}
+	}
 }
 
 // The editor ////////////////////////////////////////////////////////////////////////////////////////////////////

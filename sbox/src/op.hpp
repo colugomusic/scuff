@@ -166,6 +166,24 @@ auto restart(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 }
 
 static
+// The plugin asked to be unloaded completely and loaded again (VST3's kReloadComponent.) Its editor has to be closed
+// first, because the plugin which made it is going. It's opened again afterwards, for the new plugin.
+auto reload(ez::main_t, sbox::app* app, id::device dev_id) -> void {
+	const auto dev         = app->model.read(ez::main).devices.at(dev_id);
+	const auto editor_open = dev.ui.window != nullptr;
+	gui::hide(ez::main, app, dev_id);
+	try {
+		vst3::reload(ez::main, app, dev_id);
+	}
+	catch (const std::exception& err) {
+		app->msgs_out.lock()->push_back(scuff::msg::out::report_error{std::format("Device '{}' couldn't be reloaded: {}", *dev.name, err.what())});
+	}
+	if (editor_open && (app->model.read(ez::main).devices.at(dev_id).flags.value & device_flags::has_gui)) {
+		gui::show(ez::main, app, dev_id, {[]{}});
+	}
+}
+
+static
 // Once a frame. Looks after every device: reports what it logged, calls back its timers and file descriptors, and
 // does whatever its format needs done on the main thread.
 auto update(ez::main_t, sbox::app* app) -> void {
@@ -178,7 +196,13 @@ auto update(ez::main_t, sbox::app* app) -> void {
 			run_fds(ez::main, dev.service.get());
 			switch (dev.type) {
 				case plugin_type::clap: { clap::update(ez::main, app, dev); break; }
-				case plugin_type::vst3: { vst3::update(ez::main, app, dev); break; }
+				case plugin_type::vst3: {
+					vst3::update(ez::main, app, dev);
+					if (vst3::take_reload_request(ez::main, *app, dev.id)) {
+						reload(ez::main, app, dev.id);
+					}
+					break;
+				}
 				default:                { break; }
 			}
 			auto& flags = dev.service->atomic_flags;

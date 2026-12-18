@@ -182,6 +182,8 @@ struct device_service_data {
 	std::map<Steinberg::Vst::ParamID, Steinberg::Vst::ParamValue> pending_for_processor;
 	// The render mode it was last set up with.
 	scuff::render_mode render_mode = scuff::render_mode::realtime;
+	// The plugin asked to be reloaded (kReloadComponent.) Main thread only.
+	bool reload_requested = false;
 };
 
 struct device_service {

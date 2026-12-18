@@ -48,6 +48,11 @@
 //                    notes (0 if there was none.)
 //  18 transport      read-only, discrete 0..7: what the last ProcessContext said about the transport: 1 playing,
 //                    2 recording, 4 looping (cycle active), added together.
+//  19 reload         discrete 0..1, default 0: setting it to 1 makes the controller ask the host to reload the plug-in
+//                    (restartComponent(kReloadComponent).) It's a button: the controller sets it back to 0 straight
+//                    away, as an edit (performEdit), the way a plug-in's own UI would.
+//  20 created        read-only: the number of processors which have been made in this process, ever. (How the tests
+//                    can tell that the plug-in really was made again.)
 // The read-only values come from the processor while the plug-in is running. The controller reports them in
 // getParamNormalized, as plain value / max (violations and instances / 1e9, voices / 64.)
 //
@@ -146,8 +151,8 @@ enum param_id : ParamID {
 	param_gain = 0, param_stall_ms = 1, param_violations = 2, param_track = 3, param_ports = 4, param_channels = 5,
 	param_extra_params = 6, param_instances = 7, param_note_inputs = 8, param_voices = 9, param_connected = 10,
 	param_ui_value = 11, param_editor = 12, param_editor_ticks = 13, param_editor_reads = 14, param_editor_width = 15,
-	param_tempo = 16, param_beats = 17, param_transport = 18,
-	param_count = 19,
+	param_tempo = 16, param_beats = 17, param_transport = 18, param_reload = 19, param_created = 20,
+	param_count = 21,
 };
 constexpr ParamID EXTRA_PARAM_ID      = 100;
 constexpr uint32 MAX_EXTRA_PARAMS     = 64;
@@ -186,6 +191,8 @@ auto range_of(ParamID id) -> param_range {
 		case param_tempo:        return {0.0, MAX_TEMPO, 0};
 		case param_beats:        return {0.0, MAX_BEATS, 0};
 		case param_transport:    return {0.0, 7.0, 7};
+		case param_reload:       return {0.0, 1.0, 1};
+		case param_created:      return {0.0, MAX_COUNT, 0};
 		default:                 return {0.0, MAX_EXTRA_VALUE, 0};
 	}
 }
@@ -211,6 +218,8 @@ auto to_normalized(ParamID id, double plain) -> ParamValue {
 
 // How many processors are alive in this process.
 std::atomic_int live_instances = 0;
+// How many processors have been made in this process.
+std::atomic_int created_instances = 0;
 
 // The processor makes it, and tells the controller which one it is when they're connected. (They're in the same process
 // because the host makes both, but they only find each other through the host's connection.)
@@ -343,6 +352,7 @@ class test_processor : public AudioEffect {
 public:
 	explicit test_processor(kind k) : kind_{k} {
 		live_instances++;
+		created_instances++;
 		setControllerClass(k == kind::gain ? GAIN_CONTROLLER_UID : k == kind::stall ? STALL_CONTROLLER_UID : SYNTH_CONTROLLER_UID);
 		for (uint32 i = 0; i < MAX_EXTRA_PARAMS; i++) { extra_values_[i] = double(i); }
 	}
@@ -755,6 +765,8 @@ public:
 		add_param(param_tempo,        "tempo",        0.0, ParameterInfo::kIsReadOnly);
 		add_param(param_beats,        "beats",        0.0, ParameterInfo::kIsReadOnly);
 		add_param(param_transport,    "transport",    0.0, ParameterInfo::kIsReadOnly);
+		add_param(param_reload,       "reload",       0.0, ParameterInfo::kCanAutomate);
+		add_param(param_created,      "created",      0.0, ParameterInfo::kIsReadOnly);
 		return kResultOk;
 	}
 	tresult PLUGIN_API terminate() override {
@@ -820,6 +832,7 @@ public:
 			case param_tempo:        return to_normalized(id, shared_ ? shared_->tempo.load() : 0.0);
 			case param_beats:        return to_normalized(id, shared_ ? shared_->beats.load() : 0.0);
 			case param_transport:    return to_normalized(id, shared_ ? double(shared_->transport.load()) : 0.0);
+			case param_created:      return to_normalized(id, double(created_instances.load()));
 			default:               return EditController::getParamNormalized(id);
 		}
 	}
@@ -833,6 +846,15 @@ public:
 		if (id == param_ports || id == param_channels || id == param_note_inputs) {
 			send_config();
 			restart(kIoChanged);
+		}
+		if (id == param_reload && plain == 1.0) {
+			restart(kReloadComponent);
+			EditController::setParamNormalized(param_reload, 0.0);
+			if (const auto handler = getComponentHandler()) {
+				handler->beginEdit(param_reload);
+				handler->performEdit(param_reload, 0.0);
+				handler->endEdit(param_reload);
+			}
 		}
 		if (id == param_editor_width && view_) {
 			view_->request_width(int32(plain));
@@ -939,8 +961,8 @@ private:
 		for (const auto& [id, value] : values) {
 			if (id >= EXTRA_PARAM_ID) { continue; }
 			const auto r = range_of(id);
-			const auto flags = id == param_violations || id == param_track || id == param_instances || id == param_voices || id == param_connected || id == param_editor || id == param_editor_ticks || id == param_editor_reads || id == param_tempo || id == param_beats || id == param_transport ? ParameterInfo::kIsReadOnly : ParameterInfo::kCanAutomate;
-			static constexpr std::array<const char*, param_count> names{"gain", "stall_ms", "violations", "track", "ports", "channels", "extra_params", "instances", "note_inputs", "voices", "connected", "ui_value", "editor", "editor_ticks", "editor_reads", "editor_width", "tempo", "beats", "transport"};
+			const auto flags = id == param_violations || id == param_track || id == param_instances || id == param_voices || id == param_connected || id == param_editor || id == param_editor_ticks || id == param_editor_reads || id == param_tempo || id == param_beats || id == param_transport || id == param_created ? ParameterInfo::kIsReadOnly : ParameterInfo::kCanAutomate;
+			static constexpr std::array<const char*, param_count> names{"gain", "stall_ms", "violations", "track", "ports", "channels", "extra_params", "instances", "note_inputs", "voices", "connected", "ui_value", "editor", "editor_ticks", "editor_reads", "editor_width", "tempo", "beats", "transport", "reload", "created"};
 			parameters.addParameter(new RangeParameter(u16(names[id]).c_str(), id, nullptr, r.min, r.max, r.min, r.step_count, flags))->setNormalized(value);
 		}
 		for (uint32 i = 0; i < count; i++) {
