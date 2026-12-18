@@ -26,7 +26,7 @@ static constexpr auto PARAM_EXTRA_PARAMS = scuff::idx::param{6};
 static constexpr auto PARAM_INSTANCES    = scuff::idx::param{7};
 static constexpr auto PARAM_CONNECTED    = scuff::idx::param{10};
 static constexpr auto PARAM_UI_VALUE     = scuff::idx::param{11};
-static constexpr auto FIXED_PARAMS       = size_t{22};
+static constexpr auto FIXED_PARAMS       = size_t{24};
 
 // The value a VST3 parameter has in scuff: normalized, or for a stepped parameter, the step.
 // gain is 0..2, so its normalized value is half of it.

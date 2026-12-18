@@ -13,8 +13,10 @@ static constexpr auto PARAM_TRACK      = scuff::idx::param{3};
 static constexpr auto PARAM_TEMPO      = scuff::idx::param{16};
 static constexpr auto PARAM_BEATS      = scuff::idx::param{17};
 static constexpr auto PARAM_TRANSPORT  = scuff::idx::param{18};
+static constexpr auto PARAM_BAR        = scuff::idx::param{22};
+static constexpr auto PARAM_SECONDS    = scuff::idx::param{23};
 
-// The tempo and beats parameters are normalized: value / max.
+// The tempo, beats, bar and seconds parameters are normalized: value / max.
 static constexpr auto MAX_TEMPO = 1000.0;
 static constexpr auto MAX_BEATS = 1e6;
 
@@ -36,6 +38,11 @@ auto make_transport(uint32_t flags, double tempo, double beats) -> scuff::events
 	return t;
 }
 
+[[nodiscard]]
+auto to_beattime(double beats) -> scuff::events::beattime { return scuff::events::beattime(beats * double(scuff::events::BEATTIME_FACTOR)); }
+[[nodiscard]]
+auto to_sectime(double seconds) -> scuff::events::sectime { return scuff::events::sectime(seconds * double(scuff::events::SECTIME_FACTOR)); }
+
 // A VST3 effect in a running group.
 struct running_rig {
 	test::rig rig;
@@ -56,6 +63,8 @@ struct running_rig {
 	[[nodiscard]] auto tempo() const -> double { return value(PARAM_TEMPO) * MAX_TEMPO; }
 	[[nodiscard]] auto beats() const -> double { return value(PARAM_BEATS) * MAX_BEATS; }
 	[[nodiscard]] auto transport() const -> int { return int(value(PARAM_TRANSPORT)); }
+	[[nodiscard]] auto bar() const -> double { return value(PARAM_BAR) * MAX_BEATS; }
+	[[nodiscard]] auto seconds() const -> double { return value(PARAM_SECONDS) * MAX_BEATS; }
 	// Processes until the plugin has seen something.
 	[[nodiscard]] auto sees(auto pred) -> bool { return host.process_until([&] { return pred(); }); }
 };
@@ -108,6 +117,77 @@ TEST_CASE("vst3 features: the plugin is told about the transport") {
 		CHECK(r.sees([&] { return r.transport() == 6 && r.tempo() == doctest::Approx(90.0); }));
 		// It said nothing about the beats this time.
 		CHECK(r.beats() == 0.0);
+	}
+	CHECK(r.value(PARAM_VIOLATIONS) == 0.0);
+}
+
+// The client says where the transport is only once. While it plays, the positions move on (see above), and when they pass
+// the end of the loop they go back to its start. The bar position moves on with them.
+TEST_CASE("vst3 features: the transport's positions wrap around the loop, and the bar moves on") {
+	using namespace scuff::events;
+	running_rig r;
+	// 120 bpm is 2 quarter notes a second. 3/4 time, with a bar starting at beat 3: bars start at 3, 6, 9...
+	auto t = make_transport(transport_flags_has_tempo | transport_flags_has_beats_timeline | transport_flags_has_time_signature | transport_flags_is_playing, 120.0, 0.0);
+	t.bar_start = to_beattime(3.0);
+	const auto seen_playing = [&](int transport) { return r.sees([&] { return r.transport() == transport && r.beats() > 0.0; }); };
+	// Every 8th block (reading the values takes a while), until `done`, or for up to 1000 blocks. A loop below is
+	// about 170 blocks long. The values are read between blocks, while the sandbox is idle, so they all come from the
+	// same one.
+	const auto each_block = [&](auto check, auto done) {
+		for (int i = 1; i <= 1000; i++) {
+			r.host.process();
+			if (i % 8 != 0) { continue; }
+			check();
+			if (done()) { return true; }
+		}
+		return false;
+	};
+	SUBCASE("looping: the beats and the seconds wrap around the loop") {
+		// The loop is half a beat long (a quarter of a second), from beat 4 (2 seconds.)
+		t.flags            |= transport_flags_is_loop_active;
+		t.song_pos_beats    = to_beattime(4.25);
+		t.loop_start_beats  = to_beattime(4.0);
+		t.loop_end_beats    = to_beattime(4.5);
+		SUBCASE("with a seconds timeline, which has its own loop") {
+			t.flags              |= transport_flags_has_seconds_timeline;
+			t.song_pos_seconds    = to_sectime(2.125);
+			t.loop_start_seconds  = to_sectime(2.0);
+			t.loop_end_seconds    = to_sectime(2.25);
+		}
+		SUBCASE("without a seconds timeline (the seconds come from the beats)") {}
+		r.send(t);
+		REQUIRE(seen_playing(5));
+		auto wraps = 0;
+		auto last  = r.beats();
+		CHECK(each_block([&] {
+			const auto beats = r.beats();
+			CHECK(beats >= 4.0);
+			CHECK(beats < 4.5);
+			// Seconds and beats wrap together (2 beats a second.) (The seconds are a whole number of samples.)
+			CHECK(r.seconds() == doctest::Approx(beats / 2.0).epsilon(1e-4));
+			CHECK(r.bar() == doctest::Approx(3.0));
+			if (beats < last) { wraps++; }
+			last = beats;
+		}, [&] { return wraps >= 3; }));
+	}
+	SUBCASE("not looping: the bar moves on when the position passes into the next one") {
+		t.song_pos_beats = to_beattime(5.5);
+		r.send(t);
+		REQUIRE(seen_playing(1));
+		CHECK(r.bar() == doctest::Approx(3.0));
+		CHECK(each_block([&] {
+			CHECK(r.bar() == doctest::Approx(r.beats() < 6.0 ? 3.0 : 6.0));
+			CHECK(r.seconds() == doctest::Approx(r.beats() / 2.0).epsilon(1e-4));
+		}, [&] { return r.beats() >= 6.25; }));
+	}
+	SUBCASE("a position which started after the end of the loop isn't in it, and doesn't wrap") {
+		t.flags           |= transport_flags_is_loop_active;
+		t.song_pos_beats   = to_beattime(5.0);
+		t.loop_start_beats = to_beattime(4.0);
+		t.loop_end_beats   = to_beattime(4.5);
+		r.send(t);
+		REQUIRE(seen_playing(5));
+		CHECK(each_block([&] { CHECK(r.beats() >= 5.0); }, [&] { return r.beats() >= 5.5; }));
 	}
 	CHECK(r.value(PARAM_VIOLATIONS) == 0.0);
 }

@@ -972,12 +972,25 @@ auto from_vst3(const device_service_audio& audio, const sv::Event& e) -> std::op
 
 // Transport /////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+// Where a position which has moved on from `start` to `pos` is, if the loop it's in goes from `loop_start` to
+// `loop_end`: when it passes the end it goes back to the start (as many times as it has to.) A position which started
+// at or after the end of the loop isn't in it, and doesn't wrap. Nor does anything if the loop makes no sense.
+[[nodiscard]] static
+auto wrap_into_loop(double start, double pos, double loop_start, double loop_end) -> double {
+	const auto length = loop_end - loop_start;
+	if (!(length > 0.0) || !std::isfinite(length) || start >= loop_end || pos < loop_end) {
+		return pos;
+	}
+	return loop_start + std::fmod(pos - loop_start, length);
+}
+
 static
 // The ProcessContext for this cycle, which is how a VST3 plugin is told about the transport: what the last transport
 // event the client sent said. While it's playing, the positions move on by the samples processed since that event, so
-// that a plugin's tempo-synced things keep going even if the client doesn't send one every cycle. (They don't wrap
-// around a loop, though: a client which loops has to say so.) Before the client has sent one, the transport is stopped
-// at the start.
+// that a plugin's tempo-synced things keep going even if the client doesn't send one every cycle. They go back to the
+// start of the loop when they pass its end (if it's looping), and the bar position moves on with them, by whole bars of
+// the time signature. (A client which changes the tempo or time signature while playing has to say so; tempo_inc is
+// ignored.) Before the client has sent one, the transport is stopped at the start.
 auto make_process_context(ez::audio_t, device_service_audio* audio) -> void {
 	auto& c  = audio->context;
 	const auto sr = c.sampleRate;
@@ -990,39 +1003,71 @@ auto make_process_context(ez::audio_t, device_service_audio* audio) -> void {
 	using namespace scuff::events;
 	const auto& t        = *audio->transport;
 	const auto playing   = (t.flags & transport_flags_is_playing) != 0;
+	const auto looping   = (t.flags & transport_flags_is_loop_active) != 0;
 	const auto has_tempo = (t.flags & transport_flags_has_tempo) != 0 && std::isfinite(t.tempo) && t.tempo > 0.0;
+	const auto has_beats = (t.flags & transport_flags_has_beats_timeline) != 0;
+	const auto has_secs  = (t.flags & transport_flags_has_seconds_timeline) != 0;
+	const auto has_tsig  = (t.flags & transport_flags_has_time_signature) != 0 && t.tsig_num > 0 && t.tsig_denom > 0;
 	const auto elapsed   = playing && sr > 0.0 ? double(audio->transport_age) / sr : 0.0; // Seconds.
 	const auto beats     = [](beattime b) { return double(b) / double(BEATTIME_FACTOR); };
-	if (playing)                                       { c.state |= sv::ProcessContext::kPlaying; }
-	if (t.flags & transport_flags_is_recording)        { c.state |= sv::ProcessContext::kRecording; }
-	if (t.flags & transport_flags_is_loop_active)      { c.state |= sv::ProcessContext::kCycleActive; }
+	const auto secs      = [](sectime s) { return double(s) / double(SECTIME_FACTOR); };
+	if (playing)                                { c.state |= sv::ProcessContext::kPlaying; }
+	if (t.flags & transport_flags_is_recording) { c.state |= sv::ProcessContext::kRecording; }
+	if (looping)                                { c.state |= sv::ProcessContext::kCycleActive; }
 	if (has_tempo) {
 		c.state |= sv::ProcessContext::kTempoValid;
 		c.tempo  = t.tempo;
 	}
-	if ((t.flags & transport_flags_has_time_signature) && t.tsig_num > 0 && t.tsig_denom > 0) {
+	if (has_tsig) {
 		c.state             |= sv::ProcessContext::kTimeSigValid;
 		c.timeSigNumerator   = t.tsig_num;
 		c.timeSigDenominator = t.tsig_denom;
 	}
-	if (t.flags & transport_flags_has_beats_timeline) {
+	// The position in beats (quarter notes), moved on, and wrapped around the loop.
+	const auto beats_start = beats(t.song_pos_beats);
+	auto beats_now         = beats_start + (has_tempo ? elapsed * t.tempo / 60.0 : 0.0);
+	if (looping) {
+		beats_now = wrap_into_loop(beats_start, beats_now, beats(t.loop_start_beats), beats(t.loop_end_beats));
+	}
+	if (has_beats) {
 		c.state            |= sv::ProcessContext::kProjectTimeMusicValid | sv::ProcessContext::kBarPositionValid;
-		c.projectTimeMusic  = beats(t.song_pos_beats) + (has_tempo ? elapsed * t.tempo / 60.0 : 0.0);
+		c.projectTimeMusic  = beats_now;
+		// The start of the bar the position is in now: bars are numerator x (4 / denominator) quarter notes long, from
+		// the start of the bar the client said. Without a time signature, it's just what the client said.
 		c.barPositionMusic  = beats(t.bar_start);
-		if (t.flags & transport_flags_is_loop_active) {
+		if (has_tsig) {
+			const auto bar_length = double(t.tsig_num) * 4.0 / double(t.tsig_denom);
+			const auto bars       = std::floor((beats_now - c.barPositionMusic) / bar_length);
+			if (std::isfinite(bars)) {
+				c.barPositionMusic += bars * bar_length;
+			}
+		}
+		if (looping) {
 			c.state          |= sv::ProcessContext::kCycleValid;
 			c.cycleStartMusic = beats(t.loop_start_beats);
 			c.cycleEndMusic   = beats(t.loop_end_beats);
 		}
 	}
-	// The position in samples is always given (VST3 has no flag for it), from the seconds timeline, or else from the
-	// beats timeline and the tempo, or else it's where the transport started playing from.
+	// The position in samples is always given (VST3 has no flag for it), from the seconds timeline (wrapped around the
+	// seconds of the loop, or else following the beats), or else from the beats timeline and the tempo, or else it's
+	// where the transport started playing from.
 	auto seconds = elapsed;
-	if (t.flags & transport_flags_has_seconds_timeline) {
-		seconds += double(t.song_pos_seconds) / double(SECTIME_FACTOR);
+	if (has_secs) {
+		const auto secs_start = secs(t.song_pos_seconds);
+		seconds = secs_start + elapsed;
+		if (looping) {
+			const auto loop_start = secs(t.loop_start_seconds);
+			const auto loop_end   = secs(t.loop_end_seconds);
+			if (loop_end > loop_start) {
+				seconds = wrap_into_loop(secs_start, seconds, loop_start, loop_end);
+			}
+			else if (has_beats && has_tempo) {
+				seconds = secs_start + (beats_now - beats_start) * 60.0 / t.tempo;
+			}
+		}
 	}
-	else if ((t.flags & transport_flags_has_beats_timeline) && has_tempo) {
-		seconds += beats(t.song_pos_beats) * 60.0 / t.tempo;
+	else if (has_beats && has_tempo) {
+		seconds = beats_now * 60.0 / t.tempo;
 	}
 	if (std::isfinite(seconds)) {
 		c.projectTimeSamples = Steinberg::Vst::TSamples(std::llround(seconds * sr));

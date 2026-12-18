@@ -61,6 +61,10 @@
 //                    takes that size; given one after, it asks the host for it (resizeView.) A host which gives it a
 //                    scale before attaching it has to ask its size afterwards (getSize), or it would make the window the
 //                    wrong size: attaching it without doing so is a violation.
+//  22 bar            read-only, 0..1e6: the start of the bar (barPositionMusic) in the last ProcessContext, in quarter
+//                    notes (0 if there was none.)
+//  23 seconds        read-only, 0..1e6: the position in samples (projectTimeSamples) in the last ProcessContext, as
+//                    seconds (0 if there was none.)
 // The read-only values come from the processor while the plug-in is running. The controller reports them in
 // getParamNormalized, as plain value / max (violations and instances / 1e9, voices / 64.)
 //
@@ -166,8 +170,8 @@ enum param_id : ParamID {
 	param_extra_params = 6, param_instances = 7, param_note_inputs = 8, param_voices = 9, param_connected = 10,
 	param_ui_value = 11, param_editor = 12, param_editor_ticks = 13, param_editor_reads = 14, param_editor_width = 15,
 	param_tempo = 16, param_beats = 17, param_transport = 18, param_reload = 19, param_created = 20,
-	param_editor_scale = 21,
-	param_count = 22,
+	param_editor_scale = 21, param_bar = 22, param_seconds = 23,
+	param_count = 24,
 };
 constexpr ParamID EXTRA_PARAM_ID      = 100;
 constexpr uint32 MAX_EXTRA_PARAMS     = 64;
@@ -212,6 +216,8 @@ auto range_of(ParamID id) -> param_range {
 		case param_reload:       return {0.0, 1.0, 1};
 		case param_created:      return {0.0, MAX_COUNT, 0};
 		case param_editor_scale: return {0.0, MAX_EDITOR_SCALE, 0};
+		case param_bar:          return {0.0, MAX_BEATS, 0};
+		case param_seconds:      return {0.0, MAX_BEATS, 0};
 		default:                 return {0.0, MAX_EXTRA_VALUE, 0};
 	}
 }
@@ -248,6 +254,8 @@ struct shared_block {
 	// What the last ProcessContext said (see the tempo, beats and transport parameters.)
 	std::atomic<double> tempo = 0.0;
 	std::atomic<double> beats = 0.0;
+	std::atomic<double> bar = 0.0;
+	std::atomic<double> seconds = 0.0;
 	std::atomic_int transport = 0;
 };
 
@@ -584,9 +592,13 @@ private:
 		if (!c) {
 			shared_->tempo = 0.0;
 			shared_->beats = 0.0;
+			shared_->bar = 0.0;
+			shared_->seconds = 0.0;
 			shared_->transport = 0;
 			return;
 		}
+		shared_->bar     = (c->state & ProcessContext::kBarPositionValid) ? c->barPositionMusic : 0.0;
+		shared_->seconds = c->sampleRate > 0.0 ? double(c->projectTimeSamples) / c->sampleRate : 0.0;
 		shared_->tempo = (c->state & ProcessContext::kTempoValid) ? c->tempo : 0.0;
 		shared_->beats = (c->state & ProcessContext::kProjectTimeMusicValid) ? c->projectTimeMusic : 0.0;
 		shared_->transport =
@@ -866,6 +878,8 @@ public:
 		add_param(param_reload,       "reload",       0.0, ParameterInfo::kCanAutomate);
 		add_param(param_created,      "created",      0.0, ParameterInfo::kIsReadOnly);
 		add_param(param_editor_scale, "editor_scale", 0.0, ParameterInfo::kIsReadOnly);
+		add_param(param_bar,          "bar",          0.0, ParameterInfo::kIsReadOnly);
+		add_param(param_seconds,      "seconds",      0.0, ParameterInfo::kIsReadOnly);
 		return kResultOk;
 	}
 	tresult PLUGIN_API terminate() override {
@@ -933,6 +947,8 @@ public:
 			case param_transport:    return to_normalized(id, shared_ ? double(shared_->transport.load()) : 0.0);
 			case param_created:      return to_normalized(id, double(created_instances.load()));
 			case param_editor_scale: return to_normalized(id, editor_.scale);
+			case param_bar:          return to_normalized(id, shared_ ? shared_->bar.load() : 0.0);
+			case param_seconds:      return to_normalized(id, shared_ ? shared_->seconds.load() : 0.0);
 			default:               return EditController::getParamNormalized(id);
 		}
 	}
@@ -1061,8 +1077,8 @@ private:
 		for (const auto& [id, value] : values) {
 			if (id >= EXTRA_PARAM_ID) { continue; }
 			const auto r = range_of(id);
-			const auto flags = id == param_violations || id == param_track || id == param_instances || id == param_voices || id == param_connected || id == param_editor || id == param_editor_ticks || id == param_editor_reads || id == param_tempo || id == param_beats || id == param_transport || id == param_created || id == param_editor_scale ? ParameterInfo::kIsReadOnly : ParameterInfo::kCanAutomate;
-			static constexpr std::array<const char*, param_count> names{"gain", "stall_ms", "violations", "track", "ports", "channels", "extra_params", "instances", "note_inputs", "voices", "connected", "ui_value", "editor", "editor_ticks", "editor_reads", "editor_width", "tempo", "beats", "transport", "reload", "created", "editor_scale"};
+			const auto flags = id == param_violations || id == param_track || id == param_instances || id == param_voices || id == param_connected || id == param_editor || id == param_editor_ticks || id == param_editor_reads || id == param_tempo || id == param_beats || id == param_transport || id == param_created || id == param_editor_scale || id == param_bar || id == param_seconds ? ParameterInfo::kIsReadOnly : ParameterInfo::kCanAutomate;
+			static constexpr std::array<const char*, param_count> names{"gain", "stall_ms", "violations", "track", "ports", "channels", "extra_params", "instances", "note_inputs", "voices", "connected", "ui_value", "editor", "editor_ticks", "editor_reads", "editor_width", "tempo", "beats", "transport", "reload", "created", "editor_scale", "bar", "seconds"};
 			parameters.addParameter(new RangeParameter(u16(names[id]).c_str(), id, nullptr, r.min, r.max, r.min, r.step_count, flags))->setNormalized(value);
 		}
 		for (uint32 i = 0; i < count; i++) {
