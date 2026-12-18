@@ -1476,7 +1476,7 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::fil
 	auto clap_dev                    = clap::device{};
 	dev.id                           = dev_id;
 	dev.type                         = plugin_type::clap;
-	dev.service->shm = make_shm_device(ez::main, app->shm_sbox.seg.id, dev_id, get_audio_config(*app));
+	dev.service->shm = make_shm_device(ez::main, app->options.sbox_shmid, dev_id, get_audio_config(*app));
 	clap_dev.service.audio_port_info = retrieve_audio_port_info(ez::main, iface.plugin);
 	const auto audio_in_count    = clap_dev.service.audio_port_info->inputs.size();
 	const auto audio_out_count   = clap_dev.service.audio_port_info->outputs.size();

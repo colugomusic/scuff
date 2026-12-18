@@ -312,6 +312,9 @@ auto run_fds(ez::main_t, sbox::device_service* service) -> void {
 // The shared memory is removed when it is no longer used, unless the device is created successfully in sandbox mode.
 // Then it belongs to the client, which removes it when it's done with it. (Until the client hears that the device
 // was created it doesn't know that the shared memory exists, so if creation fails then nobody else would remove it.)
+// `sbox_shmid` is the sandbox's ID (options.sbox_shmid), which every device's shared memory ID starts with. In sandbox
+// mode it's the ID of the sandbox's own shared memory. In the other modes, which have none, it's made up for the
+// process (see use_own_shm_ids in main.cpp.)
 auto make_shm_device(ez::main_t, std::string_view sbox_shmid, id::device dev_id, const audio_config& config) -> shm::device {
 	return shm::create_device(shm::make_device_id(sbox_shmid, dev_id), true, config);
 }

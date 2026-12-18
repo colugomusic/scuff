@@ -208,9 +208,28 @@ auto sandbox(sbox::app* app) -> int {
 }
 
 static
-auto gui_test(sbox::app* app) -> int {
+// For the modes which run without a client (GUI tests and the sandbox's own tests.) There's no sandbox shared memory then,
+// but each device still has shared memory of its own, whose ID starts with the sandbox's (see make_shm_device), and
+// which goes in the client's folder where shared memory is emulated (Windows: see get_shared_dir.) The process makes up
+// both, as if it were a client of its own:
+// - the IDs start with "scuff+<pid>", like a client's, so that processes can run side by side, and so that if one is
+//   killed before it can remove its shared memory, the next client to start removes it, the way it removes what a
+//   crashed client left (see cleanup_dead_shm and cleanup_shm_emulation_folders in client.cpp.)
+// - the emulation folder is made here, because the client which would have made it isn't there.
+// Anything which is already there with one of these IDs was left by a dead process which had this one's ID, so it's
+// removed.
+auto use_own_shm_ids(sbox::app* app, int pid, std::string_view mode) -> void {
+	app->options.client_pid = std::to_string(pid);
+	app->options.sbox_shmid = std::format("scuff+{}+{}", pid, mode);
+	std::filesystem::create_directories(shm::get_shm_emulation_process_dir(fu::detail::os::get_data_home_dir(), app->options.client_pid));
+	bip::shared_memory_object::remove(shm::make_device_id(app->options.sbox_shmid, id::device{1}).c_str());
+}
+
+static
+auto gui_test(sbox::app* app, int pid) -> int {
 	fu::log(std::format("INFO: gui_file: {}", scuff::util::path_to_utf8(app->options.gui_file)));
 	app->main_thread_id = std::this_thread::get_id();
+	use_own_shm_ids(app, pid, "gui-test");
 	auto on_window_closed = [app]{
 		app->schedule_terminate = true;
 	};
@@ -238,7 +257,7 @@ auto gui_test(sbox::app* app) -> int {
 
 static
 auto run_tests(sbox::app* app, int pid) -> int {
-	app->options.sbox_shmid = "scuff-sbox-test+" + std::to_string(pid);
+	use_own_shm_ids(app, pid, "test");
 	doctest::Context ctx;
 	return ctx.run();
 }
@@ -292,7 +311,7 @@ auto go(int argc, char** argv) -> int {
 		app.mode        = get_mode(app);
 		app.window_icon = make_window_icon();
 		if (app.mode == sbox::mode::sandbox)  { return sandbox(&app); }
-		if (app.mode == sbox::mode::gui_test) { return gui_test(&app); }
+		if (app.mode == sbox::mode::gui_test) { return gui_test(&app, pid); }
 		if (app.mode == sbox::mode::test)     { return run_tests(&app, pid); }
 	}
 	catch (const std::exception& err) {
