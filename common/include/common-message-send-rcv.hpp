@@ -6,6 +6,7 @@
 #include <cstring>
 #include <deque>
 #include <format>
+#include <memory_resource>
 #include <stdexcept>
 #include <vector>
 #include <cs_plain_guarded.h>
@@ -38,17 +39,22 @@ struct sender {
 			if (local_queue->empty()) {
 				return;
 			}
-			auto data = serialize(local_queue->front());
+			// The message is serialized straight into the send buffer, after room for its size, which is filled in
+			// once it's known. (The same bytes as serializing it on its own and then serializing those bytes, without
+			// a temporary buffer for every message. The send buffer keeps its capacity from one message to the next.)
+			buffer_.resize(sizeof(size_t));
+			serialize(local_queue->front(), &buffer_);
 			local_queue->pop_front();
-			if (data.empty() || data.size() > MAX_MSG_SIZE) {
+			const size_t msg_size = buffer_.size() - sizeof(size_t);
+			if (msg_size == 0 || msg_size > MAX_MSG_SIZE) {
 				// The receiver would take this to mean that the stream is corrupt, and it could never find the start of
 				// the next message again. So it isn't sent at all. Whoever sends something this big has to be told
 				// some other way (see take_errors.)
-				errors_.push_back(std::format("A message of {} bytes is too big to send. The limit is {} bytes.", data.size(), size_t(MAX_MSG_SIZE)));
+				errors_.push_back(std::format("A message of {} bytes is too big to send. The limit is {} bytes.", msg_size, size_t(MAX_MSG_SIZE)));
+				buffer_.clear();
 				continue;
 			}
-			buffer_.clear();
-			serialize(data, &buffer_);
+			std::memcpy(buffer_.data(), &msg_size, sizeof(size_t));
 			bytes_remaining_ = buffer_.size();
 		}
 	}
@@ -61,7 +67,12 @@ private:
 	std::vector<std::string> errors_;
 	std::vector<std::byte> buffer_;
 	size_t bytes_remaining_ = 0;
-	lg::plain_guarded<std::deque<MsgT>> local_queue_;
+	// Messages are queued and dequeued all the time (every event is one), and a message is too big for a deque to put
+	// more than one in a block (so a plain deque allocates for every message.) The blocks come from a pool instead, so
+	// they are reused. The pool is only used by the queue, and the queue is only touched under its lock, so it doesn't
+	// need its own synchronization. (It has to be declared before the queue, which uses it until it's destroyed.)
+	std::pmr::unsynchronized_pool_resource local_queue_pool_;
+	lg::plain_guarded<std::pmr::deque<MsgT>> local_queue_{&local_queue_pool_};
 };
 
 template <typename MsgT>

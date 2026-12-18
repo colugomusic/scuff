@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <memory_resource>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -73,7 +74,11 @@ private:
 	};
 	mutable std::mutex mutex_;
 	size_t next_id_ = 0;
-	std::unordered_map<size_t, entry> entries_;
+	// An entry is put in for every request which is waiting for an answer, and taken out again when the answer arrives,
+	// so the map's nodes come from a pool which reuses them. The table is only touched under mutex_, so the pool doesn't
+	// need its own synchronization. (It has to be declared before the map, which uses it until it's destroyed.)
+	std::pmr::unsynchronized_pool_resource pool_;
+	std::pmr::unordered_map<size_t, entry> entries_{&pool_};
 };
 
 // Removes the value in the slot and invokes it, if there is one.

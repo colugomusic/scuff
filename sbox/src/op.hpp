@@ -2,7 +2,9 @@
 
 #include "clap.hpp"
 #include <format>
+#include <array>
 #include <map>
+#include <memory_resource>
 #include <set>
 #pragma warning(push, 0)
 #include <immer/vector_transient.hpp>
@@ -23,8 +25,12 @@ auto get_device_type(const sbox::app& app, id::device dev_id) -> plugin_type {
 [[nodiscard]] static
 auto make_device_processing_order(immer::table<device> devices) -> immer::vector<id::device> {
 	// Ordered containers, so that the result is the same for the same connections, always.
-	std::map<id::device, std::set<id::device>> successors;
-	std::map<id::device, size_t> unprocessed_inputs;
+	// They are all thrown away at the end, so their nodes come from one arena which is let go of all at once. The
+	// arena starts on the stack, which is enough for a few dozen devices, and goes to the heap past that.
+	std::array<std::byte, 8192> arena_buffer;
+	std::pmr::monotonic_buffer_resource arena{arena_buffer.data(), arena_buffer.size()};
+	std::pmr::map<id::device, std::pmr::set<id::device>> successors{&arena};
+	std::pmr::map<id::device, size_t> unprocessed_inputs{&arena};
 	for (const auto& dev : devices) {
 		successors[dev.id];
 		unprocessed_inputs[dev.id];
@@ -38,11 +44,11 @@ auto make_device_processing_order(immer::table<device> devices) -> immer::vector
 			}
 		}
 	}
-	std::set<id::device> ready;
+	std::pmr::set<id::device> ready{&arena};
 	for (const auto& [id, count] : unprocessed_inputs) {
 		if (count == 0) { ready.insert(id); }
 	}
-	std::set<id::device> done;
+	std::pmr::set<id::device> done{&arena};
 	immer::vector_transient<id::device> order;
 	while (done.size() < unprocessed_inputs.size()) {
 		if (ready.empty()) {
