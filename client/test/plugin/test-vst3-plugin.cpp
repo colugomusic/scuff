@@ -84,6 +84,7 @@
 #include "public.sdk/source/vst/utility/stringconvert.h"
 #include "public.sdk/source/vst/vstaudioeffect.h"
 #include "public.sdk/source/vst/vsteditcontroller.h"
+#include <array>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -762,7 +763,7 @@ private:
 			if (id >= EXTRA_PARAM_ID) { continue; }
 			const auto r = range_of(id);
 			const auto flags = id == param_violations || id == param_track || id == param_instances || id == param_voices || id == param_connected ? ParameterInfo::kIsReadOnly : ParameterInfo::kCanAutomate;
-			const auto names = std::array{"gain", "stall_ms", "violations", "track", "ports", "channels", "extra_params", "instances", "note_inputs", "voices", "connected", "ui_value"};
+			static constexpr std::array<const char*, 12> names{"gain", "stall_ms", "violations", "track", "ports", "channels", "extra_params", "instances", "note_inputs", "voices", "connected", "ui_value"};
 			parameters.addParameter(new RangeParameter(u16(names[id]).c_str(), id, nullptr, r.min, r.max, r.min, r.step_count, flags))->setNormalized(value);
 		}
 		for (uint32 i = 0; i < count; i++) {
