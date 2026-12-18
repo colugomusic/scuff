@@ -7,6 +7,7 @@
 #include "common-util.hpp"
 #include "common-visit.hpp"
 #include "data.hpp"
+#include "note-routing.hpp"
 #include "os.hpp"
 #include <fulog.hpp>
 #include <algorithm>
@@ -211,6 +212,7 @@ auto get_extension(ez::safe_t, const device_host_data& hd, std::string_view exte
 	if (extension_id == std::string_view{CLAP_EXT_GUI})                 { return &iface_host.gui; }
 	if (extension_id == std::string_view{CLAP_EXT_LATENCY})             { return &iface_host.latency; }
 	if (extension_id == std::string_view{CLAP_EXT_LOG})                 { return &iface_host.log; }
+	if (extension_id == std::string_view{CLAP_EXT_NOTE_PORTS})          { return &iface_host.note_ports; }
 	if (extension_id == std::string_view{CLAP_EXT_PARAMS})              { return &iface_host.params; }
 	if (extension_id == std::string_view{CLAP_EXT_PRESET_LOAD})         { return nullptr; } // Not implemented yet &iface.preset_load;
 	if (extension_id == std::string_view{CLAP_EXT_PRESET_LOAD_COMPAT})  { return nullptr; } // Not implemented yet &iface.preset_load;
@@ -352,9 +354,18 @@ auto convert_input_events(ez::safe_t, const sbox::device& dev, const clap::devic
 		}
 		// An event which is timed to happen after the end of the vector would never be seen by a plugin.
 		std::visit([frames](auto& e) { e.header.time = std::min(e.header.time, frames > 0 ? frames - 1 : 0u); }, event);
+		// A note or MIDI event goes to one of the plugin's note ports, in a dialect the port supports.
+		if (note_routing::is_note_event(event)) {
+			const auto& dialects = clap_dev.service.note_port_info->input_dialects;
+			auto routed = note_routing::route({dialects.data(), dialects.size()}, event);
+			if (!routed) {
+				continue;
+			}
+			event = *routed;
+		}
 		try {
 			auto converted = scuff::events::clap::from_scuff(event, fns);
-			if (const auto sysex = std::get_if<scuff::events::midi_sysex>(&source[i])) {
+			if (const auto sysex = std::get_if<scuff::events::midi_sysex>(&source[i]); sysex && std::holds_alternative<clap_event_midi_sysex_t>(converted)) {
 				// The bytes of a sysex event have to be somewhere which lasts until the plugin has processed it.
 				// The copy we made isn't, but the original is.
 				std::get<clap_event_midi_sysex_t>(converted).buffer = sysex->buffer;
@@ -937,11 +948,63 @@ auto init_audio(ez::main_t, sbox::app* app, id::device dev_id) -> bool {
 	return all_ports_fit;
 }
 
+// The dialects a host can give a plugin notes in. (scuff passes all of them on, see note_routing.)
+static constexpr uint32_t SUPPORTED_NOTE_DIALECTS =
+	CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI | CLAP_NOTE_DIALECT_MIDI_MPE | CLAP_NOTE_DIALECT_MIDI2;
+
+[[nodiscard]] static
+// Asks the plugin about its note ports. Only the first MAX_NOTE_PORTS in each direction are kept (a count which no
+// real plugin would have is a bug in the plugin.) Returns false if some had to be left out.
+auto retrieve_note_port_info(ez::main_t, const iface_plugin& iface, note_port_info* out) -> bool {
+	*out = {};
+	if (!iface.note_ports) {
+		return true;
+	}
+	const auto input_count  = iface.note_ports->count(iface.plugin, true);
+	const auto output_count = iface.note_ports->count(iface.plugin, false);
+	// A port whose info the plugin won't give us is kept (so the indices of the others don't change) but it doesn't
+	// support any dialect, so nothing is sent to it.
+	const auto get = [&iface](uint32_t index, bool is_input) {
+		clap_note_port_info_t info{};
+		if (!iface.note_ports->get(iface.plugin, index, is_input, &info)) {
+			info    = {};
+			info.id = CLAP_INVALID_ID;
+		}
+		// The plugin might not have terminated it.
+		info.name[CLAP_NAME_SIZE - 1] = '\0';
+		return info;
+	};
+	for (uint32_t i = 0; i < std::min<uint32_t>(input_count, MAX_NOTE_PORTS); i++) {
+		out->inputs.push_back(get(i, true));
+		out->input_dialects.push_back(out->inputs.back().supported_dialects);
+	}
+	for (uint32_t i = 0; i < std::min<uint32_t>(output_count, MAX_NOTE_PORTS); i++) {
+		out->outputs.push_back(get(i, false));
+	}
+	return input_count <= MAX_NOTE_PORTS && output_count <= MAX_NOTE_PORTS;
+}
+
+[[nodiscard]] static
+auto to_scuff(const std::vector<clap_note_port_info_t>& ports) -> std::vector<scuff::note_port_info> {
+	std::vector<scuff::note_port_info> out;
+	for (const auto& port : ports) {
+		scuff::note_port_info info;
+		info.id                 = port.id;
+		info.supported_dialects = port.supported_dialects;
+		info.preferred_dialect  = port.preferred_dialect;
+		info.name               = std::string(port.name, strnlen(port.name, CLAP_NAME_SIZE));
+		out.push_back(std::move(info));
+	}
+	return out;
+}
+
 [[nodiscard]] static
 auto make_device_port_info(ez::main_t, const clap::device& clap_dev) -> device_port_info {
 	scuff::device_port_info info;
 	info.audio_input_port_count  = clap_dev.service.audio_port_info->inputs.size();
 	info.audio_output_port_count = clap_dev.service.audio_port_info->outputs.size();
+	info.note_inputs             = to_scuff(clap_dev.service.note_port_info->inputs);
+	info.note_outputs            = to_scuff(clap_dev.service.note_port_info->outputs);
 	return info;
 }
 
@@ -981,6 +1044,52 @@ auto rescan_audio_ports(ez::main_t, sbox::app* app, id::device dev_id, uint32_t 
 	if (!init_audio(ez::main, app, dev_id)) {
 		app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("Device '{}' has more than {} audio ports. Only the first {} are used.", *dev.name, MAX_AUDIO_PORTS, MAX_AUDIO_PORTS)});
 	}
+	fu::debug_log("msg out -> device_port_info");
+	app->msgs_out.lock()->push_back(scuff::msg::out::device_port_info{dev_id.value, make_device_port_info(ez::main, *app, dev_id)});
+}
+
+static
+auto rescan_note_ports(ez::main_t, sbox::app* app, id::device dev_id, uint32_t flags) -> void {
+	const auto found = app->model.read(ez::main).clap_devices.find(dev_id);
+	if (!found) {
+		// The plugin is still being created (e.g. it asked from inside init().) Its ports are read once it has been.
+		return;
+	}
+	const auto dev = *found;
+	// The plugin is asked first, not while the model is being updated, because the plugin can call back into the host.
+	auto info                = note_port_info{};
+	const auto all_ports_fit = retrieve_note_port_info(ez::main, dev.iface->plugin, &info);
+	if (is_flag_set(flags, CLAP_NOTE_PORTS_RESCAN_ALL)) {
+		if (is_active(ez::main, dev)) {
+			app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("Device '{}' tried to rescan note ports while it is still active!", *dev.name)});
+			return;
+		}
+		if (!all_ports_fit) {
+			app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("Device '{}' has more than {} note ports. Only the first {} are used.", *dev.name, MAX_NOTE_PORTS, MAX_NOTE_PORTS)});
+		}
+	}
+	else if (is_flag_set(flags, CLAP_NOTE_PORTS_RESCAN_NAMES)) {
+		// Only the names can change while the plugin is active. Anything else it says is ignored, because the audio
+		// thread may be routing events with the ports it had.
+		auto names_only = *dev.service.note_port_info;
+		const auto copy_names = [](const std::vector<clap_note_port_info_t>& from, std::vector<clap_note_port_info_t>* to) {
+			for (size_t i = 0; i < std::min(from.size(), to->size()); i++) {
+				std::copy(std::begin(from[i].name), std::end(from[i].name), std::begin((*to)[i].name));
+			}
+		};
+		copy_names(info.inputs, &names_only.inputs);
+		copy_names(info.outputs, &names_only.outputs);
+		info = std::move(names_only);
+	}
+	else {
+		return;
+	}
+	app->model.update_publish(ez::main, [dev_id, info = std::move(info)](model&& m) {
+		auto clap_dev = m.clap_devices.at(dev_id);
+		clap_dev.service.note_port_info = info;
+		m.clap_devices = m.clap_devices.insert(clap_dev);
+		return m;
+	});
 	fu::debug_log("msg out -> device_port_info");
 	app->msgs_out.lock()->push_back(scuff::msg::out::device_port_info{dev_id.value, make_device_port_info(ez::main, *app, dev_id)});
 }
@@ -1419,6 +1528,20 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 			clap::log(ez::safe, hd.service, severity, msg);
 		});
 	};
+	// NOTE PORTS _______________________________________________________________
+	host_data->iface.note_ports.supported_dialects = [](const clap_host* host) -> uint32_t {
+		return SUPPORTED_NOTE_DIALECTS;
+	};
+	host_data->iface.note_ports.rescan = [](const clap_host* host, uint32_t flags) -> void {
+		return guard_callback("note_ports.rescan", []{}, [&]{
+			const auto& hd = get_host_data(host);
+			// It's a main thread function, and it changes the model, which only the main thread may do.
+			if (hd.app->main_thread_id != std::this_thread::get_id()) {
+				return;
+			}
+			rescan_note_ports(ez::main, hd.app, hd.dev_id, flags);
+		});
+	};
 	// PARAMS ___________________________________________________________________
 	host_data->iface.params.clear = [](const clap_host* host, clap_id param_id, clap_param_clear_flags flags) -> void {
 		// I don't do anything with this yet
@@ -1536,6 +1659,7 @@ auto get_extensions(ez::main_t, clap::iface_plugin* iface) -> void {
 	iface->context_menu = scuff::get_plugin_ext<clap_plugin_context_menu_t>(*iface->plugin, CLAP_EXT_CONTEXT_MENU, CLAP_EXT_CONTEXT_MENU_COMPAT);
 	iface->gui          = scuff::get_plugin_ext<clap_plugin_gui_t>(*iface->plugin, CLAP_EXT_GUI);
 	iface->latency      = scuff::get_plugin_ext<clap_plugin_latency_t>(*iface->plugin, CLAP_EXT_LATENCY);
+	iface->note_ports   = scuff::get_plugin_ext<clap_plugin_note_ports_t>(*iface->plugin, CLAP_EXT_NOTE_PORTS);
 	iface->params       = scuff::get_plugin_ext<clap_plugin_params_t>(*iface->plugin, CLAP_EXT_PARAMS);
 	iface->render       = scuff::get_plugin_ext<clap_plugin_render_t>(*iface->plugin, CLAP_EXT_RENDER);
 	iface->track_info   = scuff::get_plugin_ext<clap_plugin_track_info_t>(*iface->plugin, CLAP_EXT_TRACK_INFO, CLAP_EXT_TRACK_INFO_COMPAT);
@@ -1656,6 +1780,13 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::fil
 		throw std::runtime_error("The plugin has too many audio ports.");
 	}
 	publish_audio_port_counts(ez::main, dev.service->shm, *clap_dev.service.audio_port_info);
+	{
+		auto note_ports = note_port_info{};
+		if (!retrieve_note_port_info(ez::main, iface.plugin, &note_ports)) {
+			throw std::runtime_error("The plugin has too many note ports.");
+		}
+		clap_dev.service.note_port_info = std::move(note_ports);
+	}
 	clap_dev.id           = dev_id;
 	clap_dev.entry        = entry;
 	clap_dev.iface        = std::move(iface);

@@ -27,6 +27,20 @@
 // A negative 'ports' is a plugin which breaks the rules: it changes its ports in its next main thread callback, and
 // asks the host to rescan them, even though it's still active. The host has to refuse.
 //
+// Every plugin has one note input port (the note-ports extension), whose supported dialects are its 'note_dialects'
+// parameter (CLAP's clap_note_dialect flags: 1 = CLAP, 2 = MIDI, 4 = MIDI MPE, 8 = MIDI 2.0.) It starts out as CLAP and
+// MIDI. Zero means it has no note input port at all, like most audio effects. A change is made the same way as a change
+// to 'ports' (straight away if it can be, otherwise after a restart) and the plugin asks the host to rescan its note
+// ports. The port's name is "notes <dialects>". The synth also has a note output port.
+//
+// The synth is an instrument which plays the notes it's given (CLAP note on/off/choke events, MIDI 1.0 note on/off
+// messages, and MIDI 2.0 note on/off messages, if its port supports them; anything else is a violation.) Every output
+// channel is the gain times the sum of the velocities of the notes which are being held, so it's silent when no note
+// is. When a note stops, the synth says so with a note end event. When no note is being held, it asks to sleep
+// (CLAP_PROCESS_SLEEP), like a real instrument, so the host has to wake it up when a note comes in. Its read-only
+// 'voices' parameter is the number of notes being held, and 'last_dialect' is the dialect of the last note event it
+// was given. Notes are only played in process(): a note event which is given to params.flush is ignored.
+//
 // Every plugin has a read-only 'instances' parameter whose value is the number of plugin instances which are alive in
 // the process (created and not yet destroyed.) This is how the tests find out whether the host leaked one.
 //
@@ -74,13 +88,15 @@ std::atomic_int live_instances = 0;
 constexpr uint32_t STATE_MAGIC = 0x50544353; // 'SCTP'
 enum param_id : clap_id {
 	param_gain = 0, param_stall_ms = 1, param_violations = 2, param_track = 3, param_ports = 4, param_channels = 5, param_extra_params = 6,
-	param_instances = 7,
-	param_count = 8,
+	param_instances = 7, param_note_dialects = 8, param_voices = 9, param_last_dialect = 10,
+	param_count = 11,
 };
 constexpr clap_id EXTRA_PARAM_ID = 100;
 constexpr uint32_t MAX_EXTRA_PARAMS = 64;
 constexpr uint32_t MAX_PORTS        = 1000;
 constexpr uint32_t MAX_CHANNELS     = 64;
+constexpr uint32_t MAX_VOICES       = 64;
+constexpr uint32_t ALL_NOTE_DIALECTS = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI | CLAP_NOTE_DIALECT_MIDI_MPE | CLAP_NOTE_DIALECT_MIDI2;
 // The state's header: the magic number, then gain, stall_ms, ports, channels and extra_params. Then the value of each
 // extra parameter.
 constexpr size_t STATE_HEADER_SIZE = sizeof(uint32_t) + 5 * sizeof(double);
@@ -93,6 +109,14 @@ const clap_plugin_descriptor_t DESC_SLEEPY = {CLAP_VERSION_INIT, "scuff.test.sle
 const char* const SYNTH_FEATURES[] = {CLAP_PLUGIN_FEATURE_INSTRUMENT, CLAP_PLUGIN_FEATURE_STEREO, nullptr};
 const clap_plugin_descriptor_t DESC_SYNTH = {CLAP_VERSION_INIT, "scuff.test.synth", "Scuff Test Synth", "scuff", "", "", "", "1.0.0", "Test plugin", SYNTH_FEATURES};
 
+struct voice {
+	int32_t note_id;
+	int16_t port_index;
+	int16_t channel;
+	int16_t key;
+	double velocity;
+};
+
 struct test_plugin {
 	clap_plugin_t plugin;
 	const clap_host_t* host;
@@ -100,6 +124,7 @@ struct test_plugin {
 	const clap_host_track_info_t* host_track_info = nullptr;
 	const clap_host_audio_ports_t* host_audio_ports = nullptr;
 	const clap_host_params_t* host_params         = nullptr;
+	const clap_host_note_ports_t* host_note_ports = nullptr;
 	const clap_host_timer_support_t* host_timer_support = nullptr;
 	bool timer_reported = false;
 	std::atomic_uint32_t ports        = 1;
@@ -110,6 +135,13 @@ struct test_plugin {
 	std::atomic_int pending_ports        = -1;
 	std::atomic_int pending_channels     = -1;
 	std::atomic_int pending_extra_params = -1;
+	std::atomic_int pending_note_dialects = -1;
+	std::atomic_uint32_t note_dialects = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI;
+	// The notes being held (audio thread only, except when the plugin is deactivated.)
+	voice voices[MAX_VOICES];
+	uint32_t voice_count = 0;
+	std::atomic_uint32_t voices_held  = 0;
+	std::atomic_uint32_t last_dialect = 0;
 	// A change which the plugin is going to make in its next main thread callback, whether it's active or not (or -1.)
 	std::atomic_int rude_ports = -1;
 	std::mutex track_mutex;
@@ -145,6 +177,10 @@ auto apply_channels(test_plugin* t, uint32_t n) -> void {
 	t->channels = n;
 	if (t->host_audio_ports) { t->host_audio_ports->rescan(t->host, CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT | CLAP_AUDIO_PORTS_RESCAN_PORT_TYPE); }
 }
+auto apply_note_dialects(test_plugin* t, uint32_t n) -> void {
+	t->note_dialects = n;
+	if (t->host_note_ports) { t->host_note_ports->rescan(t->host, CLAP_NOTE_PORTS_RESCAN_ALL); }
+}
 auto apply_extra_params(test_plugin* t, uint32_t n) -> void {
 	t->extra_params = n;
 	if (t->host_params) { t->host_params->rescan(t->host, CLAP_PARAM_RESCAN_ALL); }
@@ -164,6 +200,7 @@ auto apply_pending(test_plugin* t) -> void {
 	if (const auto n = t->pending_ports.exchange(-1); n >= 0)        { apply_ports(t, uint32_t(n)); }
 	if (const auto n = t->pending_channels.exchange(-1); n >= 0)     { apply_channels(t, uint32_t(n)); }
 	if (const auto n = t->pending_extra_params.exchange(-1); n >= 0) { apply_extra_params(t, uint32_t(n)); }
+	if (const auto n = t->pending_note_dialects.exchange(-1); n >= 0) { apply_note_dialects(t, uint32_t(n)); }
 }
 auto change_ports(test_plugin* t, double value) -> void {
 	if (value < 0.0) {
@@ -178,6 +215,101 @@ auto change_channels(test_plugin* t, double value) -> void {
 }
 auto change_extra_params(test_plugin* t, double value) -> void {
 	change(t, &t->pending_extra_params, uint32_t(std::clamp(value, 0.0, double(MAX_EXTRA_PARAMS))), apply_extra_params);
+}
+auto change_note_dialects(test_plugin* t, double value) -> void {
+	change(t, &t->pending_note_dialects, uint32_t(std::clamp(value, 0.0, double(ALL_NOTE_DIALECTS))) & ALL_NOTE_DIALECTS, apply_note_dialects);
+}
+
+auto violation(test_plugin* t) -> void;
+
+// Notes
+auto start_note(test_plugin* t, int32_t note_id, int16_t port, int16_t channel, int16_t key, double velocity) -> void {
+	if (t->voice_count >= MAX_VOICES) { return; }
+	t->voices[t->voice_count++] = {note_id, port, channel, key, velocity};
+	t->voices_held = t->voice_count;
+}
+// Stops the notes which match (-1 matches anything) and says so with note end events.
+auto stop_notes(test_plugin* t, int32_t note_id, int16_t port, int16_t channel, int16_t key, uint32_t time, const clap_output_events_t* out) -> void {
+	const auto matches = [](auto wanted, auto value) { return wanted == -1 || wanted == value; };
+	for (uint32_t i = 0; i < t->voice_count;) {
+		const auto v = t->voices[i];
+		if (!matches(note_id, v.note_id) || !matches(port, v.port_index) || !matches(channel, v.channel) || !matches(key, v.key)) {
+			i++;
+			continue;
+		}
+		if (out) {
+			clap_event_note_t end{};
+			end.header     = {sizeof(end), time, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_END, 0};
+			end.note_id    = v.note_id;
+			end.port_index = v.port_index;
+			end.channel    = v.channel;
+			end.key        = v.key;
+			out->try_push(out, &end.header);
+		}
+		t->voices[i] = t->voices[--t->voice_count];
+	}
+	t->voices_held = t->voice_count;
+}
+// A note event which the plugin's port doesn't support, or which isn't for its port, is the host's mistake.
+auto check_note_event(test_plugin* t, int32_t port_index, uint32_t dialect, bool wildcard_allowed) -> bool {
+	const auto port_ok = port_index == 0 || (wildcard_allowed && port_index == -1);
+	if (!port_ok || !(t->note_dialects & dialect)) {
+		violation(t);
+		return false;
+	}
+	t->last_dialect = dialect & t->note_dialects;
+	return true;
+}
+auto handle_note_event(test_plugin* t, const clap_event_header_t* hdr, const clap_output_events_t* out) -> void {
+	switch (hdr->type) {
+		case CLAP_EVENT_NOTE_ON:
+		case CLAP_EVENT_NOTE_OFF:
+		case CLAP_EVENT_NOTE_CHOKE: {
+			const auto ev = reinterpret_cast<const clap_event_note_t*>(hdr);
+			if (!check_note_event(t, ev->port_index, CLAP_NOTE_DIALECT_CLAP, hdr->type != CLAP_EVENT_NOTE_ON)) { return; }
+			if (hdr->type == CLAP_EVENT_NOTE_ON) { start_note(t, ev->note_id, ev->port_index, ev->channel, ev->key, ev->velocity); }
+			else                                 { stop_notes(t, ev->note_id, ev->port_index, ev->channel, ev->key, hdr->time, out); }
+			return;
+		}
+		case CLAP_EVENT_NOTE_EXPRESSION: {
+			const auto ev = reinterpret_cast<const clap_event_note_expression_t*>(hdr);
+			check_note_event(t, ev->port_index, CLAP_NOTE_DIALECT_CLAP, true);
+			return;
+		}
+		case CLAP_EVENT_NOTE_END: {
+			// Only plugins send these.
+			violation(t);
+			return;
+		}
+		case CLAP_EVENT_MIDI: {
+			const auto ev = reinterpret_cast<const clap_event_midi_t*>(hdr);
+			if (!check_note_event(t, ev->port_index, CLAP_NOTE_DIALECT_MIDI | CLAP_NOTE_DIALECT_MIDI_MPE, false)) { return; }
+			const auto status  = ev->data[0] & 0xF0;
+			const auto channel = int16_t(ev->data[0] & 0x0F);
+			const auto key     = int16_t(ev->data[1]);
+			if (status == 0x90 && ev->data[2] > 0)           { start_note(t, -1, int16_t(ev->port_index), channel, key, ev->data[2] / 127.0); }
+			else if (status == 0x80 || status == 0x90)       { stop_notes(t, -1, int16_t(ev->port_index), channel, key, hdr->time, out); }
+			return;
+		}
+		case CLAP_EVENT_MIDI2: {
+			const auto ev = reinterpret_cast<const clap_event_midi2_t*>(hdr);
+			if (!check_note_event(t, ev->port_index, CLAP_NOTE_DIALECT_MIDI2, false)) { return; }
+			if ((ev->data[0] >> 28) != 0x4) { return; }
+			const auto status  = (ev->data[0] >> 16) & 0xF0;
+			const auto channel = int16_t((ev->data[0] >> 16) & 0x0F);
+			const auto key     = int16_t((ev->data[0] >> 8) & 0x7F);
+			if (status == 0x90)      { start_note(t, -1, int16_t(ev->port_index), channel, key, double(ev->data[1] >> 16) / 65535.0); }
+			else if (status == 0x80) { stop_notes(t, -1, int16_t(ev->port_index), channel, key, hdr->time, out); }
+			return;
+		}
+	}
+}
+auto is_note_event(const clap_event_header_t* hdr) -> bool {
+	switch (hdr->type) {
+		case CLAP_EVENT_NOTE_ON: case CLAP_EVENT_NOTE_OFF: case CLAP_EVENT_NOTE_CHOKE: case CLAP_EVENT_NOTE_END:
+		case CLAP_EVENT_NOTE_EXPRESSION: case CLAP_EVENT_MIDI: case CLAP_EVENT_MIDI2: return true;
+		default:                                                                      return false;
+	}
 }
 
 // Sends the sysex event back, reversed, from bytes which don't last.
@@ -195,13 +327,20 @@ auto echo_sysex(const clap_event_midi_sysex_t& in, const clap_output_events_t* o
 	std::memset(bytes, 0xEE, sizeof(bytes));
 }
 
-auto handle_events(test_plugin* t, const clap_input_events_t* events, const clap_output_events_t* out) -> void {
+// `in_process` is false for params.flush, where note events are ignored.
+auto handle_events(test_plugin* t, const clap_input_events_t* events, const clap_output_events_t* out, bool in_process) -> void {
 	if (!events) { return; }
 	for (uint32_t i = 0; i < events->size(events); i++) {
 		const auto hdr = events->get(events, i);
 		if (hdr->space_id != CLAP_CORE_EVENT_SPACE_ID) { continue; }
 		if (hdr->type == CLAP_EVENT_MIDI_SYSEX) {
-			echo_sysex(*reinterpret_cast<const clap_event_midi_sysex_t*>(hdr), out);
+			const auto ev = reinterpret_cast<const clap_event_midi_sysex_t*>(hdr);
+			if (ev->port_index != 0 || !(t->note_dialects & (CLAP_NOTE_DIALECT_MIDI | CLAP_NOTE_DIALECT_MIDI_MPE))) { violation(t); continue; }
+			echo_sysex(*ev, out);
+			continue;
+		}
+		if (is_note_event(hdr)) {
+			if (in_process && t->synth) { handle_note_event(t, hdr, out); }
 			continue;
 		}
 		if (hdr->type != CLAP_EVENT_PARAM_VALUE) { continue; }
@@ -210,6 +349,7 @@ auto handle_events(test_plugin* t, const clap_input_events_t* events, const clap
 		if (ev->param_id == param_ports)        { change_ports(t, ev->value); }
 		if (ev->param_id == param_channels)     { change_channels(t, ev->value); }
 		if (ev->param_id == param_extra_params) { change_extra_params(t, ev->value); }
+		if (ev->param_id == param_note_dialects) { change_note_dialects(t, ev->value); }
 		if (ev->param_id >= EXTRA_PARAM_ID && ev->param_id < EXTRA_PARAM_ID + MAX_EXTRA_PARAMS) {
 			t->extra_values[ev->param_id - EXTRA_PARAM_ID] = ev->value;
 		}
@@ -251,6 +391,25 @@ auto ports_get(const clap_plugin_t* p, uint32_t index, bool is_input, clap_audio
 }
 const clap_plugin_audio_ports_t EXT_AUDIO_PORTS = {ports_count, ports_get};
 
+// Note ports
+auto note_ports_count(const clap_plugin_t* p, bool is_input) -> uint32_t {
+	if (is_input) { return self(p)->note_dialects != 0 ? 1 : 0; }
+	return self(p)->synth ? 1 : 0;
+}
+auto note_ports_get(const clap_plugin_t* p, uint32_t index, bool is_input, clap_note_port_info_t* info) -> bool {
+	if (index >= note_ports_count(p, is_input)) { return false; }
+	const auto dialects = is_input ? self(p)->note_dialects.load() : uint32_t(CLAP_NOTE_DIALECT_CLAP);
+	info->id                 = index;
+	info->supported_dialects = dialects;
+	info->preferred_dialect  =
+		dialects & CLAP_NOTE_DIALECT_CLAP     ? CLAP_NOTE_DIALECT_CLAP :
+		dialects & CLAP_NOTE_DIALECT_MIDI     ? CLAP_NOTE_DIALECT_MIDI :
+		dialects & CLAP_NOTE_DIALECT_MIDI_MPE ? CLAP_NOTE_DIALECT_MIDI_MPE : CLAP_NOTE_DIALECT_MIDI2;
+	std::snprintf(info->name, sizeof(info->name), "notes %u", dialects);
+	return true;
+}
+const clap_plugin_note_ports_t EXT_NOTE_PORTS = {note_ports_count, note_ports_get};
+
 // Params
 auto params_count(const clap_plugin_t* p) -> uint32_t { return param_count + self(p)->extra_params; }
 auto params_get_info(const clap_plugin_t* p, uint32_t index, clap_param_info_t* info) -> bool {
@@ -276,6 +435,9 @@ auto params_get_info(const clap_plugin_t* p, uint32_t index, clap_param_info_t* 
 	if (index == param_channels)     { std::strcpy(info->name, "channels");     info->min_value = 1.0; info->max_value = MAX_CHANNELS;     info->default_value = 2.0; }
 	if (index == param_extra_params) { std::strcpy(info->name, "extra_params"); info->min_value = 0.0; info->max_value = MAX_EXTRA_PARAMS; info->default_value = 0.0; }
 	if (index == param_instances)    { std::strcpy(info->name, "instances");    info->flags = CLAP_PARAM_IS_READONLY; info->min_value = 0.0; info->max_value = 1e9; info->default_value = 0.0; }
+	if (index == param_note_dialects) { std::strcpy(info->name, "note_dialects"); info->min_value = 0.0; info->max_value = ALL_NOTE_DIALECTS; info->default_value = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI; }
+	if (index == param_voices)        { std::strcpy(info->name, "voices");        info->flags = CLAP_PARAM_IS_READONLY; info->min_value = 0.0; info->max_value = MAX_VOICES; info->default_value = 0.0; }
+	if (index == param_last_dialect)  { std::strcpy(info->name, "last_dialect");  info->flags = CLAP_PARAM_IS_READONLY; info->min_value = 0.0; info->max_value = ALL_NOTE_DIALECTS; info->default_value = 0.0; }
 	return true;
 }
 auto params_get_value(const clap_plugin_t* p, clap_id id, double* out) -> bool {
@@ -287,6 +449,9 @@ auto params_get_value(const clap_plugin_t* p, clap_id id, double* out) -> bool {
 	if (id == param_channels)     { *out = self(p)->channels;     return true; }
 	if (id == param_extra_params) { *out = self(p)->extra_params; return true; }
 	if (id == param_instances)    { *out = live_instances.load(); return true; }
+	if (id == param_note_dialects) { *out = self(p)->note_dialects; return true; }
+	if (id == param_voices)        { *out = self(p)->voices_held;   return true; }
+	if (id == param_last_dialect)  { *out = self(p)->last_dialect;  return true; }
 	if (id >= EXTRA_PARAM_ID && id < EXTRA_PARAM_ID + self(p)->extra_params) { *out = self(p)->extra_values[id - EXTRA_PARAM_ID]; return true; }
 	return false;
 }
@@ -304,7 +469,7 @@ auto params_value_to_text(const clap_plugin_t* p, clap_id id, double value, char
 	return true;
 }
 auto params_text_to_value(const clap_plugin_t*, clap_id, const char* text, double* out) -> bool { *out = std::atof(text); return true; }
-auto params_flush(const clap_plugin_t* p, const clap_input_events_t* in, const clap_output_events_t* out) -> void { handle_events(self(p), in, out); }
+auto params_flush(const clap_plugin_t* p, const clap_input_events_t* in, const clap_output_events_t* out) -> void { handle_events(self(p), in, out, false); }
 const clap_plugin_params_t EXT_PARAMS = {params_count, params_get_info, params_get_value, params_value_to_text, params_text_to_value, params_flush};
 
 // State
@@ -387,6 +552,10 @@ auto write_to_file(const std::filesystem::path& path, std::string_view text) -> 
 
 // Plugin
 auto violation(test_plugin* t) -> void { t->violations++; }
+auto clear_voices(test_plugin* t) -> void {
+	t->voice_count = 0;
+	t->voices_held = 0;
+}
 // Ask the host about the track, as "<name>|<rrggbbaa>".
 auto fetch_track_info(test_plugin* t) -> void {
 	std::string text;
@@ -421,6 +590,9 @@ auto init(const clap_plugin_t* p) -> bool {
 	t->host_track_info = static_cast<const clap_host_track_info_t*>(t->host->get_extension(t->host, CLAP_EXT_TRACK_INFO));
 	t->host_audio_ports = static_cast<const clap_host_audio_ports_t*>(t->host->get_extension(t->host, CLAP_EXT_AUDIO_PORTS));
 	t->host_params      = static_cast<const clap_host_params_t*>(t->host->get_extension(t->host, CLAP_EXT_PARAMS));
+	t->host_note_ports  = static_cast<const clap_host_note_ports_t*>(t->host->get_extension(t->host, CLAP_EXT_NOTE_PORTS));
+	// A host which has the extension has to support at least one dialect.
+	if (t->host_note_ports && t->host_note_ports->supported_dialects(t->host) == 0) { violation(t); }
 	fetch_track_info(t);
 	if (std::getenv("SCUFF_TEST_PLUGIN_TIMER")) {
 		t->host_timer_support = static_cast<const clap_host_timer_support_t*>(t->host->get_extension(t->host, CLAP_EXT_TIMER_SUPPORT));
@@ -457,6 +629,7 @@ auto deactivate(const clap_plugin_t* p) -> void {
 	const auto t = self(p);
 	if (!on_main_thread(t) || !t->active || t->processing) { violation(t); }
 	t->active = false;
+	clear_voices(t);
 	// The changes which were waiting for this.
 	apply_pending(t);
 }
@@ -471,22 +644,28 @@ auto stop_processing(const clap_plugin_t* p) -> void {
 	if (on_main_thread(t) || !t->processing) { violation(t); }
 	t->processing = false;
 }
-auto reset(const clap_plugin_t*) -> void {}
+auto reset(const clap_plugin_t* p) -> void {
+	const auto t = self(p);
+	if (!t->active) { violation(t); }
+	clear_voices(t);
+}
 auto process(const clap_plugin_t* p, const clap_process_t* proc) -> clap_process_status {
 	const auto t = self(p);
 	if (on_main_thread(t) || !t->processing) { violation(t); }
-	handle_events(t, proc->in_events, proc->out_events);
+	handle_events(t, proc->in_events, proc->out_events, true);
 	if (t->can_stall && t->stall_ms > 0.0) {
 		std::this_thread::sleep_for(std::chrono::microseconds(int64_t(t->stall_ms * 1000.0)));
 	}
 	if (t->synth) {
+		double velocities = 0.0;
+		for (uint32_t i = 0; i < t->voice_count; i++) { velocities += t->voices[i].velocity; }
 		for (uint32_t port = 0; port < proc->audio_outputs_count; port++) {
 			const auto& out = proc->audio_outputs[port];
 			for (uint32_t c = 0; c < out.channel_count; c++) {
-				std::fill(out.data32[c], out.data32[c] + proc->frames_count, float(t->gain));
+				std::fill(out.data32[c], out.data32[c] + proc->frames_count, float(t->gain * velocities));
 			}
 		}
-		return CLAP_PROCESS_CONTINUE;
+		return t->voice_count > 0 ? CLAP_PROCESS_CONTINUE : CLAP_PROCESS_SLEEP;
 	}
 	// Every port is its input times the gain.
 	for (uint32_t port = 1; port < std::min(proc->audio_inputs_count, proc->audio_outputs_count); port++) {
@@ -521,6 +700,7 @@ const clap_plugin_timer_support_t EXT_TIMER_SUPPORT = {timer_on_timer};
 auto get_extension(const clap_plugin_t*, const char* id) -> const void* {
 	if (!std::strcmp(id, CLAP_EXT_TIMER_SUPPORT)) { return &EXT_TIMER_SUPPORT; }
 	if (!std::strcmp(id, CLAP_EXT_AUDIO_PORTS)) { return &EXT_AUDIO_PORTS; }
+	if (!std::strcmp(id, CLAP_EXT_NOTE_PORTS))  { return &EXT_NOTE_PORTS; }
 	if (!std::strcmp(id, CLAP_EXT_PARAMS))      { return &EXT_PARAMS; }
 	if (!std::strcmp(id, CLAP_EXT_STATE))       { return &EXT_STATE; }
 	if (!std::strcmp(id, CLAP_EXT_TRACK_INFO))  { return &EXT_TRACK_INFO; }

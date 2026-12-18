@@ -28,6 +28,8 @@ static constexpr auto INVALID_INDEX             = SIZE_MAX;
 // The audio thread waits at most this many vector durations for the sandboxes.
 static constexpr auto CYCLE_TIMEOUT_VECTORS     = 8;
 static constexpr auto MAX_AUDIO_PORTS           = 16;
+// A device with more note ports than this (in either direction) only gets the first MAX_NOTE_PORTS of them.
+static constexpr auto MAX_NOTE_PORTS            = 64;
 static constexpr auto MIN_CYCLE_TIMEOUT_MS      = 20;
 static constexpr auto OFFLINE_CYCLE_TIMEOUT_MS  = 10000;
 // Size of each of the two message rings between the client and a sandbox.

@@ -104,6 +104,7 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 		test/src/test-regressions.cpp
 		test/src/test-robustness.cpp
 		test/src/test-features.cpp
+		test/src/test-notes.cpp
 		test/src/test-rescan.cpp
 		test/src/test-signaling.cpp
 		test/src/test-utils.hpp

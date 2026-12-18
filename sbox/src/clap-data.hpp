@@ -31,6 +31,7 @@ struct iface_plugin {
 	const clap_plugin_context_menu_t* context_menu = nullptr;
 	const clap_plugin_gui_t* gui                   = nullptr;
 	const clap_plugin_latency_t* latency           = nullptr;
+	const clap_plugin_note_ports_t* note_ports     = nullptr;
 	const clap_plugin_params_t* params             = nullptr;
 	const clap_plugin_render_t* render             = nullptr;
 	const clap_plugin_state_t* state               = nullptr;
@@ -47,6 +48,7 @@ struct iface_host {
 	clap_host_gui_t gui;
 	clap_host_latency_t latency;
 	clap_host_log_t log;
+	clap_host_note_ports_t note_ports;
 	clap_host_params_t params;
 	clap_host_preset_load_t preset_load;
 	clap_host_state_t state;
@@ -113,6 +115,15 @@ struct device_atomic_flags {
 struct audio_port_info {
 	std::vector<clap_audio_port_info_t> inputs;
 	std::vector<clap_audio_port_info_t> outputs;
+};
+
+// The plugin's note ports, as it described them. (Only the first MAX_NOTE_PORTS in each direction.) The audio thread
+// uses the inputs to route each event to a dialect its port supports, see route_note_event.
+struct note_port_info {
+	std::vector<clap_note_port_info_t> inputs;
+	std::vector<clap_note_port_info_t> outputs;
+	// The dialects which each input supports (scuff::note_dialects flags, which are CLAP's.)
+	std::vector<uint32_t> input_dialects;
 };
 
 struct audio_buffers_detail {
@@ -216,6 +227,7 @@ struct device_service {
 	std::shared_ptr<device_service_data> data;
 	std::shared_ptr<const clap::device_service_audio> audio;
 	immer::box<clap::audio_port_info> audio_port_info;
+	immer::box<clap::note_port_info> note_port_info;
 };
 
 struct iface {

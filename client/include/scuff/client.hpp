@@ -430,7 +430,8 @@ auto get_error(id::plugin plugin) -> std::string;
 [[nodiscard]]
 auto get_ext_id(id::plugin plugin) -> ext::id::plugin;
 
-// Return device port info.
+// Return device port info: how many audio ports it has, and its note ports. It changes when the plugin rescans its
+// ports (see group_ui::on_device_ports_changed.)
 [[nodiscard]]
 auto get_port_info(id::device dev) -> device_port_info;
 
@@ -571,7 +572,8 @@ auto load_async(id::device dev, const scuff::bytes& bytes, return_load_device_re
 // "Reset" all devices (kill reverb tails, etc.)
 auto panic() -> void;
 
-// Push a device event
+// Push a device event. A note or MIDI event goes to the note input port its port_index names, and is converted to a
+// dialect the port supports, or dropped if it can't be (see device_port_info.)
 auto push_event(id::device dev, const scuff::event& event) -> void;
 
 // Restart the sandbox.

@@ -325,21 +325,6 @@ TEST_CASE("erasing a device frees the input it was connected to") {
 	CHECK(settles_at(&host, b.id(), 0.5f));
 }
 
-TEST_CASE("an instrument, which has no audio inputs, renders audio") {
-	rig rig;
-	const auto sbox = rig.add_sandbox();
-	const auto dev  = scuff::managed_device{make_device(sbox, "scuff.test.synth")};
-	CHECK(scuff::has_instrument_features(scuff::get_plugin(dev.id())));
-	test::host host{rig.group.id()};
-	host.add_output_only(dev.id());
-	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
-	// The test synth's output is its gain.
-	REQUIRE(settles_at(&host, dev.id(), 1.0f));
-	set_gain(&host, dev.id(), 0.5);
-	CHECK(settles_at(&host, dev.id(), 0.5f));
-	CHECK(scuff::get_value(dev.id(), PARAM_VIOLATIONS) == 0.0);
-}
-
 TEST_CASE("a plugin can use timers (timer-support), which are called on the main thread") {
 	rig rig;
 	test::set_env("SCUFF_TEST_PLUGIN_TIMER", "1");

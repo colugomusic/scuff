@@ -373,6 +373,164 @@ TEST_CASE("processing order: a loop is broken at a device which is part of it, n
 	CHECK(order == std::vector<int>{5, 6, 1});
 }
 
+namespace {
+
+namespace nr = note_routing;
+
+[[nodiscard]] auto make_note(events::type type, int16_t port, int16_t channel, int16_t key, double velocity) -> events::note {
+	events::note e{};
+	e.header.event_type = type;
+	e.header.time       = 7;
+	e.note_id           = 3;
+	e.port_index        = port;
+	e.channel           = channel;
+	e.key               = key;
+	e.velocity          = velocity;
+	return e;
+}
+
+[[nodiscard]] auto make_midi(uint16_t port, uint8_t b0, uint8_t b1, uint8_t b2) -> events::midi {
+	events::midi e{};
+	e.header.event_type = events::type::midi;
+	e.header.time       = 7;
+	e.port_index        = port;
+	e.data[0] = b0; e.data[1] = b1; e.data[2] = b2;
+	return e;
+}
+
+[[nodiscard]] auto route(std::vector<uint32_t> ports, const scuff::event& e) -> std::optional<scuff::event> {
+	return nr::route({ports.data(), ports.size()}, e);
+}
+
+} // namespace
+
+TEST_CASE("note routing: events go to ports which exist, as they are, if the port supports them") {
+	const auto note = make_note(events::type::note_on, 1, 2, 60, 0.5);
+	const auto out  = route({note_dialects::midi, note_dialects::clap}, note);
+	REQUIRE(out);
+	REQUIRE(std::holds_alternative<events::note>(*out));
+	CHECK(std::get<events::note>(*out).key == 60);
+	CHECK(std::get<events::note>(*out).note_id == 3);
+	// No port 2, and no ports at all.
+	CHECK(!route({note_dialects::clap, note_dialects::clap}, make_note(events::type::note_on, 2, 0, 60, 1.0)));
+	CHECK(!route({}, note));
+	CHECK(!route({}, make_midi(0, 0x90, 60, 100)));
+	// A port which supports nothing gets nothing.
+	CHECK(!route({0}, make_note(events::type::note_on, 0, 0, 60, 1.0)));
+	CHECK(!route({0}, make_midi(0, 0x90, 60, 100)));
+	// Events which aren't about notes aren't routed.
+	events::param_value pv{};
+	pv.header.event_type = events::type::param_value;
+	pv.port_index        = 99;
+	CHECK(route({}, pv));
+	CHECK(!nr::is_note_event(pv));
+}
+
+TEST_CASE("note routing: wildcards") {
+	// Anything but a note on can be for every port, if one of them supports note events.
+	CHECK(route({note_dialects::clap}, make_note(events::type::note_off, -1, -1, -1, 0.0)));
+	CHECK(route({note_dialects::clap}, make_note(events::type::note_choke, -1, 0, 60, 0.0)));
+	CHECK(!route({note_dialects::clap}, make_note(events::type::note_on, -1, 0, 60, 1.0)));
+	CHECK(!route({note_dialects::midi}, make_note(events::type::note_off, -1, 0, 60, 0.0)));
+	// MIDI can't say "any key" or "any channel", so a wildcard note can't be MIDI.
+	CHECK(!route({note_dialects::midi}, make_note(events::type::note_off, 0, -1, 60, 0.0)));
+	CHECK(!route({note_dialects::midi}, make_note(events::type::note_off, 0, 0, -1, 0.0)));
+	CHECK(!route({note_dialects::midi}, make_note(events::type::note_on, 0, 16, 60, 1.0)));
+	CHECK(!route({note_dialects::midi}, make_note(events::type::note_on, 0, 0, 128, 1.0)));
+}
+
+TEST_CASE("note routing: note events to a MIDI port") {
+	for (const auto dialect : {uint32_t{note_dialects::midi}, uint32_t{note_dialects::midi_mpe}}) {
+		const auto on = route({dialect}, make_note(events::type::note_on, 0, 3, 60, 1.0));
+		REQUIRE(on);
+		REQUIRE(std::holds_alternative<events::midi>(*on));
+		const auto& m = std::get<events::midi>(*on);
+		CHECK(m.header.event_type == events::type::midi);
+		CHECK(m.header.time == 7);
+		CHECK(m.data[0] == 0x93);
+		CHECK(m.data[1] == 60);
+		CHECK(m.data[2] == 127);
+	}
+	// A note on with no velocity would be a note off, so it's as quiet as MIDI goes instead. Nonsense is quiet too.
+	CHECK(std::get<events::midi>(*route({note_dialects::midi}, make_note(events::type::note_on, 0, 0, 60, 0.0))).data[2] == 1);
+	CHECK(std::get<events::midi>(*route({note_dialects::midi}, make_note(events::type::note_on, 0, 0, 60, std::nan("")))).data[2] == 1);
+	CHECK(std::get<events::midi>(*route({note_dialects::midi}, make_note(events::type::note_on, 0, 0, 60, 5.0))).data[2] == 127);
+	const auto off = std::get<events::midi>(*route({note_dialects::midi}, make_note(events::type::note_off, 0, 1, 61, 0.5)));
+	CHECK(off.data[0] == 0x81);
+	CHECK(off.data[1] == 61);
+	CHECK(off.data[2] == 64);
+	const auto choke = std::get<events::midi>(*route({note_dialects::midi}, make_note(events::type::note_choke, 0, 1, 61, 0.5)));
+	CHECK(choke.data[0] == 0x81);
+	CHECK(choke.data[2] == 0);
+	// Note expressions and note ends can't be.
+	events::note_expression ne{};
+	ne.header.event_type = events::type::note_expression;
+	CHECK(!route({note_dialects::midi}, ne));
+	CHECK(route({note_dialects::clap}, ne));
+	CHECK(!route({note_dialects::clap}, make_note(events::type::note_end, 0, 0, 60, 0.0)));
+}
+
+TEST_CASE("note routing: note events to a MIDI 2.0 port") {
+	const auto on = route({note_dialects::midi2}, make_note(events::type::note_on, 0, 2, 60, 1.0));
+	REQUIRE(on);
+	const auto& m = std::get<events::midi2>(*on);
+	CHECK(m.header.event_type == events::type::midi2);
+	CHECK(m.data[0] == ((0x4u << 28) | (0x92u << 16) | (60u << 8)));
+	CHECK(m.data[1] == (0xFFFFu << 16));
+	// MIDI 1.0 goes in a wrapper.
+	const auto wrapped = route({note_dialects::midi2}, make_midi(0, 0xB1, 7, 100));
+	REQUIRE(wrapped);
+	CHECK(std::get<events::midi2>(*wrapped).data[0] == ((0x2u << 28) | (0xB1u << 16) | (7u << 8) | 100u));
+	// Except for system messages, which can't be.
+	CHECK(!route({note_dialects::midi2}, make_midi(0, 0xF8, 0, 0)));
+}
+
+TEST_CASE("note routing: MIDI to a port which only supports note events") {
+	const auto on = route({note_dialects::clap}, make_midi(0, 0x92, 60, 127));
+	REQUIRE(on);
+	const auto& n = std::get<events::note>(*on);
+	CHECK(n.header.event_type == events::type::note_on);
+	CHECK(n.header.time == 7);
+	CHECK(n.note_id == -1);
+	CHECK(n.channel == 2);
+	CHECK(n.key == 60);
+	CHECK(n.velocity == doctest::Approx(1.0));
+	const auto zero = std::get<events::note>(*route({note_dialects::clap}, make_midi(0, 0x92, 60, 0)));
+	CHECK(zero.header.event_type == events::type::note_off);
+	const auto off = std::get<events::note>(*route({note_dialects::clap}, make_midi(0, 0x82, 60, 127)));
+	CHECK(off.header.event_type == events::type::note_off);
+	CHECK(off.velocity == doctest::Approx(1.0));
+	const auto pressure = route({note_dialects::clap}, make_midi(0, 0xA2, 60, 127));
+	REQUIRE(pressure);
+	CHECK(std::get<events::note_expression>(*pressure).id == events::note_expression_id::pressure);
+	CHECK(std::get<events::note_expression>(*pressure).value == doctest::Approx(1.0));
+	// Controllers, sysex and the like can't be.
+	CHECK(!route({note_dialects::clap}, make_midi(0, 0xB0, 1, 1)));
+	events::midi_sysex sysex{};
+	sysex.header.event_type = events::type::midi_sysex;
+	CHECK(!route({note_dialects::clap}, sysex));
+	CHECK(route({note_dialects::midi}, sysex));
+	CHECK(route({note_dialects::midi_mpe}, sysex));
+}
+
+TEST_CASE("note routing: MIDI 2.0 to a port which doesn't support it") {
+	events::midi2 wrapped{};
+	wrapped.header.event_type = events::type::midi2;
+	wrapped.data[0]           = (0x2u << 28) | (0x90u << 16) | (60u << 8) | 127u;
+	const auto midi = route({note_dialects::midi}, wrapped);
+	REQUIRE(midi);
+	CHECK(std::get<events::midi>(*midi).data[0] == 0x90);
+	CHECK(std::get<events::midi>(*midi).data[2] == 127);
+	// And on to note events, if that's what the port wants.
+	CHECK(std::holds_alternative<events::note>(*route({note_dialects::clap}, wrapped)));
+	// A MIDI 2.0 message can't be.
+	events::midi2 native{};
+	native.header.event_type = events::type::midi2;
+	native.data[0]           = (0x4u << 28) | (0x90u << 16) | (60u << 8);
+	CHECK(!route({note_dialects::midi}, native));
+	CHECK(route({note_dialects::midi2}, native));
+}
+
 // This needs a specific commercial plugin to be installed in a specific place. It's skipped if it isn't there.
 static const auto SATURN_PATH = std::filesystem::path{"C:\\Program Files\\Common Files\\CLAP\\FabFilter Saturn 2.clap"};
 

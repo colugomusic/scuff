@@ -4,6 +4,22 @@
 #include "common-serialize-events.hpp"
 #include "common-serialize-param-info.hpp"
 
+template <> inline
+auto deserialize<scuff::note_port_info>(std::span<const std::byte>* bytes, scuff::note_port_info* info) -> void {
+	deserialize(bytes, &info->id);
+	deserialize(bytes, &info->supported_dialects);
+	deserialize(bytes, &info->preferred_dialect);
+	deserialize(bytes, &info->name);
+}
+
+template <> inline
+auto serialize<scuff::note_port_info>(const scuff::note_port_info& info, std::vector<std::byte>* bytes) -> void {
+	serialize(info.id, bytes);
+	serialize(info.supported_dialects, bytes);
+	serialize(info.preferred_dialect, bytes);
+	serialize(info.name, bytes);
+}
+
 // It has a bool in it.
 template <> struct concepts::serialize_by_field<scuff::msg::out::device_editor_visible_changed> : std::true_type {};
 
@@ -86,6 +102,8 @@ auto deserialize<scuff::msg::out::device_port_info>(std::span<const std::byte>* 
 	deserialize(bytes, &msg->dev_id);
 	deserialize(bytes, &msg->info.audio_input_port_count);
 	deserialize(bytes, &msg->info.audio_output_port_count);
+	deserialize(bytes, &msg->info.note_inputs);
+	deserialize(bytes, &msg->info.note_outputs);
 }
 
 template <> inline
@@ -216,6 +234,8 @@ auto serialize<scuff::msg::out::device_port_info>(const scuff::msg::out::device_
 	serialize(msg.dev_id, bytes);
 	serialize(msg.info.audio_input_port_count, bytes);
 	serialize(msg.info.audio_output_port_count, bytes);
+	serialize(msg.info.note_inputs, bytes);
+	serialize(msg.info.note_outputs, bytes);
 }
 
 template <> inline
