@@ -8,10 +8,10 @@
 namespace scuff::sbox::gui {
 
 [[nodiscard]] static
-auto create_gui(ez::main_t, sbox::app* app, const sbox::device& dev) -> sbox::create_gui_result {
+auto create_gui(ez::main_t, sbox::app* app, const sbox::device& dev, std::optional<double> scale) -> sbox::create_gui_result {
 	switch (dev.type) {
-		case plugin_type::clap: { return clap::create_gui(ez::main, app, dev); }
-		case plugin_type::vst3: { return vst3::create_gui(ez::main, app, dev); }
+		case plugin_type::clap: { return clap::create_gui(ez::main, app, dev, scale); }
+		case plugin_type::vst3: { return vst3::create_gui(ez::main, app, dev, scale); }
 		default:                { assert (false); return {}; }
 	}
 }
@@ -106,6 +106,18 @@ auto on_native_window_resize_impl(sbox::app* app, const sbox::device& dev, edwin
 }
 
 static
+auto on_scale_changed_impl(sbox::app* app, const sbox::device& dev, double scale) -> void {
+	switch (dev.type) {
+		case plugin_type::clap: { clap::on_scale_changed(ez::main, app, dev, scale); break; }
+		case plugin_type::vst3: { vst3::on_scale_changed(ez::main, app, dev, scale); break; }
+		default:                { assert (false); break; }
+	}
+}
+
+static
+// The window is made first, but not shown: the plugin's GUI depends on the window's scale (see os::get_editor_scale),
+// which isn't known until there's a window. Then the GUI is made, the window is made the size the GUI wants to be, the
+// GUI is put in it, and it's shown.
 auto show(ez::main_t, sbox::app* app, scuff::id::device dev_id, edwin::fn::on_window_closed on_closed) -> void {
 	// A failure is reported to the client too. Otherwise all the host would see is that the editor never appears.
 	const auto fail = [app](std::string message) {
@@ -124,11 +136,6 @@ auto show(ez::main_t, sbox::app* app, scuff::id::device dev_id, edwin::fn::on_wi
 		edwin::set(device.ui.window, edwin::visible{true});
 		return;
 	}
-	const auto result = create_gui(ez::main, app, device);
-	if (!result.success) {
-		fail(std::format("Failed to create the GUI of device '{}'", dev_id.value));
-		return;
-	}
 	edwin::window_config cfg;
 	cfg.on_closed.fn = [app, dev_id, on_closed]{
 		close_editor(ez::main, app, dev_id, close_reason::user);
@@ -141,20 +148,37 @@ auto show(ez::main_t, sbox::app* app, scuff::id::device dev_id, edwin::fn::on_wi
 	};
 	cfg.on_resized.fn  = on_resize;
 	cfg.on_resizing.fn = on_resize;
+	cfg.on_scale_changed.fn = [app, dev_id](edwin::scale) {
+		const auto device = app->model.read(ez::main).devices.find(dev_id);
+		if (!device || !device->ui.window) {
+			return;
+		}
+		if (const auto scale = os::get_editor_scale(*device->ui.window)) {
+			on_scale_changed_impl(app, *device, *scale);
+		}
+	};
 	cfg.parent      = app->options.parent_window;
 	cfg.icon.size   = app->window_icon.size;
 	cfg.icon.pixels = app->window_icon.pixels;
-	cfg.resizable   = {result.resizable};
-	cfg.size.width  = static_cast<int>(result.width);
-	cfg.size.height = static_cast<int>(result.height);
 	cfg.title       = {device.name->c_str()};
-	cfg.visible     = {true};
+	cfg.visible     = edwin::hide;
+	// Any size will do until the GUI says what it wants, but it has to be one (X11 can't make a window with no size.)
+	cfg.size        = {100, 100};
 	const auto wnd = edwin::create(cfg);
 	if (!wnd) {
 		fail(std::format("Failed to create a window for device '{}'", dev_id.value));
-		destroy_plugin_gui(ez::main, app, device);
 		return;
 	}
+	const auto result = create_gui(ez::main, app, device, os::get_editor_scale(*wnd));
+	if (!result.success) {
+		fail(std::format("Failed to create the GUI of device '{}'", dev_id.value));
+		edwin::destroy(wnd);
+		return;
+	}
+	// (The size is set before the window can be resized, so that on Linux it's the size which a window which can't be
+	// resized is kept at.)
+	edwin::set(wnd, edwin::size{static_cast<int>(result.width), static_cast<int>(result.height)});
+	edwin::set(wnd, edwin::resizable{result.resizable});
 	device.ui.window = wnd;
 	app->model.update(ez::main, [dev_id, wnd](model&& m){
 		m.devices = m.devices.update_if_exists(dev_id, [wnd](sbox::device dev) {
@@ -168,6 +192,7 @@ auto show(ez::main_t, sbox::app* app, scuff::id::device dev_id, edwin::fn::on_wi
 		close_editor(ez::main, app, dev_id, close_reason::host);
 		return;
 	}
+	edwin::set(wnd, edwin::show);
 	fu::debug_log("msg out -> device_editor_visible_changed");
 	app->msgs_out.lock()->push_back(scuff::msg::out::device_editor_visible_changed{device.id.value, true, (int64_t)(edwin::get_native_handle(*wnd).value)});
 }

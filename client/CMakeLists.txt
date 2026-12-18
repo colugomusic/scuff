@@ -196,6 +196,11 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 		vst3sdk::sdk_hosting
 		scuff::common::sources
 	)
+	if (UNIX AND NOT APPLE)
+		# The GUI tests set the X server's resources (where the desktop's scale comes from), and look at windows.
+		find_package(X11 REQUIRED)
+		target_link_libraries(scuff-client-test X11::X11)
+	endif()
 	if (APPLE)
 	target_link_libraries(scuff-client-test "-framework Foundation" "-framework CoreData")
 	endif()

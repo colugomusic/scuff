@@ -129,6 +129,11 @@ auto edwin_destroys_windows_closed_by_user() -> bool {
 	return true;
 }
 
+// X11 has no scale of its own: this is the desktop's (the Xft.dpi setting.) Sizes are in pixels.
+auto get_editor_scale(const edwin::window& wnd) -> std::optional<double> {
+	return edwin::get_scale(wnd).value;
+}
+
 auto has_posix_fd_support() -> bool {
 	return true;
 }

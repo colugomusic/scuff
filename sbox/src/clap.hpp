@@ -1699,7 +1699,9 @@ auto deactivate(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 }
 
 [[nodiscard]] static
-auto create_gui(ez::main_t, sbox::app* app, const sbox::device& dev) -> sbox::create_gui_result {
+// `scale` is the scale of the window which the GUI will go in (see os::get_editor_scale.) It's given to the plugin before
+// it's asked its size, which depends on it.
+auto create_gui(ez::main_t, sbox::app* app, const sbox::device& dev, std::optional<double> scale) -> sbox::create_gui_result {
 	fu::debug_log("INFO: clap::main::create_gui");
 	const auto m         = app->model.read(ez::main);
 	const auto clap_dev  = m.clap_devices.at(dev.id);
@@ -1713,6 +1715,10 @@ auto create_gui(ez::main_t, sbox::app* app, const sbox::device& dev) -> sbox::cr
 		return {};
 	}
 	fu::debug_log("INFO: iface.gui->create succeeded");
+	if (scale && !iface.gui->set_scale(iface.plugin, *scale)) {
+		// The plugin works out its scale itself.
+		fu::debug_log("INFO: iface.gui->set_scale returned false");
+	}
 	uint32_t width = 800, height = 600;
 	if (!iface.gui->get_size(iface.plugin, &width, &height)) {
 		fu::log("ERROR: iface.gui->get_size failed");
@@ -1817,6 +1823,24 @@ auto on_native_window_resize(ez::main_t, const sbox::app* app, const sbox::devic
 	}
 	dev.service->scheduled_window_resize = adjusted_size;
 	iface.gui->set_size(iface.plugin, adjusted_size.width, adjusted_size.height);
+}
+
+static
+// The window's scale changed (it moved to a monitor with a different one, say.) The plugin is told, and the window is
+// made whatever size its GUI is now.
+auto on_scale_changed(ez::main_t, const sbox::app* app, const sbox::device& dev, double scale) -> void {
+	const auto m         = app->model.read(ez::main);
+	const auto& clap_dev = m.clap_devices.at(dev.id);
+	const auto iface     = clap_dev.iface->plugin;
+	if (!iface.gui) {
+		return;
+	}
+	if (!iface.gui->set_scale(iface.plugin, scale)) {
+		fu::debug_log("INFO: iface.gui->set_scale returned false");
+	}
+	if (const auto size = get_gui_size(ez::main, iface)) {
+		dev.service->scheduled_window_resize = *size;
+	}
 }
 
 auto panic(ez::main_t, sbox::app* app, id::device dev_id, double sr) -> void {

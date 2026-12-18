@@ -2,6 +2,7 @@
 
 #include "data.hpp"
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace scuff::sbox::os {
@@ -27,6 +28,10 @@ public:
 // Nothing where the platform adds nothing. `frame` is the frame (it's what queryInterface on the extension's interfaces
 // gives back for anything they don't have themselves.)
 [[nodiscard]] auto make_vst3_frame_ext(sbox::device_service* service, Steinberg::FUnknown* frame) -> std::unique_ptr<vst3_frame_ext>;
+// How much bigger a plugin's editor should draw itself in the window (what it's given in CLAP's set_scale and VST3's
+// IPlugViewContentScaleSupport): the window's scale (edwin::get_scale.) Nothing where sizes are logical and the platform
+// scales the editor itself (macOS), which is where plugins aren't to be given a scale.
+[[nodiscard]] auto get_editor_scale(const edwin::window& wnd) -> std::optional<double>;
 // Whether edwin destroys a window itself when the user closes it. (It doesn't on macOS, where it leaves the window
 // object alone, so we have to destroy it.)
 [[nodiscard]] auto edwin_destroys_windows_closed_by_user() -> bool;

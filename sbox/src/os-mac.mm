@@ -24,6 +24,11 @@ auto make_vst3_frame_ext(sbox::device_service*, Steinberg::FUnknown*) -> std::un
     return nullptr;
 }
 
+// Sizes are in points, which macOS scales itself. (A CLAP plugin mustn't be given a scale for a cocoa window.)
+auto get_editor_scale(const edwin::window&) -> std::optional<double> {
+	return std::nullopt;
+}
+
 auto edwin_destroys_windows_closed_by_user() -> bool {
 	return false;
 }

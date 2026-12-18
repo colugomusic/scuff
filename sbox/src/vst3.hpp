@@ -20,12 +20,12 @@
 // made into parameter changes, as the controller maps them (IMidiMapping.)
 //
 // The editor (IPlugView) goes in a window which the host makes (see gui.hpp.) On Linux the host gives it a run loop
-// (IRunLoop, on the frame), whose timers and file descriptors are run by the main loop (see os-lin.cpp.)
+// (IRunLoop, on the frame), whose timers and file descriptors are run by the main loop (see os-lin.cpp.) The editor is
+// given its window's scale (IPlugViewContentScaleSupport) before it's asked its size, and again when the scale changes
+// (see os::get_editor_scale; not on macOS.)
 //
 // Track info: the controller is told its track's name and colour (IInfoListener.) Transport: the client's transport
 // events become the ProcessContext which the plugin is given each cycle (see make_process_context.)
-//
-// Not done yet: content scaling (IPlugViewContentScaleSupport.)
 
 #include "common-messages.hpp"
 #include "common-shm.hpp"
@@ -40,6 +40,7 @@
 #include <pluginterfaces/base/funknownimpl.h>
 #include <pluginterfaces/base/ibstream.h>
 #include <pluginterfaces/gui/iplugview.h>
+#include <pluginterfaces/gui/iplugviewcontentscalesupport.h>
 #include <pluginterfaces/vst/ivstchannelcontextinfo.h>
 #include <pluginterfaces/vst/ivstnoteexpression.h>
 #include <public.sdk/source/common/memorystream.h>
@@ -1774,11 +1775,24 @@ auto reload(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 
 // The editor ////////////////////////////////////////////////////////////////////////////////////////////////////
 //
-// The editor is opened in three steps (see gui::show): the view is made and asked its size (create_gui), the host makes
-// a window of that size, and the view is put in it (setup_editor_window.)
+// The editor is opened in three steps (see gui::show): the view is made, given the window's scale, and asked its size
+// (create_gui), the host makes the window that size, and the view is put in it (setup_editor_window.)
+
+static
+// Gives the editor the scale to draw itself at (see os::get_editor_scale), if it wants it.
+auto set_content_scale(Steinberg::IPlugView* view, double scale) -> void {
+	if (auto support = Steinberg::U::cast<Steinberg::IPlugViewContentScaleSupport>(view)) {
+		if (support->setContentScaleFactor(Steinberg::IPlugViewContentScaleSupport::ScaleFactor(scale)) != Steinberg::kResultTrue) {
+			// It works out its scale itself.
+			fu::debug_log("INFO: IPlugViewContentScaleSupport::setContentScaleFactor didn't take the scale");
+		}
+	}
+}
 
 [[nodiscard]] static
-auto create_gui(ez::main_t, sbox::app* app, const sbox::device& dev) -> sbox::create_gui_result {
+// `scale` is the scale of the window which the editor will go in. It's given to the editor before it's asked its size,
+// which depends on it.
+auto create_gui(ez::main_t, sbox::app* app, const sbox::device& dev, std::optional<double> scale) -> sbox::create_gui_result {
 	const auto vst3_dev = app->model.read(ez::main).vst3_devices.at(dev.id);
 	auto& data          = *vst3_dev.service.data;
 	if (data.view) {
@@ -1799,6 +1813,9 @@ auto create_gui(ez::main_t, sbox::app* app, const sbox::device& dev) -> sbox::cr
 	if (view->setFrame(frame) != Steinberg::kResultOk) {
 		// Some plugins don't say so. (It doesn't matter: the editor just can't ask to be resized.)
 		fu::debug_log("WARNING: IPlugView::setFrame failed");
+	}
+	if (scale) {
+		set_content_scale(view, *scale);
 	}
 	Steinberg::ViewRect rect;
 	uint32_t width = 800, height = 600;
@@ -1874,6 +1891,23 @@ auto on_native_window_resize(ez::main_t, sbox::app* app, const sbox::device& dev
 		return;
 	}
 	view->onSize(&rect);
+}
+
+static
+// The window's scale changed (it moved to a monitor with a different one, say.) The editor is told, and the window is
+// made whatever size the editor is now. (An editor which changes its size asks for it (resizeView), but one which
+// doesn't has to be put back to its size: on Windows, the window has just been scaled.)
+auto on_scale_changed(ez::main_t, sbox::app* app, const sbox::device& dev, double scale) -> void {
+	const auto vst3_dev = app->model.read(ez::main).vst3_devices.at(dev.id);
+	const auto view     = vst3_dev.service.data->view;
+	if (!view) {
+		return;
+	}
+	set_content_scale(view, scale);
+	Steinberg::ViewRect rect;
+	if (view->getSize(&rect) == Steinberg::kResultOk && rect.getWidth() > 0 && rect.getHeight() > 0) {
+		dev.service->scheduled_window_resize = window_size_u32{uint32_t(rect.getWidth()), uint32_t(rect.getHeight())};
+	}
 }
 
 // VST3 has no reset. The audio thread gives the plugin a note off for every note the host knows it's holding.

@@ -3,8 +3,14 @@
 
 #include "test-utils.hpp"
 #include <chrono>
+#include <cmath>
 #include <optional>
+#include <string_view>
 #include <thread>
+#if defined(__linux__)
+#include <X11/Xatom.h>
+#include <X11/Xlib.h>
+#endif
 
 namespace {
 
@@ -15,6 +21,8 @@ static constexpr auto PARAM_EDITOR       = scuff::idx::param{12};
 static constexpr auto PARAM_EDITOR_TICKS = scuff::idx::param{13};
 static constexpr auto PARAM_EDITOR_READS = scuff::idx::param{14};
 static constexpr auto PARAM_EDITOR_WIDTH = scuff::idx::param{15};
+static constexpr auto PARAM_EDITOR_SCALE = scuff::idx::param{21};
+static constexpr auto MAX_EDITOR_SCALE   = 16.0; // (Its value is reported as scale / 16.)
 
 // A VST3 synth, and what the client has heard about its editor.
 struct editor_rig {
@@ -34,6 +42,7 @@ struct editor_rig {
 	}
 	[[nodiscard]] auto value(scuff::idx::param param) const -> double { return scuff::get_value(dev.id(), param); }
 	[[nodiscard]] auto attached() const -> bool { return value(PARAM_EDITOR) == 1.0; }
+	[[nodiscard]] auto scale() const -> double { return value(PARAM_EDITOR_SCALE) * MAX_EDITOR_SCALE; }
 	[[nodiscard]] auto visible_is(bool v) -> bool {
 		return test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return visible == v; });
 	}
@@ -42,7 +51,48 @@ struct editor_rig {
 		REQUIRE(visible_is(true));
 		REQUIRE(test::wait_until([&] { return attached(); }));
 	}
+	// The editor is 300 wide, times the scale it was given (if it was given one.)
+	[[nodiscard]] auto scaled_width() const -> double {
+		const auto scale = this->scale();
+		return scale > 0.0 ? double(std::lround(300.0 * scale)) : 300.0;
+	}
 };
+
+#if defined(__linux__)
+// The X resources of the X server which the tests run with (the root window's RESOURCE_MANAGER property, as xrdb sets
+// it), which is where the sandbox gets the desktop's scale from (Xft.dpi.) They're put back as they were (none) at the
+// end. The connection is kept open: an X server forgets everything when its last client disconnects.
+struct x_resources {
+	Display* display = connection();
+	x_resources(std::string_view text) { set(text); }
+	~x_resources() {
+		if (display) {
+			XDeleteProperty(display, DefaultRootWindow(display), XInternAtom(display, "RESOURCE_MANAGER", False));
+			XSync(display, False);
+		}
+	}
+	auto set(std::string_view text) -> void {
+		REQUIRE(display);
+		XChangeProperty(display, DefaultRootWindow(display), XInternAtom(display, "RESOURCE_MANAGER", False), XA_STRING, 8, PropModeReplace, reinterpret_cast<const unsigned char*>(text.data()), int(text.size()));
+		XSync(display, False);
+	}
+	// The width of an X window, as the X server has it.
+	[[nodiscard]] auto window_width(int64_t window) const -> int {
+		Window root;
+		int x, y;
+		unsigned width = 0, height, border, depth;
+		if (!XGetGeometry(display, Window(window), &root, &x, &y, &width, &height, &border, &depth)) {
+			return 0;
+		}
+		return int(width);
+	}
+private:
+	static auto connection() -> Display* {
+		static const auto display = XOpenDisplay(nullptr);
+		return display;
+	}
+};
+#endif
 
 } // namespace
 
@@ -62,7 +112,7 @@ TEST_CASE("vst3 gui: the editor opens in a window, and closes") {
 	editor_rig r;
 	r.show();
 	CHECK(r.native_handle != 0);
-	CHECK(r.value(PARAM_EDITOR_WIDTH) == 300.0);
+	CHECK(r.value(PARAM_EDITOR_WIDTH) == r.scaled_width());
 	SUBCASE("when the host closes it") {
 		scuff::gui_hide(r.dev.id());
 		CHECK(r.visible_is(false));
@@ -96,7 +146,41 @@ TEST_CASE("vst3 gui: the editor can ask for a new size") {
 	CHECK(r.value(PARAM_VIOLATIONS) == 0.0);
 }
 
+TEST_CASE("vst3 gui: the editor is given the window's scale before it's asked its size") {
+	editor_rig r;
+	r.show();
+#if defined(__APPLE__)
+	// Not on macOS, where sizes are in points, which macOS scales itself.
+	CHECK(r.scale() == 0.0);
+#else
+	CHECK(r.scale() > 0.0);
+#endif
+	// It sized itself for the scale before the host asked it its size. (A host which asked first would have made the
+	// window the wrong size, and the editor counts attaching it without asking again as a violation.)
+	CHECK(r.value(PARAM_EDITOR_WIDTH) == r.scaled_width());
+	CHECK(r.value(PARAM_VIOLATIONS) == 0.0);
+}
+
 #if defined(__linux__)
+TEST_CASE("vst3 gui: on Linux, the editor is given the desktop's scale (Xft.dpi), and told when it changes") {
+	x_resources resources{"Xcursor.size:\t24\nXft.dpi:\t192\n"};
+	editor_rig r;
+	r.show();
+	CHECK(r.scale() == 2.0);
+	// The window was made the size the editor wanted to be at that scale.
+	CHECK(r.value(PARAM_EDITOR_WIDTH) == 600.0);
+	CHECK(test::wait_until([&] { return resources.window_width(r.native_handle) == 600; }));
+	resources.set("Xcursor.size:\t24\nXft.dpi:\t144\n");
+	CHECK(test::wait_until([&] { return r.scale() == 1.5; }));
+	// It asked for its new size, and the window was made that size.
+	CHECK(test::wait_until([&] { return r.value(PARAM_EDITOR_WIDTH) == 450.0; }));
+	CHECK(test::wait_until([&] { return resources.window_width(r.native_handle) == 450; }));
+	std::this_thread::sleep_for(std::chrono::milliseconds{200});
+	CHECK(r.value(PARAM_EDITOR_WIDTH) == 450.0);
+	CHECK(resources.window_width(r.native_handle) == 450);
+	CHECK(r.value(PARAM_VIOLATIONS) == 0.0);
+}
+
 TEST_CASE("vst3 gui: on Linux, the editor's timer and file descriptor are called back on the main thread") {
 	editor_rig r;
 	r.show();

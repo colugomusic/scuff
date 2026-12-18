@@ -53,6 +53,11 @@
 //                    away, as an edit (performEdit), the way a plug-in's own UI would.
 //  20 created        read-only: the number of processors which have been made in this process, ever. (How the tests
 //                    can tell that the plug-in really was made again.)
+//  21 editor_scale   read-only, 0..16: the scale the host last gave the editor (IPlugViewContentScaleSupport), or 0 if
+//                    it never gave one. The editor is 300 x 200 times its scale: given a scale before it's attached, it
+//                    takes that size; given one after, it asks the host for it (resizeView.) A host which gives it a
+//                    scale before attaching it has to ask its size afterwards (getSize), or it would make the window the
+//                    wrong size: attaching it without doing so is a violation.
 // The read-only values come from the processor while the plug-in is running. The controller reports them in
 // getParamNormalized, as plain value / max (violations and instances / 1e9, voices / 64.)
 //
@@ -103,6 +108,7 @@
 #include "test-plugin-os-vst3.hpp"
 #include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/gui/iplugview.h"
+#include "pluginterfaces/gui/iplugviewcontentscalesupport.h"
 #include "pluginterfaces/vst/ivstchannelcontextinfo.h"
 #include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivstmidicontrollers.h"
@@ -152,7 +158,8 @@ enum param_id : ParamID {
 	param_extra_params = 6, param_instances = 7, param_note_inputs = 8, param_voices = 9, param_connected = 10,
 	param_ui_value = 11, param_editor = 12, param_editor_ticks = 13, param_editor_reads = 14, param_editor_width = 15,
 	param_tempo = 16, param_beats = 17, param_transport = 18, param_reload = 19, param_created = 20,
-	param_count = 21,
+	param_editor_scale = 21,
+	param_count = 22,
 };
 constexpr ParamID EXTRA_PARAM_ID      = 100;
 constexpr uint32 MAX_EXTRA_PARAMS     = 64;
@@ -167,6 +174,9 @@ constexpr int32  MAX_EDITOR_SIZE      = 4000;
 constexpr int32  MIN_EDITOR_SIZE      = 100;
 constexpr double MAX_TEMPO            = 1000.0;
 constexpr double MAX_BEATS            = 1e6;
+constexpr double MAX_EDITOR_SCALE     = 16.0;
+constexpr int32  EDITOR_WIDTH         = 300;
+constexpr int32  EDITOR_HEIGHT        = 200;
 
 struct param_range { double min; double max; int32 step_count; };
 
@@ -193,6 +203,7 @@ auto range_of(ParamID id) -> param_range {
 		case param_transport:    return {0.0, 7.0, 7};
 		case param_reload:       return {0.0, 1.0, 1};
 		case param_created:      return {0.0, MAX_COUNT, 0};
+		case param_editor_scale: return {0.0, MAX_EDITOR_SCALE, 0};
 		default:                 return {0.0, MAX_EXTRA_VALUE, 0};
 	}
 }
@@ -656,16 +667,50 @@ struct editor_stats {
 	bool attached = false;
 	int ticks     = 0;
 	int reads     = 0;
-	int width     = 300;
+	int width     = EDITOR_WIDTH;
+	double scale  = 0.0;
 };
 
-class test_editor : public EditorView {
+class test_editor : public EditorView, public IPlugViewContentScaleSupport {
 public:
 	test_editor(EditController* controller, editor_stats* stats, std::function<void()> violation)
 		: EditorView{controller, nullptr}, stats_{stats}, violation_{std::move(violation)}
 	{
-		rect = ViewRect{0, 0, 300, 200};
-		stats_->width = 300;
+		rect = ViewRect{0, 0, EDITOR_WIDTH, EDITOR_HEIGHT};
+		stats_->width = EDITOR_WIDTH;
+		stats_->scale = 0.0;
+	}
+	DEFINE_INTERFACES
+		DEF_INTERFACE(IPlugViewContentScaleSupport)
+	END_DEFINE_INTERFACES(EditorView)
+	REFCOUNT_METHODS(EditorView)
+
+	tresult PLUGIN_API setContentScaleFactor(ScaleFactor factor) override {
+		check_main_thread();
+		if (!std::isfinite(factor) || factor <= 0.0f || factor > float(MAX_EDITOR_SCALE)) {
+			violation_();
+			return kInvalidArgument;
+		}
+		stats_->scale  = factor;
+		size_asked_    = false;
+		const auto w   = std::clamp(int32(std::lround(EDITOR_WIDTH * factor)), MIN_EDITOR_SIZE, MAX_EDITOR_SIZE);
+		const auto h   = std::clamp(int32(std::lround(EDITOR_HEIGHT * factor)), MIN_EDITOR_SIZE, MAX_EDITOR_SIZE);
+		if (stats_->attached) {
+			if (plugFrame) {
+				auto r = ViewRect{0, 0, w, h};
+				plugFrame->resizeView(this, &r);
+			}
+		}
+		else {
+			rect = ViewRect{0, 0, w, h};
+			stats_->width = w;
+		}
+		return kResultTrue;
+	}
+	tresult PLUGIN_API getSize(ViewRect* r) override {
+		check_main_thread();
+		size_asked_ = true;
+		return EditorView::getSize(r);
 	}
 	~test_editor() override { close_run_loop(); }
 
@@ -678,6 +723,10 @@ public:
 		if (!parent || !type || std::strcmp(type, plugin_os::vst3_platform_type()) != 0 || stats_->attached) {
 			violation_();
 			return kResultFalse;
+		}
+		if (stats_->scale > 0.0 && !size_asked_) {
+			// The host gave it a scale but didn't ask its size afterwards.
+			violation_();
 		}
 		stats_->attached = true;
 		open_run_loop();
@@ -733,6 +782,7 @@ private:
 	}
 	auto close_run_loop() -> void { run_loop_.reset(); }
 	std::unique_ptr<plugin_os::editor_run_loop> run_loop_;
+	bool size_asked_ = false; // Since the last scale.
 	editor_stats* stats_;
 	std::function<void()> violation_;
 	const std::thread::id main_thread_ = std::this_thread::get_id();
@@ -767,6 +817,7 @@ public:
 		add_param(param_transport,    "transport",    0.0, ParameterInfo::kIsReadOnly);
 		add_param(param_reload,       "reload",       0.0, ParameterInfo::kCanAutomate);
 		add_param(param_created,      "created",      0.0, ParameterInfo::kIsReadOnly);
+		add_param(param_editor_scale, "editor_scale", 0.0, ParameterInfo::kIsReadOnly);
 		return kResultOk;
 	}
 	tresult PLUGIN_API terminate() override {
@@ -833,6 +884,7 @@ public:
 			case param_beats:        return to_normalized(id, shared_ ? shared_->beats.load() : 0.0);
 			case param_transport:    return to_normalized(id, shared_ ? double(shared_->transport.load()) : 0.0);
 			case param_created:      return to_normalized(id, double(created_instances.load()));
+			case param_editor_scale: return to_normalized(id, editor_.scale);
 			default:               return EditController::getParamNormalized(id);
 		}
 	}
@@ -961,8 +1013,8 @@ private:
 		for (const auto& [id, value] : values) {
 			if (id >= EXTRA_PARAM_ID) { continue; }
 			const auto r = range_of(id);
-			const auto flags = id == param_violations || id == param_track || id == param_instances || id == param_voices || id == param_connected || id == param_editor || id == param_editor_ticks || id == param_editor_reads || id == param_tempo || id == param_beats || id == param_transport || id == param_created ? ParameterInfo::kIsReadOnly : ParameterInfo::kCanAutomate;
-			static constexpr std::array<const char*, param_count> names{"gain", "stall_ms", "violations", "track", "ports", "channels", "extra_params", "instances", "note_inputs", "voices", "connected", "ui_value", "editor", "editor_ticks", "editor_reads", "editor_width", "tempo", "beats", "transport", "reload", "created"};
+			const auto flags = id == param_violations || id == param_track || id == param_instances || id == param_voices || id == param_connected || id == param_editor || id == param_editor_ticks || id == param_editor_reads || id == param_tempo || id == param_beats || id == param_transport || id == param_created || id == param_editor_scale ? ParameterInfo::kIsReadOnly : ParameterInfo::kCanAutomate;
+			static constexpr std::array<const char*, param_count> names{"gain", "stall_ms", "violations", "track", "ports", "channels", "extra_params", "instances", "note_inputs", "voices", "connected", "ui_value", "editor", "editor_ticks", "editor_reads", "editor_width", "tempo", "beats", "transport", "reload", "created", "editor_scale"};
 			parameters.addParameter(new RangeParameter(u16(names[id]).c_str(), id, nullptr, r.min, r.max, r.min, r.step_count, flags))->setNormalized(value);
 		}
 		for (uint32 i = 0; i < count; i++) {
