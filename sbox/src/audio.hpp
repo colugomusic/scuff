@@ -31,12 +31,8 @@ static
 auto transfer_input_events_from_main(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void {
 	scuff::event event;
 	auto& events_in = dev.service->shm.data->events_in;
-	while (dev.service->input_events_from_main.try_dequeue(event)) {
-		if (events_in.size() == events_in.max_size()) {
-			fu::debug_log("ERROR: Dropping input events because the input event queue is full. This is a bug!");
-			break;
-		}
-		dev.service->shm.data->events_in.push_back(event);
+	while (!events_in.full() && dev.service->input_events_from_main.try_dequeue(event)) {
+		std::ignore = events_in.push_back(event);
 	}
 }
 

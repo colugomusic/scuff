@@ -169,4 +169,14 @@ using event = std::variant<
 	events::note // note_on, note_off, note_choke or note_end (see header.event_type.)
 >;
 
+// Whether an event which came from another process can be used. Events cross between processes (in messages and in
+// shared memory), and the other process might have gone wrong, so nothing about them is believed without checking.
+[[nodiscard]] inline
+auto is_valid(const event& e) -> bool {
+	if (const auto sysex = std::get_if<events::midi_sysex>(&e)) {
+		return sysex->size <= events::MAX_SYSEX_SIZE;
+	}
+	return true;
+}
+
 } // scuff

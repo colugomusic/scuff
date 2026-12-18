@@ -11,7 +11,10 @@ namespace scuff {
 
 // The shape of the audio which flows between the client and the sandboxes of a group.
 // This is chosen when the group is created, because it determines how big the shared memory
-// of every device in the group has to be.
+// of every device in the group has to be. Each device's shared memory holds 2 * MAX_AUDIO_PORTS buffers of
+// vector_size * channel_count floats, so the largest config (MAX_VECTOR_SIZE frames of MAX_CHANNEL_COUNT channels) makes
+// it about 128 MiB per device. On Linux shared memory lives in /dev/shm, which can be small (64 MB by default in Docker
+// containers), and running out of it shows up as devices which can't be created.
 struct audio_config {
 	// The number of frames in every audio buffer. This is also the maximum number of frames that the
 	// host can ask a plugin to process at once.

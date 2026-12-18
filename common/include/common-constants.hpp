@@ -4,34 +4,52 @@
 
 namespace scuff {
 
-static constexpr auto CLAP_EXT              = ".clap";
-static constexpr auto DEFAULT_CHANNEL_COUNT = 2;            // See scuff::audio_config.
-static constexpr auto DEFAULT_VECTOR_SIZE   = 256;          // See scuff::audio_config.
-static constexpr auto MAX_CHANNEL_COUNT     = 64;
-static constexpr auto MAX_VECTOR_SIZE       = 16384;
-static constexpr auto CLAP_SYMBOL_ENTRY     = "clap_entry";
-static constexpr auto DEFAULT_AUTOSAVE_MS   = 1000;         // How often to save dirty device states.
-static constexpr auto EVENT_PORT_SIZE       = 128;          // Max number of audio events per vector.
-static constexpr auto GC_INTERVAL_MS        = 1000;
-static constexpr auto HEARTBEAT_INTERVAL_MS = 1000;
-static constexpr auto HEARTBEAT_TIMEOUT_MS  = 5000;
-static constexpr auto INVALID_INDEX         = SIZE_MAX;
-static constexpr auto CYCLE_TIMEOUT_VECTORS  = 8;           // The audio thread waits at most this many vector durations for the sandboxes.
-static constexpr auto MAX_AUDIO_PORTS       = 16;
-static constexpr auto MIN_CYCLE_TIMEOUT_MS  = 20;
-static constexpr auto OFFLINE_CYCLE_TIMEOUT_MS = 10000;
-static constexpr auto MSG_BUFFER_SIZE       = 1 << 20;     // Size of each of the two message rings between the client and a sandbox.
-static constexpr auto MAX_MSG_SIZE          = 256 << 20;    // Messages larger than this are treated as a corrupt stream.
-static constexpr auto MAX_STATE_SIZE        = MAX_MSG_SIZE - (64 << 10); // The largest device state which fits in a message (with room for the rest of it.)
-static constexpr auto PARAM_ID_MAX          = 32;
-static constexpr auto POLL_INTERVAL_MS      = 10;
-static constexpr auto SBOX_FRAME_INTERVAL_MS = 10;          // How often a sandbox's main loop looks for messages from the client.
-static constexpr auto SANDBOX_QUIT_TIMEOUT_MS = 2000;       // How long a sandbox has to shut down cleanly before it is killed.
+static constexpr auto CLAP_EXT                  = ".clap";
+static constexpr auto CLAP_SYMBOL_ENTRY         = "clap_entry";
+// See scuff::audio_config.
+static constexpr auto DEFAULT_CHANNEL_COUNT     = 2;
+static constexpr auto DEFAULT_VECTOR_SIZE       = 256;
+static constexpr auto MAX_CHANNEL_COUNT         = 64;
+static constexpr auto MAX_VECTOR_SIZE           = 16384;
+// How often to save dirty device states.
+static constexpr auto DEFAULT_AUTOSAVE_MS       = 1000;
+// Max number of audio events per vector.
+static constexpr auto EVENT_PORT_SIZE           = 128;
+static constexpr auto GC_INTERVAL_MS            = 1000;
+static constexpr auto HEARTBEAT_INTERVAL_MS     = 1000;
+// A sandbox quits straight away if the client process has gone. This is for a client which is still alive but has
+// stopped sending heartbeats (e.g. it's stuck), and is long, because a client which is just busy (or being debugged)
+// shouldn't lose its plugins.
+static constexpr auto HEARTBEAT_TIMEOUT_MS      = 60000;
+// Every line which the scanner writes for the client starts with this. Anything else in its output was written by a
+// plugin (from a thread of its own, say) and is ignored.
+static constexpr auto SCAN_OUTPUT_PREFIX        = "scuff-scan:";
+static constexpr auto INVALID_INDEX             = SIZE_MAX;
+// The audio thread waits at most this many vector durations for the sandboxes.
+static constexpr auto CYCLE_TIMEOUT_VECTORS     = 8;
+static constexpr auto MAX_AUDIO_PORTS           = 16;
+static constexpr auto MIN_CYCLE_TIMEOUT_MS      = 20;
+static constexpr auto OFFLINE_CYCLE_TIMEOUT_MS  = 10000;
+// Size of each of the two message rings between the client and a sandbox.
+static constexpr auto MSG_BUFFER_SIZE           = 1 << 20;
+// Messages larger than this are treated as a corrupt stream.
+static constexpr auto MAX_MSG_SIZE              = 256 << 20;
+// The largest device state which fits in a message (with room for the rest of it.)
+static constexpr auto MAX_STATE_SIZE            = MAX_MSG_SIZE - (64 << 10);
+static constexpr auto PARAM_ID_MAX              = 32;
+static constexpr auto POLL_INTERVAL_MS          = 10;
+// How often a sandbox's main loop looks for messages from the client.
+static constexpr auto SBOX_FRAME_INTERVAL_MS    = 10;
+// How long a sandbox has to shut down cleanly before it is killed.
+static constexpr auto SANDBOX_QUIT_TIMEOUT_MS   = 2000;
 // How long the client waits for a sandbox to answer a request before it gives up on it. (A sandbox which is alive but
 // hung would otherwise never answer.) Requests are answered in order, so these allow for the ones ahead of them.
-static constexpr auto REQUEST_TIMEOUT_MS        = 30000;    // Parameter values and text.
-static constexpr auto CREATE_REQUEST_TIMEOUT_MS = 60000;    // Device creation (loading a plugin can be slow.)
-static constexpr auto STATE_REQUEST_TIMEOUT_MS  = 60000;    // Saving and loading, plus 1 ms per KiB of state.
-static constexpr auto VST3_EXT              = ".vst3";
+// Parameter values and text.
+static constexpr auto REQUEST_TIMEOUT_MS        = 30000;
+// Device creation (loading a plugin can be slow.)
+static constexpr auto CREATE_REQUEST_TIMEOUT_MS = 60000;
+// Saving and loading, plus 1 ms per KiB of state.
+static constexpr auto STATE_REQUEST_TIMEOUT_MS  = 60000;
+static constexpr auto VST3_EXT                  = ".vst3";
 
 } // scuff

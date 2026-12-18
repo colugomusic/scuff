@@ -33,6 +33,12 @@ auto shut_down(sbox::app* app) -> void {
 
 static
 auto check_heartbeat(sbox::app* app) -> void {
+	if (!scuff::os::is_alive(app->client_process)) {
+		// Nobody to report it to.
+		fu::log("ERROR: The client process has gone");
+		app->schedule_terminate = true;
+		return;
+	}
 	const auto now = std::chrono::steady_clock::now();
 	if (const auto heartbeat = app->shm_sbox.data->client_heartbeat.load(std::memory_order_acquire); heartbeat != app->last_heartbeat_value) {
 		app->last_heartbeat_value = heartbeat;
@@ -144,6 +150,12 @@ auto sandbox(sbox::app* app) -> int {
 	app->sandbox_signaler.shm   = &app->shm_sbox.data->signaling;
 	app->main_thread_id         = std::this_thread::get_id();
 	app->last_heartbeat         = std::chrono::steady_clock::now();
+	try {
+		app->client_process = scuff::os::watch_parent_process(std::stoi(app->options.client_pid));
+	}
+	catch (const std::exception& err) {
+		throw std::runtime_error(std::format("Bad client PID '{}': {}", app->options.client_pid, err.what()));
+	}
 	auto frame = [app]{
 		process_client_messages(ez::main, app);
 		gui::destroy_closed_windows(ez::main, app);

@@ -4,6 +4,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <format>
+#include <fstream>
 
 namespace {
 
@@ -325,4 +328,105 @@ TEST_CASE("duplicating a device whose plugin isn't known says so straight away")
 	CHECK(!scuff::was_created_successfully(dup_id));
 	scuff::erase(dup_id);
 	scuff::erase(scuff::device_id(src));
+}
+
+TEST_CASE("erasing a device while its group is active doesn't break CLAP's threading rules on the way out") {
+	// The plugin can't be asked about this after it's gone, so it writes how many rules were broken to a file when
+	// it's destroyed. (stop_processing used to be called on the main thread, from destroy.)
+	const auto log = std::filesystem::temp_directory_path() / std::format("scuff-test-violations-{}.txt", scuff::os::get_process_id());
+	std::filesystem::remove(log);
+	test::set_env("SCUFF_TEST_PLUGIN_VIOLATION_LOG", log.string().c_str());
+	{
+		rig rig;
+		const auto sbox = rig.add_sandbox();
+		test::host host{rig.group.id()};
+		auto dev = scuff::managed_device{make_device(sbox)};
+		host.add(dev.id(), 1.0f);
+		scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+		REQUIRE(settles_at(&host, dev.id(), 1.0f));
+		// Erased while audio is running.
+		dev = {};
+		const auto written = [&log] {
+			std::ifstream file{log};
+			std::string line;
+			return bool(std::getline(file, line));
+		};
+		CHECK(host.process_until(written));
+	}
+	test::set_env("SCUFF_TEST_PLUGIN_VIOLATION_LOG", nullptr);
+	std::ifstream file{log};
+	std::string line;
+	REQUIRE(std::getline(file, line));
+	CHECK(line == "0");
+	file.close();
+	std::filesystem::remove(log);
+}
+
+TEST_CASE("audio_process ignores devices which aren't in the group it's processing") {
+	// Each group's sandboxes are signaled and counted by their own audio thread, so a device from another group can't be
+	// read or written in step with them.
+	rig rig_a;
+	rig rig_b;
+	const auto dev_a = scuff::managed_device{make_device(rig_a.add_sandbox())};
+	const auto dev_b = scuff::managed_device{make_device(rig_b.add_sandbox())};
+	test::host host_a{rig_a.group.id()};
+	test::host host_b{rig_b.group.id()};
+	host_a.add(dev_a.id(), 1.0f);
+	host_a.add(dev_b.id(), 3.0f);
+	host_b.add(dev_b.id(), 2.0f);
+	scuff::activate(rig_a.group.id(), test::SAMPLE_RATE);
+	scuff::activate(rig_b.group.id(), test::SAMPLE_RATE);
+	REQUIRE(settles_at(&host_a, dev_a.id(), 1.0f));
+	REQUIRE(settles_at(&host_b, dev_b.id(), 2.0f));
+	// The two groups' cycles, in lock step, so their counts are the same. Group A's host only ever gets silence from the
+	// device in group B, and doesn't change what goes into it.
+	for (int i = 0; i < 200; i++) {
+		host_a.process();
+		host_b.process();
+		REQUIRE(host_a.first_output(dev_b.id()) == 0.0f);
+		REQUIRE(host_b.first_output(dev_b.id()) == doctest::Approx(2.0f));
+	}
+	// Events for it are dropped too.
+	set_gain(&host_a, dev_b.id(), 0.5);
+	for (int i = 0; i < 50; i++) {
+		host_a.process();
+		host_b.process();
+	}
+	CHECK(host_b.first_output(dev_b.id()) == doctest::Approx(2.0f));
+}
+
+TEST_CASE("audio_process for a group which doesn't exist gives the host silence") {
+	std::vector<float> output(16, 1.0f);
+	scuff::group_process gp;
+	gp.group = scuff::id::group{987654};
+	scuff::audio_output out;
+	out.dev_id     = scuff::id::device{1};
+	out.port_index = 0;
+	out.read_from  = [&output](const float* data) { std::copy_n(data, output.size(), output.begin()); };
+	gp.audio_outputs.push_back(out);
+	scuff::audio_process(gp);
+	CHECK(std::ranges::all_of(output, [](float f) { return f == 0.0f; }));
+}
+
+TEST_CASE("an autosave interval of zero means as often as possible, and is kept when the sandbox restarts") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	CHECK_THROWS(scuff::set_autosave_interval(dev.id(), std::chrono::milliseconds(-1)));
+	scuff::set_autosave_interval(dev.id(), std::chrono::milliseconds(0));
+	restart_and_wait(rig, sbox, 1);
+	std::atomic<int> saves = 0;
+	scuff::set_autosave_callback(dev.id(), [&saves](const scuff::bytes&) { saves++; });
+	auto ui = test::make_group_ui();
+	// The default interval is a second. As often as possible is much less than that. It's measured a few times, and the
+	// quickest is used, so a slow moment on a busy machine doesn't fail the test.
+	auto quickest = std::chrono::milliseconds::max();
+	for (int i = 0; i < 3; i++) {
+		saves = 0;
+		const auto start = test::clock::now();
+		scuff::push_event(dev.id(), test::make_param_event(dev.id(), 0, 0.1 * (i + 1)).event);
+		REQUIRE(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return saves > 0; }));
+		quickest = std::min(quickest, std::chrono::duration_cast<std::chrono::milliseconds>(test::clock::now() - start));
+	}
+	CHECK(quickest < std::chrono::milliseconds(scuff::DEFAULT_AUTOSAVE_MS / 2));
 }

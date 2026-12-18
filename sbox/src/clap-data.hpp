@@ -2,6 +2,7 @@
 
 #include <array>
 
+#include "common-event-buffer.hpp"
 #include "common-events-clap.hpp"
 #include "window-size.hpp"
 #include <boost/container/static_vector.hpp>
@@ -165,6 +166,9 @@ struct device_service_data {
 	std::atomic_flag msg_q_lock;
 	device_log_collector log_collector;
 	scuff::events::clap::event_buffer input_event_buffer;
+	// The events which the audio thread copied out of the shared memory for this cycle. The converted sysex events in
+	// input_event_buffer point into these, so they have to last until the plugin has processed them. Audio thread only.
+	scuff::event_buffer shm_input_events;
 	scuff::events::clap::event_buffer output_event_buffer;
 	// The bytes of the sysex events in output_event_buffer. A plugin only has to keep the bytes of an event it outputs
 	// until try_push returns, so they are copied here. (One sysex event per slot of the buffer, at most.)

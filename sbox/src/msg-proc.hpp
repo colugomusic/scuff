@@ -3,6 +3,8 @@
 #include "audio.hpp"
 #include "gui.hpp"
 #include "op.hpp"
+#include <algorithm>
+#include <cmath>
 
 namespace scuff::sbox {
 
@@ -214,7 +216,11 @@ static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::set_autosave_interval& msg) -> void {
 	fu::debug_log("INFO: msg::in::set_autosave_interval");
 	const auto dev_id = id::device{msg.dev_id};
-	app->model.update(ez::main, [dev_id, interval = msg.interval_in_ms](scuff::sbox::model m) {
+	// Zero means as often as possible (every frame.) Anything which isn't a sensible number of milliseconds is clamped:
+	// converting a NaN, or a number which doesn't fit, to a duration would be undefined behaviour.
+	static constexpr auto MAX_INTERVAL_MS = 1000.0 * 60 * 60 * 24 * 365;
+	const auto interval_in_ms = std::isnan(msg.interval_in_ms) ? 0.0 : std::clamp(msg.interval_in_ms, 0.0, MAX_INTERVAL_MS);
+	app->model.update(ez::main, [dev_id, interval = interval_in_ms](scuff::sbox::model m) {
 		m.devices = m.devices.update_if_exists(dev_id, [interval](scuff::sbox::device dev) {
 			dev.autosave_interval =
 				std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>{interval});

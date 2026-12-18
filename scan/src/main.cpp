@@ -10,7 +10,7 @@
 #include <iostream>
 #include <fstream>
 #include <nlohmann/json.hpp>
-#include <flux.hpp>
+#include <optional>
 #include <vector>
 
 namespace po = boost::program_options;
@@ -169,13 +169,20 @@ auto add(nlohmann::json* j, const clap_plugin_descriptor& desc) -> void {
 	(*j)["features"] = get_features(desc);
 }
 
+// One line of output for the client.
+static
+auto write(FILE* stream, const nlohmann::json& j) -> void {
+	std::fprintf(stream, "%s%s\n", scuff::SCAN_OUTPUT_PREFIX, j.dump().c_str());
+	std::fflush(stream);
+}
+
 static
 auto report_broken_plugfile(const plugfile& pf, std::string_view err) -> void {
 	nlohmann::json j;
 	j["type"]  = "broken-plugfile";
 	j["error"] = err;
 	add(&j, pf);
-	fprintf(stderr, "%s\n", j.dump().c_str());
+	write(stderr, j);
 }
 
 static
@@ -185,7 +192,7 @@ auto report_broken_plugin(const plugfile& pf, const clap_plugin_descriptor& desc
 	j["error"] = err;
 	add(&j, desc);
 	add(&j, pf);
-	fprintf(stderr, "%s\n", j.dump().c_str());
+	write(stderr, j);
 }
 
 static
@@ -193,7 +200,7 @@ auto report_plugfile(const plugfile& pf) -> void {
 	nlohmann::json j;
 	j["type"] = "plugfile";
 	add(&j, pf);
-	fprintf(stdout, "%s\n", j.dump().c_str());
+	write(stdout, j);
 }
 
 static
@@ -204,7 +211,7 @@ auto report_plugin(const plugfile& pf, const clap_plugin_descriptor& desc, bool 
 	j["has-params"] = has_params;
 	add(&j, desc);
 	add(&j, pf);
-	fprintf(stdout, "%s\n", j.dump().c_str());
+	write(stdout, j);
 }
 
 static
@@ -265,7 +272,8 @@ auto scan_clap_plugin(const plugfile& pf, const clap_plugin_factory_t& factory, 
 
 static
 auto scan_clap_plugfile_full(const plugfile& pf) -> void {
-	const auto entry = scuff::os::dso::find_fn<clap_plugin_entry_t>({pf.path}, {scuff::CLAP_SYMBOL_ENTRY});
+	// Loading the library runs the plugin's static initializers, which can print things too.
+	const auto entry = stream_redirector::call([&pf] { return scuff::os::dso::find_fn<clap_plugin_entry_t>({pf.path}, {scuff::CLAP_SYMBOL_ENTRY}); });
 	if (!entry) {
 		report_broken_plugfile(pf, "Couldn't resolve clap_entry");
 		return;
@@ -281,11 +289,15 @@ auto scan_clap_plugfile_full(const plugfile& pf) -> void {
 		stream_redirector::invoke(*entry, &clap_plugin_entry_t::deinit);
 		return;
 	}
+	// deinit is called whatever happens from here on (e.g. one of the plugins throws), once init has succeeded.
+	struct deinit_guard {
+		const clap_plugin_entry_t* entry;
+		~deinit_guard() { try { stream_redirector::invoke(*entry, &clap_plugin_entry_t::deinit); } catch (...) {} }
+	} deinit{entry};
 	const auto plugin_count = stream_redirector::invoke(*factory, &clap_plugin_factory::get_plugin_count, factory);
 	for (uint32_t i = 0; i < plugin_count; i++) {
 		scan_clap_plugin(pf, *factory, i);
 	}
-	stream_redirector::invoke(*entry, &clap_plugin_entry_t::deinit);
 }
 
 static
@@ -330,7 +342,10 @@ auto scan_system_for_plugfiles(const options& opts) -> int {
 		return 0;
 	}
 	catch (const std::exception& e) {
-		std::fprintf(stderr, "Error: %s\n", e.what());
+		nlohmann::json j;
+		j["type"]  = "error";
+		j["error"] = e.what();
+		write(stderr, j);
 		return 1;
 	}
 }

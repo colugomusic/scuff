@@ -341,8 +341,9 @@ struct stopping_sandbox {
 
 struct data {
 	std::string            instance_id;
-	scuff::jthread           poll_thread;
-	scuff::jthread           scan_thread;
+	os::instance_lock      instance_lock; // Held for as long as this instance is alive, so other client processes know not to clean up after it.
+	scuff::jthread         poll_thread;
+	scuff::jthread         scan_thread;
 	std::mutex             scan_mutex;    // Starting and stopping the scan thread.
 	std::mutex             restart_mutex; // One restart at a time.
 	std::atomic_bool       scanning = false;
@@ -356,6 +357,11 @@ static std::atomic_bool      initialized_ = false;
 static std::atomic_int64_t   id_gen_      = 0;
 // How many threads are in audio_process right now. shutdown() waits for this to be zero before tearing anything down.
 static std::atomic_int       audio_users_ = 0;
+// The same for the rest of the API. A call into the library which is made from a callback which the library is calling
+// (e.g. from ui_update) counts twice, so each thread also knows how deep it is. shutdown() can be called from such a
+// callback, and doesn't wait for the calls which are underneath it on its own thread.
+static std::atomic_int       api_users_ = 0;
+static thread_local int      api_depth_ = 0;
 // Every activation of a sandbox gets its own number. (Never zero.)
 static std::atomic_uint64_t  activation_gen_ = 0;
 static std::unique_ptr<data> DATA_;

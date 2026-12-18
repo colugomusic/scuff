@@ -41,7 +41,14 @@ struct shared_event_create { shared_event* shared; std::string_view name; };
 #define NOMINMAX
 #include <SDKDDKVer.h>
 #include <boost/asio.hpp> // Included to resolve header conflicts
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <format>
+#include <random>
+#include <string>
 #include <Windows.h>
 #include <cwctype>
 
@@ -76,61 +83,71 @@ auto win32_error_message(int err) -> std::string {
 
 namespace scuff::ipc {
 
+// The event is a named, auto-reset event object. The name is random, so nobody can guess it, and it is all that the
+// sandbox needs to open the event. (Duplicating the creator's handle instead would mean giving the sandbox a handle to
+// the client process with PROCESS_DUP_HANDLE access, which is as good as full control of the client.)
 struct shared_event {
-	DWORD process;
-	HANDLE handle;
+	char name[64];
 };
 
 static
 auto init(shared_event_create create) -> void {
-	if (const auto handle = CreateEventA(0, TRUE, 0, 0)) {
-		*create.shared = {GetCurrentProcessId(), handle};
-		return;
-	}
-	throw std::runtime_error{std::format("CreateEvent failed: '{}'", detail::win32_error_message(GetLastError()))};
+	auto rd = std::random_device{};
+	const auto name = std::format("Local\\scuff-{:08x}{:08x}{:08x}{:08x}", rd(), rd(), rd(), rd());
+	static_assert(sizeof(shared_event::name) > 48);
+	std::snprintf(create.shared->name, sizeof(create.shared->name), "%s", name.c_str());
 }
 
 } // scuff::ipc
 
 namespace scuff::ipc::detail {
 
+// The name comes from shared memory, so it isn't assumed to be terminated.
+[[nodiscard]] static
+auto get_name(const shared_event& shared) -> std::string {
+	return std::string(shared.name, strnlen(shared.name, sizeof(shared.name)));
+}
+
 struct win32_local_event {
 	win32_local_event() = default;
-	win32_local_event(local_event_create c)
-		: h{c.shared->handle}
-	{
+	win32_local_event(local_event_create c) {
+		const auto name = get_name(*c.shared);
+		// Auto-reset: a wait which is woken consumes the signal, and setting it twice before it's waited on is one signal.
+		h = CreateEventA(nullptr, FALSE, FALSE, name.c_str());
+		if (!h) {
+			throw std::runtime_error{std::format("CreateEvent('{}') failed: '{}'", name, win32_error_message(GetLastError()))};
+		}
+		if (GetLastError() == ERROR_ALREADY_EXISTS) {
+			// Somebody else has an event with this name. It isn't ours.
+			CloseHandle(h);
+			h = 0;
+			throw std::runtime_error{std::format("CreateEvent('{}') failed: the event already exists", name)};
+		}
 	}
 	win32_local_event(local_event_open o) {
-		p = OpenProcess(PROCESS_DUP_HANDLE, FALSE, o.shared->process);
-		if (!p) {
-			throw std::runtime_error{std::format("OpenProcess failed: '{}'", win32_error_message(GetLastError()))};
-		}
-		if (DuplicateHandle(p, o.shared->handle, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS) == 0) {
-			throw std::runtime_error{std::format("DuplicateHandle failed: '{}'", win32_error_message(GetLastError()))};
+		const auto name = get_name(*o.shared);
+		h = OpenEventA(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, name.c_str());
+		if (!h) {
+			throw std::runtime_error{std::format("OpenEvent('{}') failed: '{}'", name, win32_error_message(GetLastError()))};
 		}
 	}
 	win32_local_event(win32_local_event&& other) noexcept
 		: h{other.h}
-		, p{other.p}
 	{
 		other.h = 0;
-		other.p = 0;
 	}
 	win32_local_event& operator=(win32_local_event&& other) noexcept {
-		if (h) { CloseHandle(h); }
-		if (p) { CloseHandle(p); }
-		h = other.h;
-		p = other.p;
-		other.h = 0;
-		other.p = 0;
+		if (this != &other) {
+			if (h) { CloseHandle(h); }
+			h = other.h;
+			other.h = 0;
+		}
 		return *this;
 	}
 	~win32_local_event() {
 		if (h) { CloseHandle(h); }
-		if (p) { CloseHandle(p); }
 	}
 	HANDLE h = 0;
-	HANDLE p = 0;
 };
 
 struct local_event_impl {
@@ -148,19 +165,16 @@ auto set(const local_event_impl* impl) -> void {
 static
 // Returns false if the wait timed out.
 auto wait(const local_event_impl* impl, std::chrono::milliseconds timeout) -> bool {
-	const auto ms     = timeout.count() < 0 ? INFINITE : static_cast<DWORD>(timeout.count());
+	const auto ms     = timeout.count() < 0 ? INFINITE : static_cast<DWORD>(std::min<int64_t>(timeout.count(), INFINITE - 1));
 	const auto result = WaitForSingleObject(impl->event.h, ms);
 	if (result == WAIT_TIMEOUT) {
 		return false;
 	}
 	if (result != WAIT_OBJECT_0) {
-		auto msg = std::format("WaitForSingleObject failed");
+		auto msg = std::format("WaitForSingleObject failed: '{}'", win32_error_message(GetLastError()));
 		throw std::runtime_error{msg};
 	}
-	if (!ResetEvent(impl->event.h)) {
-		auto msg = std::format("ResetEvent failed: '{}'", win32_error_message(GetLastError()));
-		throw std::runtime_error{msg};
-	}
+	// The event is auto-reset, so the signal has been consumed by this wait.
 	return true;
 } 
 
@@ -338,6 +352,16 @@ auto set(const local_event_impl* impl) -> void {
 } 
 
 static
+// A semaphore counts, but an event doesn't: setting it twice before it's waited on is one signal, as on the other
+// platforms. So whatever else was posted before a wait woke up is consumed along with it. (Everybody who waits checks
+// their condition again afterwards, so nothing which was signaled before this is missed.) Otherwise the count could
+// grow without limit, e.g. when several sandboxes signal the client in a cycle and the client only needs one wake-up,
+// and every later wait would return straight away until sem_post finally failed with EOVERFLOW.
+auto drain(const local_event_impl* impl) -> void {
+	while (sem_trywait(impl->event.sem) == 0) {}
+}
+
+static
 // Returns false if the wait timed out.
 // macOS has no sem_timedwait so a timed wait polls with a short sleep.
 auto wait(const local_event_impl* impl, std::chrono::milliseconds timeout) -> bool {
@@ -348,11 +372,13 @@ auto wait(const local_event_impl* impl, std::chrono::milliseconds timeout) -> bo
 				throw std::runtime_error{msg};
 			}
 		}
+		drain(impl);
 		return true;
 	}
 	const auto deadline = std::chrono::steady_clock::now() + timeout;
 	for (;;) {
 		if (sem_trywait(impl->event.sem) == 0) {
+			drain(impl);
 			return true;
 		}
 		if (errno != EAGAIN && errno != EINTR) {

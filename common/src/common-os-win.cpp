@@ -7,6 +7,8 @@
 #include <io.h>
 #include <stdlib.h>
 #include <optional>
+#include <stdexcept>
+#include <format>
 #include <Windows.h>
 #include <Psapi.h>
 #include <ShlObj.h>
@@ -106,6 +108,68 @@ auto is_clap_file(const std::filesystem::path& path) -> bool {
 
 auto is_vst3_file(const std::filesystem::path& path) -> bool {
 	return scuff::util::has_extension_case_insensitive(path, VST3_EXT);
+}
+
+auto instance_lock::release() -> void {
+	if (handle_ == INVALID) {
+		return;
+	}
+	CloseHandle(reinterpret_cast<HANDLE>(handle_));
+	handle_ = INVALID;
+	if (!path_.empty()) {
+		// If somebody else has just opened it to see whether it's locked, this fails, and they remove it instead.
+		DeleteFileW(path_.c_str());
+	}
+}
+
+auto acquire_instance_lock(const std::filesystem::path& path) -> instance_lock {
+	// Nobody else can open the file while it's open here (no sharing), and Windows closes it when the process ends,
+	// however it ends. The handle isn't inherited by the child processes (the sandboxes.)
+	const auto handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
+		throw std::runtime_error(std::format("Couldn't create the lock file '{}' (error {})", path.string(), GetLastError()));
+	}
+	return instance_lock{reinterpret_cast<intptr_t>(handle), path};
+}
+
+auto get_lock_state(const std::filesystem::path& path) -> lock_state {
+	const auto handle = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
+		const auto error = GetLastError();
+		if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+			return lock_state::no_lock;
+		}
+		// ERROR_SHARING_VIOLATION means somebody has it open. Anything else is assumed to mean the same.
+		return lock_state::held;
+	}
+	CloseHandle(handle);
+	return lock_state::free;
+}
+
+auto parent_process::release() -> void {
+	if (handle != -1) {
+		CloseHandle(reinterpret_cast<HANDLE>(handle));
+		handle = -1;
+	}
+}
+
+auto watch_parent_process(int pid) -> parent_process {
+	parent_process out;
+	out.pid = pid;
+	// A handle keeps the process object around after the process has ended, so its ID can't be given to another
+	// process while this is held, and the handle can be asked whether the process has ended.
+	if (const auto handle = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid))) {
+		out.handle    = reinterpret_cast<intptr_t>(handle);
+		out.is_parent = true;
+	}
+	return out;
+}
+
+auto is_alive(const parent_process& process) -> bool {
+	if (process.handle != -1) {
+		return WaitForSingleObject(reinterpret_cast<HANDLE>(process.handle), 0) == WAIT_TIMEOUT;
+	}
+	return process_is_running(process.pid);
 }
 
 auto process_is_running(int pid) -> bool {

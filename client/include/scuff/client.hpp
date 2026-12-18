@@ -13,6 +13,7 @@
 #include <functional>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -256,7 +257,11 @@ auto audio_process(const group_process& process) -> void;
 auto init() -> void;
 
 // Call this when you're done with the sandboxing system.
-//  - Don't call anything else after this, except for init() to reinitialize.
+//  - Don't call anything else after this, except for init() to reinitialize. (Calls made after this throw, apart from
+//    the ones made by the destructors of managed handles, which do nothing.)
+//  - Calls which are already under way on other threads are waited for. Blocking calls which are waiting for a sandbox
+//    give up straight away (with request_error::sandbox_not_running.)
+//  - It can't be called from inside a call into the library, e.g. from a callback which ui_update is calling.
 auto shutdown(void) -> void;
 
 // Call this periodically to receive general messages for the sandboxing system.
@@ -294,6 +299,9 @@ auto connect(id::device dev_out, size_t port_out, id::device dev_in, size_t port
 //  - You can create a device with an ext::id that hasn't been scanned yet. It will be
 //    created in an unloaded state and will remain that way until the plugin is found by
 //    a future scan where the retry_failed_devices flag is set.
+//  - If the sandbox doesn't answer within CREATE_REQUEST_TIMEOUT_MS, the result is request_error::timed_out. The
+//    device still exists (with the ID in the error) and the sandbox may still create it later. Erase it if you
+//    don't want it.
 [[nodiscard]]
 auto create_device(id::sandbox sbox, id::plugin plugin_id) -> create_device_result;
 [[nodiscard]]
@@ -325,7 +333,7 @@ auto create_group(void* parent_window_handle, const audio_config& config) -> id:
 [[nodiscard]]
 auto create_sandbox(id::group group, std::string_view sbox_exe_path) -> id::sandbox;
 
-// Remove the given connection between two devices.
+// Remove the given connection between two devices. Does nothing if they aren't connected.
 auto disconnect(id::device dev_out, size_t port_out, id::device dev_in, size_t port_in) -> void;
 
 // Create a device by duplicating an existing device, and add it to the sandbox, synchronously.
@@ -334,6 +342,8 @@ auto disconnect(id::device dev_out, size_t port_out, id::device dev_in, size_t p
 // - The target device can belong to a different group.
 // - If the plugin hasn't been found by a scan, the result is request_error::plugin_not_found straight away. The new
 //   device still exists, in an unloaded state, like one made by create_device for a plugin which isn't known yet.
+// - Like create_device, a duplication which takes too long is request_error::timed_out, and the new device's ID is in
+//   the error.
 [[nodiscard]]
 auto duplicate(id::device dev, id::sandbox sbox) -> create_device_result;
 
@@ -382,22 +392,22 @@ auto get_broken_plugins() -> std::vector<id::plugin>;
 // If the plugin has multiple category strings then the first one is used.
 // For VST3 I have no idea yet.
 [[nodiscard]]
-auto get_category(id::plugin plugin) -> std::string_view;
+auto get_category(id::plugin plugin) -> std::string;
 
 [[nodiscard]]
 auto get_devices(id::sandbox sbox) -> std::vector<id::device>;
 
 // If the device failed to load successfully, return the error string.
 [[nodiscard]]
-auto get_error(id::device dev) -> std::string_view;
+auto get_error(id::device dev) -> std::string;
 
 // If the plugin file failed to scan, return the error string.
 [[nodiscard]]
-auto get_error(id::plugfile plugfile) -> std::string_view;
+auto get_error(id::plugfile plugfile) -> std::string;
 
 // If the plugin failed to load, return the error string.
 [[nodiscard]]
-auto get_error(id::plugin plugin) -> std::string_view;
+auto get_error(id::plugin plugin) -> std::string;
 
 // Returns the plugin ID string.
 [[nodiscard]]
@@ -417,11 +427,11 @@ auto get_latency(id::device dev) -> uint32_t;
 
 // Returns the plugin name
 [[nodiscard]]
-auto get_name(id::plugin plugin) -> std::string_view;
+auto get_name(id::plugin plugin) -> std::string;
 
 // Return the file path of the plugin file.
 [[nodiscard]]
-auto get_path(id::plugfile plugfile) -> std::string_view;
+auto get_path(id::plugfile plugfile) -> std::string;
 
 // Return the plugin file for the given plugin.
 [[nodiscard]]
@@ -440,11 +450,11 @@ auto get_value_async(id::device dev, idx::param param, return_double fn) -> void
 
 // Returns the plugin vendor.
 [[nodiscard]]
-auto get_vendor(id::plugin plugin) -> std::string_view;
+auto get_vendor(id::plugin plugin) -> std::string;
 
 // Returns the plugin version string.
 [[nodiscard]]
-auto get_version(id::plugin plugin) -> std::string_view;
+auto get_version(id::plugin plugin) -> std::string;
 
 // For CLAP plugins, return the list of feature strings.
 // Not sure how this will look for VST yet.
@@ -469,7 +479,7 @@ auto get_plugin_ext_id(id::device dev) -> ext::id::plugin;
 // If the plugin has multiple subcategory strings then the first one is used.
 // For VST3 I have no idea yet.
 [[nodiscard]]
-auto get_subcategory(id::plugin plugin) -> std::string_view;
+auto get_subcategory(id::plugin plugin) -> std::string;
 
 // Return the plugin type.
 [[nodiscard]]
@@ -530,7 +540,8 @@ auto is_running(id::sandbox sbox) -> bool;
 auto is_scanning(void) -> bool;
 
 // Load the device state and block until the operation is complete.
-// Returns the reason why, if the state couldn't be loaded.
+// Returns the reason why, if the state couldn't be loaded (request_error::timed_out if the sandbox didn't answer by
+// the request's deadline, which is STATE_REQUEST_TIMEOUT_MS plus 1 ms per KiB of state.)
 [[nodiscard]]
 auto load(id::device dev, const scuff::bytes& bytes) -> load_device_result;
 
@@ -577,7 +588,9 @@ auto set_autosave_callback(id::device dev, return_bytes bytes) -> void;
 // Set the autosave interval for the device.
 // Devices will be automatically saved at regular intervals but only if their
 // parameters have changed since the previous save.
-// The default autosave interval in milliseconds is scuff::DEFAULT_AUTOSAVE_MS.
+// The default autosave interval in milliseconds is scuff::DEFAULT_AUTOSAVE_MS. Zero means as often as possible (the
+// sandbox checks every SBOX_FRAME_INTERVAL_MS.) A negative interval is an error. The interval is kept if the sandbox is
+// restarted.
 auto set_autosave_interval(id::device dev, std::chrono::steady_clock::duration interval) -> void;
 
 // Set the render mode for the given group.

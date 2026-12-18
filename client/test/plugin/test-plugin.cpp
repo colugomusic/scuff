@@ -50,6 +50,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <format>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -358,6 +361,13 @@ auto state_load(const clap_plugin_t* p, const clap_istream_t* stream) -> bool {
 }
 const clap_plugin_state_t EXT_STATE = {state_save, state_load};
 
+// Appends `text` to the file at `path`, creating it if it isn't there. Returns false if it couldn't be written.
+auto write_to_file(const std::filesystem::path& path, std::string_view text) -> bool {
+	std::ofstream file{path, std::ios::app | std::ios::binary};
+	file << text;
+	return bool(file);
+}
+
 // Plugin
 auto violation(test_plugin* t) -> void { t->violations++; }
 // Ask the host about the track, as "<name>|<rrggbbaa>".
@@ -397,7 +407,17 @@ auto init(const clap_plugin_t* p) -> bool {
 	fetch_track_info(t);
 	return true;
 }
-auto destroy(const clap_plugin_t* p) -> void { live_instances--; delete self(p); }
+auto destroy(const clap_plugin_t* p) -> void {
+	const auto t = self(p);
+	if (!on_main_thread(t)) { violation(t); }
+	// Once a plugin has been destroyed its 'violations' parameter can't be asked for, so if the tests want to know
+	// about the rules which were broken on the way out, it's written to a file.
+	if (const auto path = std::getenv("SCUFF_TEST_PLUGIN_VIOLATION_LOG")) {
+		write_to_file(path, std::format("{}\n", t->violations.load()));
+	}
+	live_instances--;
+	delete t;
+}
 auto activate(const clap_plugin_t* p, double, uint32_t, uint32_t) -> bool {
 	const auto t = self(p);
 	if (!on_main_thread(t) || t->active) { violation(t); }

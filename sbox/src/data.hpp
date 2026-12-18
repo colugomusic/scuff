@@ -4,6 +4,7 @@
 
 #include "clap-data.hpp"
 #include "common-message-send-rcv.hpp"
+#include "common-os.hpp"
 #include "common-param-info.hpp"
 #include "common-plugin-type.hpp"
 #include "common-events.hpp"
@@ -20,11 +21,9 @@
 #include <memory>
 #include <thread>
 #include <vector>
-#pragma warning(push, 0)
 #include <immer/box.hpp>
 #include <immer/flex_vector.hpp>
 #include <immer/table.hpp>
-#pragma warning(pop)
 
 namespace scuff::sbox {
 
@@ -115,6 +114,7 @@ struct app {
 	bool                              active = false;
 	double                            sample_rate = 44100.0;
 	heartbeat_time                    last_heartbeat;
+	scuff::os::parent_process         client_process;
 	uint64_t                          last_heartbeat_value = 0;
 	// Incremented when the audio thread starts a cycle, and again when it finishes it. So it's odd while a cycle is in progress.
 	std::atomic<uint64_t>             audio_cycle = 0;

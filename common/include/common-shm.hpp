@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstring>
 #include <filesystem>
 #include "common-event-buffer.hpp"
 #include "common-param-info.hpp"
@@ -113,9 +114,14 @@ struct msg_buffer {
 		const auto read_pos  = read_pos_.load(std::memory_order_relaxed);
 		const auto write_pos = write_pos_.load(std::memory_order_acquire);
 		count = std::min<size_t>(count, size_t(write_pos - read_pos));
-		for (size_t i = 0; i < count; i++) {
-			bytes[i] = bytes_[(read_pos + i) % MSG_BUFFER_SIZE];
+		if (count == 0) {
+			return 0;
 		}
+		// At most two copies: up to the end of the ring, then from the start of it.
+		const auto start = size_t(read_pos % MSG_BUFFER_SIZE);
+		const auto first = std::min(count, MSG_BUFFER_SIZE - start);
+		std::memcpy(bytes, bytes_.data() + start, first);
+		std::memcpy(bytes + first, bytes_.data(), count - first);
 		read_pos_.store(read_pos + count, std::memory_order_release);
 		return count;
 	}
@@ -125,9 +131,13 @@ struct msg_buffer {
 		const auto write_pos = write_pos_.load(std::memory_order_relaxed);
 		const auto read_pos  = read_pos_.load(std::memory_order_acquire);
 		count = std::min<size_t>(count, size_t(MSG_BUFFER_SIZE - (write_pos - read_pos)));
-		for (size_t i = 0; i < count; i++) {
-			bytes_[(write_pos + i) % MSG_BUFFER_SIZE] = bytes[i];
+		if (count == 0) {
+			return 0;
 		}
+		const auto start = size_t(write_pos % MSG_BUFFER_SIZE);
+		const auto first = std::min(count, MSG_BUFFER_SIZE - start);
+		std::memcpy(bytes_.data() + start, bytes, first);
+		std::memcpy(bytes_.data(), bytes + first, count - first);
 		write_pos_.store(write_pos + count, std::memory_order_release);
 		return count;
 	}
@@ -141,8 +151,8 @@ private:
 // MAX_AUDIO_PORTS input buffers followed by MAX_AUDIO_PORTS output buffers.
 // Each buffer is floats_per_buffer(audio_config) floats, laid out channel after channel.
 struct device_data {
-	scuff::event_buffer events_in;
-	scuff::event_buffer events_out;
+	scuff::shm_event_buffer events_in;
+	scuff::shm_event_buffer events_out;
 	audio_config config;
 	// How many of the buffers are in use. Written by the sandbox.
 	std::atomic<uint32_t> audio_in_count;

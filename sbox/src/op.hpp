@@ -205,7 +205,19 @@ static
 auto device_erase(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 	// The plugin's GUI has to be destroyed before the plugin is.
 	gui::hide(ez::main, app, dev_id);
-	// Take the device out of the model first, so it's out of the processing order, and nothing refers to it.
+	// Deactivate it while it's still in the model. stop_processing has to be called on the audio thread, and the audio
+	// thread only does that for devices which it can see. (Once the device is out of the model it never would, and
+	// destroy() would have to call stop_processing on this thread, which breaks the CLAP threading rules.)
+	if (const auto found = app->model.read(ez::main).devices.find(dev_id); found && found->type == plugin_type::clap) {
+		try {
+			clap::deactivate(ez::main, app, dev_id);
+		}
+		catch (const std::exception& err) {
+			// The device is erased anyway. destroy() makes sure that the plugin has stopped.
+			fu::log(std::format("WARNING: {}", err.what()));
+		}
+	}
+	// Take the device out of the model, so it's out of the processing order, and nothing refers to it.
 	std::optional<clap::device> clap_dev;
 	std::optional<sbox::device> dev;
 	app->model.update_publish(ez::main, [&](model&& m){

@@ -1,15 +1,24 @@
 // Tests of the lower-level pieces which the client and the sandbox are built on. None of these start a sandbox.
 
 #include "test-utils.hpp"
+#include "common-event-buffer.hpp"
 #include "common-events-clap.hpp"
 #include "common-ipc-event.hpp"
 #include "common-message-send-rcv.hpp"
+#include "common-os.hpp"
+#include "common-serialize-messages.hpp"
 #include "common-shm.hpp"
 #include "common-signaling.hpp"
 #include "jthread.hpp"
 #include "common-slot-buffer.hpp"
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <set>
 #include <tuple>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 TEST_CASE("slot_buffer: every pending item gets its own slot") {
 	slot_buffer<std::function<void(int)>> buffer;
@@ -359,4 +368,192 @@ TEST_CASE("events: a note expression keeps its channel on the way to the plugin 
 	CHECK(back.key == 60);
 	CHECK(back.note_id == 3);
 	CHECK(back.value == 0.5);
+}
+
+TEST_CASE("events: the end which opened an event and the end which created it signal each other") {
+	static scuff::ipc::shared_event shared;
+	scuff::ipc::init(scuff::ipc::shared_event_create{&shared, "scuff-test-event-4"});
+	scuff::ipc::local_event creator{scuff::ipc::local_event_create{&shared}};
+	scuff::ipc::local_event opener{scuff::ipc::local_event_open{&shared}};
+	// One way.
+	opener.set();
+	CHECK(creator.wait_for(std::chrono::milliseconds{1000}));
+	CHECK(!creator.wait_for(std::chrono::milliseconds{20}));
+	// And the other.
+	creator.set();
+	CHECK(opener.wait_for(std::chrono::milliseconds{1000}));
+	CHECK(!opener.wait_for(std::chrono::milliseconds{20}));
+	// Across threads, the way the client and a sandbox use them.
+	std::thread thread{[&opener] {
+		std::this_thread::sleep_for(std::chrono::milliseconds{30});
+		opener.set();
+	}};
+	CHECK(creator.wait_for(std::chrono::seconds{5}));
+	thread.join();
+}
+
+TEST_CASE("events: signals from several ends, before anyone waits, are one signal") {
+	// The signal says "there's something to look at", not how many things. If they piled up, then later waits would
+	// return straight away for signals which were already dealt with.
+	static scuff::ipc::shared_event shared;
+	scuff::ipc::init(scuff::ipc::shared_event_create{&shared, "scuff-test-event-5"});
+	scuff::ipc::local_event creator{scuff::ipc::local_event_create{&shared}};
+	scuff::ipc::local_event opener_a{scuff::ipc::local_event_open{&shared}};
+	scuff::ipc::local_event opener_b{scuff::ipc::local_event_open{&shared}};
+	for (int round = 0; round < 3; round++) {
+		opener_a.set();
+		opener_b.set();
+		opener_a.set();
+		CHECK(creator.wait_for(std::chrono::milliseconds{1000}));
+		CHECK(!creator.wait_for(std::chrono::milliseconds{20}));
+	}
+	// A wait with no timeout at all doesn't consume more than one signal either.
+	opener_a.set();
+	opener_b.set();
+	creator.wait();
+	CHECK(!creator.wait_for(std::chrono::milliseconds{20}));
+}
+
+TEST_CASE("events: two events with the same name given at creation are still separate events") {
+	// Each shared event is named by the end which creates it, and names which collide would mean one sandbox's signal
+	// waking another. (On Windows the names are generated, on Linux the event is the shared memory itself, and on macOS
+	// they're named semaphores.)
+	static scuff::ipc::shared_event shared_a;
+	static scuff::ipc::shared_event shared_b;
+	scuff::ipc::init(scuff::ipc::shared_event_create{&shared_a, "scuff-test-event-6"});
+	scuff::ipc::local_event a{scuff::ipc::local_event_create{&shared_a}};
+	scuff::ipc::init(scuff::ipc::shared_event_create{&shared_b, "scuff-test-event-7"});
+	scuff::ipc::local_event b{scuff::ipc::local_event_create{&shared_b}};
+	a.set();
+	CHECK(!b.wait_for(std::chrono::milliseconds{20}));
+	CHECK(a.wait_for(std::chrono::milliseconds{1000}));
+}
+
+namespace {
+
+// The shared memory event buffer, as the other process sees it: bytes it can write anything at all to.
+struct shm_event_buffer_bytes {
+	scuff::shm_event_buffer buffer{};
+	[[nodiscard]] auto raw() -> std::byte* { return reinterpret_cast<std::byte*>(&buffer); }
+	// The events come after the size, and fill the rest of the buffer.
+	[[nodiscard]] auto events_offset() const -> size_t { return sizeof(buffer) - sizeof(std::array<scuff::shm_event, scuff::EVENT_PORT_SIZE>); }
+	auto set_size(uint32_t size) -> void { std::memcpy(raw(), &size, sizeof(size)); }
+	[[nodiscard]] auto event(size_t i) -> scuff::shm_event* { return reinterpret_cast<scuff::shm_event*>(raw() + events_offset()) + i; }
+};
+
+[[nodiscard]] auto make_sysex(uint32_t size) -> scuff::events::midi_sysex {
+	scuff::events::midi_sysex sysex{};
+	sysex.header.event_type = scuff::events::type::midi_sysex;
+	sysex.size = size;
+	return sysex;
+}
+
+} // namespace
+
+TEST_CASE("shared memory events: what the other process wrote is checked before it's believed") {
+	shm_event_buffer_bytes shm;
+	REQUIRE(shm.buffer.push_back(test::make_param_event({}, 3, 0.5).event));
+	REQUIRE(shm.buffer.push_back(make_sysex(4)));
+	REQUIRE(shm.buffer.push_back(test::make_param_event({}, 4, 0.25).event));
+	REQUIRE(shm.buffer.size() == 3);
+	// The events survive the trip.
+	const auto first = shm.buffer.get(0);
+	REQUIRE(first.has_value());
+	REQUIRE(std::holds_alternative<scuff::events::param_value>(*first));
+	CHECK(std::get<scuff::events::param_value>(*first).param == 3);
+	CHECK(std::get<scuff::events::midi_sysex>(*shm.buffer.get(1)).size == 4);
+	SUBCASE("a kind of event which doesn't exist is skipped") {
+		shm.event(1)->index = 9999;
+		CHECK(!shm.buffer.get(1).has_value());
+		scuff::event_buffer out;
+		shm.buffer.read_into(&out);
+		REQUIRE(out.size() == 2);
+		CHECK(std::get<scuff::events::param_value>(out[1]).param == 4);
+	}
+	SUBCASE("a sysex event which says it's bigger than it can be is skipped") {
+		auto sysex = make_sysex(scuff::events::MAX_SYSEX_SIZE + 1);
+		std::memcpy(shm.event(1)->bytes, &sysex, sizeof(sysex));
+		CHECK(!shm.buffer.get(1).has_value());
+		auto biggest = make_sysex(scuff::events::MAX_SYSEX_SIZE);
+		std::memcpy(shm.event(1)->bytes, &biggest, sizeof(biggest));
+		CHECK(shm.buffer.get(1).has_value());
+	}
+	SUBCASE("a size which is too big is clamped") {
+		shm.set_size(~uint32_t(0));
+		CHECK(shm.buffer.size() == scuff::EVENT_PORT_SIZE);
+		CHECK(shm.buffer.full());
+		CHECK(!shm.buffer.push_back(test::make_param_event({}, 5, 1.0).event));
+		CHECK(!shm.buffer.get(scuff::EVENT_PORT_SIZE).has_value());
+		// Whatever else is in there, reading it is safe, and only events which make sense come out.
+		scuff::event_buffer out;
+		shm.buffer.read_into(&out);
+		CHECK(out.size() <= scuff::EVENT_PORT_SIZE);
+		shm.buffer.clear();
+		CHECK(shm.buffer.empty());
+	}
+	SUBCASE("a full buffer drops what doesn't fit") {
+		shm.buffer.clear();
+		for (size_t i = 0; i < scuff::EVENT_PORT_SIZE; i++) {
+			REQUIRE(shm.buffer.push_back(test::make_param_event({}, i, 0.0).event));
+		}
+		CHECK(!shm.buffer.push_back(test::make_param_event({}, 999, 0.0).event));
+		CHECK(shm.buffer.size() == scuff::EVENT_PORT_SIZE);
+	}
+}
+
+TEST_CASE("deserialization: a sysex event which says it's bigger than it can be is an error") {
+	scuff::msg::out::device_events msg;
+	msg.dev_id = 1;
+	msg.events.push_back(make_sysex(scuff::events::MAX_SYSEX_SIZE));
+	const auto good = serialize(scuff::msg::out::msg{msg});
+	{
+		scuff::msg::out::msg out;
+		CHECK_NOTHROW(deserialize(good, &out));
+	}
+	msg.events[0] = make_sysex(scuff::events::MAX_SYSEX_SIZE + 1);
+	const auto bad = serialize(scuff::msg::out::msg{msg});
+	scuff::msg::out::msg out;
+	CHECK_THROWS(deserialize(bad, &out));
+}
+
+TEST_CASE("instance lock: another process can tell whether its holder is alive") {
+	const auto dir  = std::filesystem::temp_directory_path() / std::format("scuff-test-lock-{}", scuff::os::get_process_id());
+	std::filesystem::create_directories(dir);
+	const auto path = dir / "1234.lock";
+	std::filesystem::remove(path);
+	CHECK(scuff::os::get_lock_state(path) == scuff::os::lock_state::no_lock);
+	{
+		auto lock = scuff::os::acquire_instance_lock(path);
+		CHECK(lock.is_valid());
+		CHECK(std::filesystem::exists(path));
+		// It's held, even when asked about from this process (which is what a second copy of the library in the same
+		// process would do.)
+		CHECK(scuff::os::get_lock_state(path) == scuff::os::lock_state::held);
+		// Moving it doesn't let go of it.
+		auto moved = std::move(lock);
+		CHECK(scuff::os::get_lock_state(path) == scuff::os::lock_state::held);
+	}
+	// Let go of cleanly, the file is removed.
+	CHECK(scuff::os::get_lock_state(path) == scuff::os::lock_state::no_lock);
+	// A file which nobody holds (what a process which crashed leaves behind) is free.
+	std::ofstream{path} << "x";
+	CHECK(scuff::os::get_lock_state(path) == scuff::os::lock_state::free);
+	// And it can be taken over.
+	{
+		auto lock = scuff::os::acquire_instance_lock(path);
+		CHECK(scuff::os::get_lock_state(path) == scuff::os::lock_state::held);
+	}
+	std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("parent process: this process's parent is alive") {
+	// The test runner was started by something which is still waiting for it.
+#if defined(_WIN32)
+	// There's no getppid() on Windows. This process is alive, which is the same kind of question.
+	const auto process = scuff::os::watch_parent_process(scuff::os::get_process_id());
+#else
+	const auto process = scuff::os::watch_parent_process(int(getppid()));
+	CHECK(process.is_parent);
+#endif
+	CHECK(scuff::os::is_alive(process));
 }

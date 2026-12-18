@@ -62,8 +62,12 @@ target_compile_features(scuff-client PUBLIC
 target_compile_options(scuff-client PRIVATE
 	$<$<CXX_COMPILER_ID:MSVC>:/W3 /WX /bigobj>
 )
-target_compile_definitions(scuff-client PRIVATE
-	BOOST_INTERPROCESS_SHARED_DIR_FUNC 
+# The client library provides boost::interprocess::ipcdetail::get_shared_dir(), which this tells Boost.Interprocess to
+# call. It's PUBLIC because it changes inline Boost code: a host which also uses Boost.Interprocess has to be built with
+# it too, or the two would have different definitions of the same functions. (The host gets the library's shared
+# directory, and mustn't provide a get_shared_dir() of its own.)
+target_compile_definitions(scuff-client PUBLIC
+	BOOST_INTERPROCESS_SHARED_DIR_FUNC
 )
 set_target_properties(scuff-client PROPERTIES EXPORT_NAME client)
 # Install ######################################################################

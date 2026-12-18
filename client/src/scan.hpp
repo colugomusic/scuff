@@ -6,10 +6,12 @@
 #include "ui.hpp"
 #include <boost/process/v1/async_pipe.hpp>
 #include <boost/process/v1/io.hpp>
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <deque>
 #include <list>
+#include <map>
 #include <memory>
 #include <set>
 #include <format>
@@ -56,6 +58,9 @@ struct scanner {
 	bool listing_ok      = false;            // The listing ran to the end, so every plugin file there is was reported.
 	std::set<std::string> seen_plugfiles;    // The plugin files which were reported in this scan.
 	std::set<id::plugin> seen_plugins;       // The plugins which were reported in this scan.
+	// Plugins which were skipped because a newer version of them (by ID) was already known, keyed by the ID of the one
+	// which was known. If that one turns out to have gone (it isn't reported by this scan), the best of these replaces it.
+	std::map<id::plugin, scuff::plugin> skipped_duplicates;
 };
 
 using respond_fn = auto(*)(scan_::scanner* scanner, const nlohmann::json& j) -> void;
@@ -93,9 +98,9 @@ auto make_exe_args_for_scanning_plugin(const std::string& path) -> std::vector<s
 
 static
 auto read_broken_plugfile(scan_::scanner* scanner, const nlohmann::json& j) -> void {
-	const std::string plugfile_type = j["plugfile-type"];
-	const std::string path          = j["path"];
-	const std::string error         = j["error"];
+	const std::string plugfile_type = j.at("plugfile-type");
+	const std::string path          = j.at("path");
+	const std::string error         = j.at("error");
 	scuff::plugfile pf;
 	pf.path  = path;
 	pf.error = error;
@@ -126,17 +131,17 @@ auto find_plugfile_from_path(const model& m, std::string_view path) -> id::plugf
 
 static
 auto read_broken_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
-	const std::string plugfile_type = j["plugfile-type"];
-	const std::string path          = j["path"];
-	const std::string error         = j["error"];
+	const std::string plugfile_type = j.at("plugfile-type");
+	const std::string path          = j.at("path");
+	const std::string error         = j.at("error");
 	const auto type = scuff::plugin_type_from_string(plugfile_type);
 	if (type == scuff::plugin_type::clap) {
-		const std::string name    = j["name"];
-		const std::string id      = j["id"];
-		const std::string url     = j["url"];
-		const std::string vendor  = j["vendor"];
-		const std::string version = j["version"];
-		const std::string path    = j["path"];
+		const std::string name    = j.at("name");
+		const std::string id      = j.at("id");
+		const std::string url     = j.at("url");
+		const std::string vendor  = j.at("vendor");
+		const std::string version = j.at("version");
+		const std::string path    = j.at("path");
 		scuff::plugin plugin;
 		plugin.id       = id::plugin{id_gen_++};
 		plugin.ext_id   = ext::id::plugin{id};
@@ -254,6 +259,8 @@ auto is_finished(scan_::scanner& scanner) -> bool {
 	return scanner.listing_started && scanner.pending_files.empty() && scanner.procs.empty();
 }
 
+[[nodiscard]] static auto retry_failed_devices(effects& fx, model&& m, const scuff::plugin& plugin, scuff::scan_flags flags) -> model;
+
 // Plugin files which weren't found, and plugins which weren't in their files, are gone (or can't be loaded any more.)
 // They are kept, so that their IDs stay valid, but they are marked as broken.
 static
@@ -262,9 +269,22 @@ auto mark_missing_as_broken(scan_::scanner* scanner) -> void {
 	static constexpr auto PLUGIN_GONE = "The plugin was not found by the last scan.";
 	std::vector<id::plugfile> broken_plugfiles;
 	std::vector<id::plugin> broken_plugins;
-	transact([scanner, &broken_plugfiles, &broken_plugins](model&& m, effects&) {
+	std::vector<id::plugin> replaced_plugins;
+	transact([scanner, &broken_plugfiles, &broken_plugins, &replaced_plugins](model&& m, effects& fx) {
 		broken_plugfiles.clear();
 		broken_plugins.clear();
+		replaced_plugins.clear();
+		// A plugin which was skipped in favour of a newer version, which has since gone, takes its place.
+		for (const auto& [existing_id, candidate] : scanner->skipped_duplicates) {
+			if (scanner->seen_plugins.contains(existing_id) || !m.plugins.find(existing_id)) {
+				continue;
+			}
+			auto replacement = candidate;
+			replacement.id   = existing_id;
+			m.plugins = m.plugins.insert(replacement);
+			m = retry_failed_devices(fx, std::move(m), replacement, scanner->flags);
+			replaced_plugins.push_back(existing_id);
+		}
 		const auto plugfiles = m.plugfiles;
 		for (auto pf : plugfiles) {
 			if (!scanner->seen_plugfiles.contains(*pf.path) && pf.error->empty()) {
@@ -275,7 +295,8 @@ auto mark_missing_as_broken(scan_::scanner* scanner) -> void {
 		}
 		const auto plugins = m.plugins;
 		for (auto plugin : plugins) {
-			if (!scanner->seen_plugins.contains(plugin.id) && plugin.error->empty()) {
+			const auto replaced = std::ranges::find(replaced_plugins, plugin.id) != replaced_plugins.end();
+			if (!replaced && !scanner->seen_plugins.contains(plugin.id) && plugin.error->empty()) {
 				plugin.error = PLUGIN_GONE;
 				m.plugins = m.plugins.insert(plugin);
 				broken_plugins.push_back(plugin.id);
@@ -283,14 +304,18 @@ auto mark_missing_as_broken(scan_::scanner* scanner) -> void {
 		}
 		return m;
 	});
+	for (const auto id : replaced_plugins) {
+		scanner->seen_plugins.insert(id);
+		ui::on_plugin_scanned(ez::nort, id);
+	}
 	for (const auto id : broken_plugfiles) { ui::on_plugfile_broken(ez::nort, id); }
 	for (const auto id : broken_plugins)   { ui::on_plugin_broken(ez::nort, id); }
 }
 
 static
 auto read_plugfile(scan_::scanner* scanner, const nlohmann::json& j) -> void {
-	const std::string plugfile_type = j["plugfile-type"];
-	const std::string path          = j["path"];
+	const std::string plugfile_type = j.at("plugfile-type");
+	const std::string path          = j.at("path");
 	plugfile pf;
 	pf.path = path;
 	pf.type = scuff::plugin_type_from_string(plugfile_type);
@@ -389,19 +414,19 @@ auto retry_failed_devices(effects& fx, model&& m, const scuff::plugin& plugin, s
 
 static
 auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
-	const std::string plugfile_type = j["plugfile-type"];
-	const std::string path          = j["path"];
+	const std::string plugfile_type = j.at("plugfile-type");
+	const std::string path          = j.at("path");
 	const auto type = scuff::plugin_type_from_string(plugfile_type);
 	switch (type) {
 		case scuff::plugin_type::clap: {
-			const std::string name                  = j["name"];
-			const std::string id                    = j["id"];
-			const std::string url                   = j["url"];
-			const std::string vendor                = j["vendor"];
-			const std::string version               = j["version"];
-			const std::string path                  = j["path"];
-			const std::vector<std::string> features = j["features"];
-			const bool has_gui                      = j["has-gui"];
+			const std::string name                  = j.at("name");
+			const std::string id                    = j.at("id");
+			const std::string url                   = j.at("url");
+			const std::string vendor                = j.at("vendor");
+			const std::string version               = j.at("version");
+			const std::string path                  = j.at("path");
+			const std::vector<std::string> features = j.at("features");
+			const bool has_gui                      = j.at("has-gui");
 			scuff::plugin plugin;
 			plugin.ext_id        = ext::id::plugin{id};
 			plugin.name          = name;
@@ -411,6 +436,7 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 			plugin.clap_features = to_immer(features);
 			plugin.has_gui       = has_gui;
 			bool duplicate  = false;
+			id::plugin duplicate_of;
 			const auto candidate_id = id::plugin{id_gen_++};
 			transact([&](model&& m, effects& fx) {
 				plugin.plugfile = find_plugfile_from_path(m, path);
@@ -424,7 +450,8 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 						// The same plugin in a different file. The newer version wins.
 						// (And if they're the same, the one which was here first wins.)
 						if (compare_versions(version, *existing.version) <= 0) {
-							duplicate = true;
+							duplicate    = true;
+							duplicate_of = existing.id;
 							return m;
 						}
 					}
@@ -436,6 +463,11 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 				return retry_failed_devices(fx, std::move(m), plugin, scanner->flags);
 			});
 			if (duplicate) {
+				// Kept in case the one which won has gone (see the end of the scan.) The newest of them, if there are several.
+				const auto pos = scanner->skipped_duplicates.find(duplicate_of);
+				if (pos == scanner->skipped_duplicates.end() || compare_versions(version, *pos->second.version) > 0) {
+					scanner->skipped_duplicates.insert_or_assign(duplicate_of, plugin);
+				}
 				ui::scan_warning(ez::nort, std::format("The scanner found multiple plugins with the same id: '{}'", id));
 				return;
 			}
@@ -452,14 +484,15 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 
 static
 auto stderr_respond(scan_::scanner* scanner, const nlohmann::json& j) -> void {
-	const std::string type = j["type"];
+	const std::string type = j.at("type");
 	if (type == "broken-plugfile") { read_broken_plugfile(scanner, j); return; }
 	if (type == "broken-plugin")   { read_broken_plugin(scanner, j); return; }
+	if (type == "error")           { ui::scan_error(ez::nort, std::format("The scanner failed: {}", j.at("error").get<std::string>())); return; }
 }
 
 static
 auto stdout_respond(scan_::scanner* scanner, const nlohmann::json& j) -> void {
-	const std::string type = j["type"];
+	const std::string type = j.at("type");
 	if (type == "plugfile") { read_plugfile(scanner, j); return; }
 	if (type == "plugin")   { read_plugin(scanner, j); return; }
 }
@@ -483,10 +516,19 @@ auto report_exception(const std::vector<std::string>& args, const std::exception
 
 static
 auto respond_to_line(scan_::scanner* scanner, const scan_proc& proc, const std::string& line, respond_fn respond) -> void {
-	if (line.empty()) {
+	// Lines which don't start with the prefix weren't written by the scanner (a plugin printed them.) The scanner
+	// redirects the output of plugin calls, but it can't stop a plugin's own threads from printing.
+	const auto prefix = std::string_view{SCAN_OUTPUT_PREFIX};
+	auto text = std::string_view{line};
+	if (text.ends_with('\r')) {
+		text.remove_suffix(1);
+	}
+	if (!text.starts_with(prefix)) {
 		return;
 	}
-	try                               { respond(scanner, nlohmann::json::parse(line)); }
+	text.remove_prefix(prefix.size());
+	// nlohmann::json throws (rather than anything worse) for a missing key when it's asked for with at().
+	try                               { respond(scanner, nlohmann::json::parse(text)); }
 	catch (const std::exception& err) { report_exception(proc.args, err); }
 }
 

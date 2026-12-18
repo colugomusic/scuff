@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <mutex>
 #include <ranges>
 #include <string>
 #include <vector>
@@ -38,13 +39,16 @@ struct entry {
 };
 
 struct model {
+	std::mutex         mutex;
 	std::vector<entry> entries;
 };
 
-static model M_;
+// One for the whole program (not one per translation unit), and it can be used from any thread.
+inline model M_;
 
 template <typename FnT>
 auto find_fn(const dso::path& path, const dso::fn_name& fn_name) -> const FnT* {
+	const auto lock  = std::lock_guard{M_.mutex};
 	const auto match = [&path, &fn_name](const dso::entry& entry) { return entry.path == path && entry.fn_name == fn_name; };
 	if (const auto pos = std::ranges::find_if(M_.entries, match); pos != M_.entries.end()) {
 		return reinterpret_cast<FnT*>(pos->fn_ptr);

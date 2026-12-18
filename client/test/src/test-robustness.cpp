@@ -17,14 +17,7 @@ using test::rig;
 using test::make_device;
 using test::kill_all_sandboxes;
 
-auto set_env(const char* name, const char* value) -> void {
-#if defined(_WIN32)
-	_putenv_s(name, value ? value : "");
-#else
-	if (value) { setenv(name, value, 1); }
-	else       { unsetenv(name); }
-#endif
-}
+using test::set_env;
 
 // Scans, and waits for the scan to finish.
 auto scan_and_wait() -> void {

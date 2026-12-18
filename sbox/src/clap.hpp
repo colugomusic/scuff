@@ -164,7 +164,6 @@ auto log(ez::safe_t, sbox::app* app, id::device dev_id, clap_log_severity severi
 
 [[nodiscard]] static
 auto get_extension(ez::safe_t, sbox::app* app, const clap::iface_host& iface_host, id::device dev_id, std::string_view extension_id) -> const void* {
-	const auto m = app->model.read(ez::safe);
 	if (extension_id == std::string_view{CLAP_EXT_AUDIO_PORTS})         { return &iface_host.audio_ports; }
 	if (extension_id == std::string_view{CLAP_EXT_CONTEXT_MENU})        { return nullptr; } // Not implemented yet &iface.context_menu;
 	if (extension_id == std::string_view{CLAP_EXT_CONTEXT_MENU_COMPAT}) { return nullptr; } // Not implemented yet &iface.context_menu;
@@ -281,11 +280,12 @@ auto cb_state_mark_dirty(ez::main_t, sbox::app* app, id::device dev_id) -> void 
 	}
 }
 
-// The events in the device's shared memory. The buffer is in shared memory so even its size can't be believed.
-[[nodiscard]] static
-auto shm_events_in(const sbox::device& dev) -> std::span<const scuff::event> {
-	const auto& events_in = dev.service->shm.data->events_in;
-	return {events_in.data(), std::min(events_in.size(), events_in.capacity())};
+// The events in the device's shared memory, which the client wrote. Nothing there is believed without checking, so
+// they are copied out (the ones which make sense) into `out`.
+static
+auto read_shm_events_in(const sbox::device& dev, scuff::event_buffer* out) -> void {
+	out->clear();
+	dev.service->shm.data->events_in.read_into(out);
 }
 
 static
@@ -338,9 +338,10 @@ auto convert_input_events(ez::safe_t, const sbox::device& dev, const clap::devic
 static
 // Audio thread only. Converts the events which the client left in the shared memory, and empties it.
 auto convert_shm_input_events(ez::audio_t, const sbox::device& dev, const clap::device& clap_dev) -> void {
-	convert_input_events(ez::safe, dev, clap_dev, shm_events_in(dev));
-	// This only resets the size, the bytes which converted sysex events point to are still there until the client
-	// writes new events, which it doesn't do until this cycle is over.
+	// The converted sysex events point into this copy, which lasts until the next cycle.
+	auto& source = clap_dev.service.data->shm_input_events;
+	read_shm_events_in(dev, &source);
+	convert_input_events(ez::safe, dev, clap_dev, {source.data(), source.size()});
 	dev.service->shm.data->events_in.clear();
 }
 
@@ -386,15 +387,10 @@ static
 // kept. Events are only dropped if the buffer is full.
 auto convert_output_events(ez::audio_t, const sbox::device& dev, const clap::device& clap_dev) -> void {
 	auto& events_out = dev.service->shm.data->events_out;
-	if (events_out.size() > events_out.max_size()) {
-		// The client is not trusted, and nor is anything in the shared memory.
-		events_out.clear();
-	}
 	for (const auto& event : take_output_events(ez::safe, dev, clap_dev)) {
-		if (events_out.size() >= events_out.max_size()) {
+		if (!events_out.push_back(event)) {
 			break;
 		}
-		events_out.push_back(event);
 	}
 }
 
@@ -418,7 +414,9 @@ auto flush_device_events(ez::safe_t, const sbox::device& dev, const clap::device
 
 static
 auto flush_shm_events(ez::audio_t, const sbox::device& dev, const clap::device& clap_dev) -> void {
-	if (flush_device_events(ez::safe, dev, clap_dev, shm_events_in(dev))) {
+	auto& source = clap_dev.service.data->shm_input_events;
+	read_shm_events_in(dev, &source);
+	if (flush_device_events(ez::safe, dev, clap_dev, {source.data(), source.size()})) {
 		convert_output_events(ez::audio, dev, clap_dev);
 	}
 	dev.service->shm.data->events_in.clear();
@@ -595,8 +593,13 @@ auto panic(ez::audio_t, const clap::device& device) -> void {
 static
 // An inactive plugin's parameters are flushed on the main thread, so its events are handed over to the main thread.
 auto pass_events_to_main(ez::audio_t, const sbox::device& dev) -> void {
-	for (const auto& event : shm_events_in(dev)) {
-		if (!dev.service->input_events_for_main.try_enqueue(event)) {
+	const auto& events_in = dev.service->shm.data->events_in;
+	for (size_t i = 0; i < events_in.size(); i++) {
+		const auto event = events_in.get(i);
+		if (!event) {
+			continue;
+		}
+		if (!dev.service->input_events_for_main.try_enqueue(*event)) {
 			fu::debug_log("WARNING: Dropping events for an inactive device because its queue is full.");
 			break;
 		}
@@ -619,7 +622,7 @@ auto process(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void
 	}
 	if (!is_processing(ez::audio, clap_dev)) {
 		// It's the host's job to wake up a sleeping plugin when there is something for it to do.
-		if (!shm_events_in(dev).empty() || !inputs_are_quiet(ez::audio, dev.service->shm)) {
+		if (!dev.service->shm.data->events_in.empty() || !inputs_are_quiet(ez::audio, dev.service->shm)) {
 			set_flags(&clap_dev.service.data->atomic_flags, device_atomic_flags::schedule_process);
 		}
 		if (!is_scheduled_to_process(ez::audio, clap_dev) || !try_to_wake_up(ez::audio, clap_dev)) {
@@ -860,12 +863,12 @@ auto init_audio(ez::main_t, clap::device&& clap_dev, const sbox::device& dev) ->
 static
 // Returns false if the plugin has more ports than there is room for, in which case some were left out.
 auto init_audio(ez::main_t, sbox::app* app, id::device dev_id) -> bool {
-	auto all_ports_fit = true;
-	app->model.update_publish(ez::main, [=, &all_ports_fit](model&& m) {
+	// The plugin is asked first, not while the model is being updated, because the plugin can call back into the host.
+	auto port_info           = retrieve_audio_port_info(ez::main, app->model.read(ez::main).clap_devices.at(dev_id).iface->plugin);
+	const auto all_ports_fit = limit_audio_ports(&port_info);
+	app->model.update_publish(ez::main, [=](model&& m) {
 		auto dev        = m.devices.at(dev_id);
 		auto clap_dev   = m.clap_devices.at(dev_id);
-		auto port_info  = retrieve_audio_port_info(ez::main, clap_dev.iface->plugin);
-		all_ports_fit   = limit_audio_ports(&port_info);
 		clap_dev.service.audio_port_info = port_info;
 		clap_dev        = init_audio(ez::main, std::move(clap_dev), dev);
 		m.clap_devices  = m.clap_devices.insert(clap_dev);
@@ -908,12 +911,16 @@ auto rescan_audio_ports(ez::main_t, sbox::app* app, id::device dev_id, uint32_t 
 		return;
 	}
 	const auto dev = *found;
-	if (requires_not_active) {
-		if (is_active(ez::main, dev)) {
-			fu::debug_log("msg out -> report_warning");
-			app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("Device '{}' tried to rescan audio ports while it is still active!", *dev.name)});
-			return;
-		}
+	if (!requires_not_active) {
+		// Only the names have changed (CLAP_AUDIO_PORTS_RESCAN_NAMES), and they aren't used for anything. The buffers
+		// mustn't be rebuilt for this: the plugin is allowed to ask while it's active, and the audio thread may be
+		// using them.
+		return;
+	}
+	if (is_active(ez::main, dev)) {
+		fu::debug_log("msg out -> report_warning");
+		app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("Device '{}' tried to rescan audio ports while it is still active!", *dev.name)});
+		return;
 	}
 	if (!init_audio(ez::main, app, dev_id)) {
 		app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("Device '{}' has more than {} audio ports. Only the first {} are used.", *dev.name, MAX_AUDIO_PORTS, MAX_AUDIO_PORTS)});
@@ -1077,19 +1084,29 @@ auto process_msg_(ez::main_t, sbox::app* app, const device& dev, const clap::dev
 static
 auto process_msg_(ez::main_t, sbox::app* app, clap::device clap_dev, const clap::device_msg::params_rescan& msg) -> void {
 	fu::debug_log("clap::device_msg::params_rescan");
-	const auto m = app->model.read(ez::main);
-	auto dev = m.devices.at(clap_dev.id);
-	clap_dev = init_params(ez::main, std::move(clap_dev));
-	dev      = init_local_params(ez::main, std::move(dev), clap_dev);
-	app->model.update_publish(ez::main, [dev, clap_dev](model&& m){
-		m.clap_devices = m.clap_devices.insert(clap_dev);
+	// `clap_dev` is the copy which was taken when the message was queued, and the device may have changed since then (or
+	// gone.) The plugin is asked about its parameters first, outside the update (because the plugin can call back into
+	// the host, which may want the model), and only the parameters are written to the current version of the device.
+	const auto rescanned  = init_params(ez::main, std::move(clap_dev));
+	auto still_exists     = false;
+	sbox::device dev;
+	app->model.update_publish(ez::main, [&rescanned, &still_exists, &dev](model&& m){
+		const auto current_clap_dev = m.clap_devices.find(rescanned.id);
+		const auto current_dev      = m.devices.find(rescanned.id);
+		still_exists = current_clap_dev && current_dev;
+		if (!still_exists) {
+			return m;
+		}
+		auto c   = *current_clap_dev;
+		c.params = rescanned.params;
+		dev      = init_local_params(ez::main, sbox::device{*current_dev}, c);
+		m.clap_devices = m.clap_devices.insert(c);
 		m.devices      = m.devices.insert(dev);
 		return m;
 	});
-	//while (!IsDebuggerPresent()) {
-	//	std::this_thread::sleep_for(std::chrono::milliseconds(100));
-	//}
-	//__debugbreak();
+	if (!still_exists) {
+		return;
+	}
 	fu::debug_log("msg out -> device_param_info");
 	app->msgs_out.lock()->push_back(scuff::msg::out::device_param_info{dev.id.value, op::make_client_param_info(dev)});
 }
@@ -1114,9 +1131,7 @@ auto flush_inactive_device_events(ez::main_t, sbox::app* app, const sbox::device
 	if (!audio_running) {
 		// The client doesn't write to the shared memory of a sandbox which isn't processing audio.
 		auto& events_in = dev.service->shm.data->events_in;
-		for (const auto& e : shm_events_in(dev)) {
-			if (events.size() < events.capacity()) { events.push_back(e); }
-		}
+		events_in.read_into(&events);
 		events_in.clear();
 	}
 	while (events.size() < events.capacity() && dev.service->input_events_for_main.try_dequeue(event)) {
@@ -1673,9 +1688,12 @@ auto create_gui(ez::main_t, sbox::app* app, const sbox::device& dev) -> sbox::cr
 		return {};
 	}
 	fu::debug_log("INFO: iface.gui->create succeeded");
-	uint32_t width = 5000, height = 5000;
+	uint32_t width = 800, height = 600;
 	if (!iface.gui->get_size(iface.plugin, &width, &height)) {
 		fu::log("ERROR: iface.gui->get_size failed");
+		// It may have written something before it failed.
+		width  = 800;
+		height = 600;
 	}
 	const auto resizable = iface.gui->can_resize(iface.plugin);
 	sbox::create_gui_result result;
