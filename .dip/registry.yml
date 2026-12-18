@@ -50,3 +50,7 @@
   url: https://github.com/tcbrindle/flux/archive/refs/tags/v0.4.0.zip
   md5: bbccf51fe3ae6a1c76806ee031892920
   cmake-options: -DFLUX_BUILD_EXAMPLES=OFF -DFLUX_BUILD_TESTS=OFF
+-
+  name: vst3sdk
+  path: extra-dependencies/vst3sdk
+  cmake-options: -DVST3SDK_BUILD_VALIDATOR=ON

@@ -83,30 +83,79 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/scuff-client-config.cmake" DESTINATIO
 # Tests ########################################################################
 if (SCUFF_BUILD_CLIENT_TESTS)
 	# A small CLAP plugin the tests can rely on being installed.
-	add_library(scuff-test-plugin MODULE
-		test/plugin/test-plugin.cpp
+	add_library(scuff-test-clap-plugin MODULE
+		test/plugin/test-clap-plugin.cpp
 		test/plugin/test-plugin-os.hpp
 		$<$<BOOL:${WIN32}>:test/plugin/test-plugin-os-win.cpp>
 		$<$<NOT:$<BOOL:${WIN32}>>:test/plugin/test-plugin-os-posix.cpp>
 	)
-	target_link_libraries(scuff-test-plugin PRIVATE clap)
-	target_compile_features(scuff-test-plugin PRIVATE cxx_std_23)
-	set_target_properties(scuff-test-plugin PROPERTIES
+	target_link_libraries(scuff-test-clap-plugin PRIVATE clap)
+	target_compile_features(scuff-test-clap-plugin PRIVATE cxx_std_23)
+	set_target_properties(scuff-test-clap-plugin PROPERTIES
 		PREFIX ""
 		OUTPUT_NAME "scuff-test"
 		SUFFIX ".clap"
 		LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-plugins"
 	)
+	# The VST3 counterpart (see test-vst3-plugin.cpp), built as a VST3 bundle: scuff-test.vst3/Contents/<arch>/...
+	# It goes in a directory of its own, so the CLAP tests' scans of TEST_PLUGIN_DIR don't find it.
+	find_package(vst3sdk 3.8 REQUIRED CONFIG)
+	set(scuff-test-vst3-dir    "${CMAKE_CURRENT_BINARY_DIR}/test-plugins-vst3")
+	set(scuff-test-vst3-bundle "${scuff-test-vst3-dir}/scuff-test.vst3")
+	add_library(scuff-test-vst3-plugin MODULE
+		test/plugin/test-vst3-plugin.cpp
+		test/plugin/test-plugin-os.hpp
+		$<$<BOOL:${WIN32}>:test/plugin/test-plugin-os-win.cpp>
+		$<$<NOT:$<BOOL:${WIN32}>>:test/plugin/test-plugin-os-posix.cpp>
+	)
+	target_link_libraries(scuff-test-vst3-plugin PRIVATE vst3sdk::sdk vst3sdk::plugin_entry)
+	target_compile_features(scuff-test-vst3-plugin PRIVATE cxx_std_23)
+	# Only the module's entry points are exported (they're marked SMTG_EXPORT_SYMBOL.)
+	set_target_properties(scuff-test-vst3-plugin PROPERTIES
+		PREFIX ""
+		OUTPUT_NAME "scuff-test"
+		CXX_VISIBILITY_PRESET hidden
+		VISIBILITY_INLINES_HIDDEN ON
+	)
+	if (APPLE)
+		set_target_properties(scuff-test-vst3-plugin PROPERTIES
+			BUNDLE TRUE
+			BUNDLE_EXTENSION "vst3"
+			LIBRARY_OUTPUT_DIRECTORY "${scuff-test-vst3-dir}"
+		)
+	else()
+		# The architecture folder names are the ones in the VST3 documentation (Plugin Format.)
+		if (WIN32)
+			if (CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|arm64|aarch64")
+				set(scuff-test-vst3-arch "arm64-win")
+			else()
+				set(scuff-test-vst3-arch "x86_64-win")
+			endif()
+			set(scuff-test-vst3-suffix ".vst3")
+		else()
+			set(scuff-test-vst3-arch "${CMAKE_SYSTEM_PROCESSOR}-linux")
+			set(scuff-test-vst3-suffix ".so")
+		endif()
+		set_target_properties(scuff-test-vst3-plugin PROPERTIES
+			SUFFIX "${scuff-test-vst3-suffix}"
+			LIBRARY_OUTPUT_DIRECTORY "${scuff-test-vst3-bundle}/Contents/${scuff-test-vst3-arch}"
+		)
+	endif()
+	if (TARGET vst3sdk::validator)
+		# The SDK's validator checks the plugin against the VST3 rules (and exercises it in ways the scuff tests don't.)
+		add_test(NAME scuff-test-vst3-plugin-validator COMMAND $<TARGET_FILE:vst3sdk::validator> "${scuff-test-vst3-bundle}")
+	endif()
 	list (APPEND scuff-client-test-src
 		test/src/main.cpp
-		test/src/test-concurrency.cpp
-		test/src/test-lifecycle.cpp
-		test/src/test-regressions.cpp
-		test/src/test-robustness.cpp
-		test/src/test-features.cpp
-		test/src/test-notes.cpp
-		test/src/test-rescan.cpp
+		test/src/test-clap-concurrency.cpp
+		test/src/test-clap-lifecycle.cpp
+		test/src/test-clap-regressions.cpp
+		test/src/test-clap-robustness.cpp
+		test/src/test-clap-features.cpp
+		test/src/test-clap-notes.cpp
+		test/src/test-clap-rescan.cpp
 		test/src/test-signaling.cpp
+		test/src/test-vst3-plugin.cpp
 		test/src/test-utils.hpp
 		test/src/test-os.hpp
 		$<$<BOOL:${WIN32}>:test/src/test-os-win.cpp>
@@ -116,7 +165,8 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 	add_executable(scuff::client::test ALIAS scuff-client-test)
 	add_dependencies(scuff-client-test scuff::sbox)
 	add_dependencies(scuff-client-test scuff::scan)
-	add_dependencies(scuff-client-test scuff-test-plugin)
+	add_dependencies(scuff-client-test scuff-test-clap-plugin)
+	add_dependencies(scuff-client-test scuff-test-vst3-plugin)
 	target_include_directories(scuff-client-test PRIVATE
 		${CMAKE_CURRENT_LIST_DIR}/..
 	)
@@ -131,6 +181,7 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 		clap
 		CsLibGuarded::CsLibGuarded
 		scuff::client
+		vst3sdk::sdk_hosting
 		scuff::common::sources
 	)
 	if (APPLE)
@@ -154,6 +205,7 @@ if (SCUFF_BUILD_CLIENT_TESTS)
 		SBOX_EXE_PATH="${sbox_target_file}"
 		SCAN_EXE_PATH="${scan_target_file}"
 		TEST_PLUGIN_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-plugins"
+		TEST_VST3_PLUGIN_DIR="${scuff-test-vst3-dir}"
 		$<$<CXX_COMPILER_ID:MSVC>:DOCTEST_CONFIG_USE_STD_HEADERS>
 		$<$<CXX_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>
 	)

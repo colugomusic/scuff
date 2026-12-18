@@ -1,7 +1,7 @@
 // Tests for instruments, and for the note-ports extension: which events a device is given, and in which dialect.
 //
 // The test synth's output is its gain times the sum of the velocities of the notes it's holding, and it sleeps when it
-// isn't holding any (see test-plugin.cpp.) Every test plugin has one note input port whose dialects can be changed.
+// isn't holding any (see test-clap-plugin.cpp.) Every test plugin has one note input port whose dialects can be changed.
 
 #include "test-utils.hpp"
 #include <algorithm>
