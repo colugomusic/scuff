@@ -16,7 +16,7 @@
   name: edwin
   git: https://github.com/colugomusic/edwin.git
   track: master
-  commit: 19b3dcf793c9c6ec34f5730b43572f80555b8390
+  commit: 9d65fb3858ac758832bb86555d221481531abc4f
 -
   name: fulog
   git: https://github.com/colugomusic/fulog.git
