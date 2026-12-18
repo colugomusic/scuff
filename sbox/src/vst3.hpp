@@ -524,7 +524,7 @@ auto note_on(device_service_audio* audio, Steinberg::int32 offset, const scuff::
 		audio->next_note_id = audio->next_note_id == std::numeric_limits<int32_t>::max() ? 0x40000000 : audio->next_note_id + 1;
 	}
 	if (audio->active_notes.size() < audio->active_notes.capacity()) {
-		audio->active_notes.push_back({e.port_index, e.channel, e.key, note_id});
+		audio->active_notes.push_back({e.port_index, e.channel, e.key, note_id, e.note_id == -1});
 	}
 	auto ev = make_event(offset, e.port_index, sv::Event::kNoteOnEvent);
 	ev.noteOn.channel  = e.channel;
@@ -555,6 +555,9 @@ auto note_off(device_service_audio* audio, Steinberg::int32 offset, int32_t note
 		ev.noteOff.noteId   = notes[i].note_id;
 		ev.noteOff.tuning   = 0.0f;
 		add_event(audio, ev);
+		if (notes[i].host_id && audio->ended_host_notes.size() < audio->ended_host_notes.capacity()) {
+			audio->ended_host_notes.push_back(notes[i]);
+		}
 		notes.erase(notes.begin() + std::ptrdiff_t(i));
 	}
 	// A note the host didn't start (or has forgotten), which says exactly which it is, still gets its note off.
@@ -761,6 +764,7 @@ auto prepare_inputs(ez::audio_t, const sbox::device& dev, const vst3::device& vs
 	audio->input_params.clearQueue();
 	audio->input_events.clear();
 	audio->converted_events.clear();
+	audio->ended_host_notes.clear();
 	param_change change;
 	while (data.to_processor.try_dequeue(change)) {
 		add_param_change(&audio->input_params, change.id, 0, change.value);
@@ -843,8 +847,27 @@ auto from_vst3_expression(sv::NoteExpressionTypeID type, double value) -> std::o
 }
 
 [[nodiscard]] static
+// The note which the host gave this ID to, if it did (the client didn't give the note one.) It may have ended this cycle.
+auto find_host_note(const device_service_audio& audio, int32_t note_id) -> const active_note* {
+	if (note_id == -1) {
+		return nullptr;
+	}
+	const auto is_it = [note_id](const active_note& note) { return note.host_id && note.note_id == note_id; };
+	if (const auto it = std::ranges::find_if(audio.active_notes, is_it); it != audio.active_notes.end()) {
+		return &*it;
+	}
+	if (const auto it = std::ranges::find_if(audio.ended_host_notes, is_it); it != audio.ended_host_notes.end()) {
+		return &*it;
+	}
+	return nullptr;
+}
+
+[[nodiscard]] static
 // The event the plugin output, as one of scuff's. Nothing if there's no such thing.
-auto from_vst3(const sv::Event& e) -> std::optional<scuff::event> {
+// An event about a note which the host gave an ID to goes back to the client without it (the client never heard of it),
+// and addressed by the note's port, channel and key instead. (A plugin which outputs something about such a note in a
+// later cycle than the one it ended in gives the client the host's ID, which the client can only ignore.)
+auto from_vst3(const device_service_audio& audio, const sv::Event& e) -> std::optional<scuff::event> {
 	using t = scuff::events::type;
 	const auto header = [&e](t type) { return scuff::events::header{uint32_t(std::max(0, e.sampleOffset)), type, 0}; };
 	const auto port   = int16_t(e.busIndex);
@@ -859,6 +882,9 @@ auto from_vst3(const sv::Event& e) -> std::optional<scuff::event> {
 			out.channel    = on ? e.noteOn.channel : e.noteOff.channel;
 			out.key        = on ? e.noteOn.pitch : e.noteOff.pitch;
 			out.velocity   = on ? e.noteOn.velocity : e.noteOff.velocity;
+			if (find_host_note(audio, out.note_id)) {
+				out.note_id = -1;
+			}
 			return out;
 		}
 		case sv::Event::kPolyPressureEvent: {
@@ -870,6 +896,9 @@ auto from_vst3(const sv::Event& e) -> std::optional<scuff::event> {
 			out.channel    = e.polyPressure.channel;
 			out.key        = e.polyPressure.pitch;
 			out.value      = e.polyPressure.pressure;
+			if (find_host_note(audio, out.note_id)) {
+				out.note_id = -1;
+			}
 			return out;
 		}
 		case sv::Event::kNoteExpressionValueEvent: {
@@ -886,6 +915,12 @@ auto from_vst3(const sv::Event& e) -> std::optional<scuff::event> {
 			out.channel    = -1;
 			out.key        = -1;
 			out.value      = converted->second;
+			if (const auto note = find_host_note(audio, out.note_id)) {
+				out.note_id    = -1;
+				out.port_index = note->port;
+				out.channel    = note->channel;
+				out.key        = note->key;
+			}
 			return out;
 		}
 		case sv::Event::kDataEvent: {
@@ -1004,7 +1039,7 @@ auto take_output_events(ez::audio_t, const sbox::device& dev, device_service_aud
 		if (audio->output_events.getEvent(i, e) != Steinberg::kResultOk) {
 			continue;
 		}
-		if (const auto converted = from_vst3(e)) {
+		if (const auto converted = from_vst3(*audio, e)) {
 			if (!events_out.push_back(*converted)) {
 				break;
 			}
@@ -1142,6 +1177,7 @@ auto activate(ez::main_t, sbox::app* app, id::device dev_id, double sr, scuff::r
 	audio.continuous_time     = 0;
 	// A plugin which is activated again starts with no notes.
 	audio.active_notes.clear();
+	audio.ended_host_notes.clear();
 	if (data.component->setActive(true) != Steinberg::kResultOk) {
 		return false;
 	}

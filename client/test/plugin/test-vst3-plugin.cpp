@@ -7,9 +7,12 @@
 // Scuff Test Gain  (Fx)              : multiplies the audio by its 'gain' parameter.
 // Scuff Test Stall (Fx)              : like Gain, but sleeps for 'stall_ms' milliseconds in every process() call.
 // Scuff Test Synth (Instrument|Synth): plays the notes it's given (note on/off events). Every output channel is the
-//                                      gain times the sum of the velocities of the notes being held. It maps MIDI CC 7
-//                                      (channel volume) on any channel to 'gain' (IMidiMapping.) It's the only one
-//                                      with an editor (see "Editor" below.)
+//                                      gain times the sum, over the notes being held, of each one's velocity x its
+//                                      volume x (1 + its pressure). A note's volume is its volume note expression
+//                                      (kVolumeTypeID) as a gain, 4 x the normalized value (1 until it's given one),
+//                                      and its pressure is from poly pressure events (0 until it's given one.) It maps
+//                                      MIDI CC 7 (channel volume) on any channel to 'gain' (IMidiMapping.) It's the
+//                                      only one with an editor (see "Editor" below.)
 //
 // Parameters. VST 3 parameter values are always normalized [0, 1]. "Plain" below is what the plug-in makes of them:
 // continuous ones are min + normalized * (max - min), discrete ones (stepCount > 0) are the step,
@@ -77,6 +80,7 @@
 //   while inactive or while processing. terminate while active. setProcessing(true) while inactive.
 // - process() while not processing, before setupProcessing, or with more samples than maxSamplesPerBlock.
 // - An event for a bus the plug-in doesn't have.
+// - (Synth) A note expression or poly pressure event for a note it isn't holding, or with a value outside 0..1.
 //
 // - Calling the editor from a thread other than the UI thread. Attaching it to anything but a window of the platform's
 //   type (or to nothing), or attaching it twice. Giving it a size it said it can't be (narrower or shorter than 100.)
@@ -85,6 +89,9 @@
 // Editor: it draws nothing. It starts out 300x200 and can be resized. When it's attached, on Linux, it asks the host's
 // run loop (IRunLoop, from its frame) for a 10ms timer and to watch a pipe for reading. Each tick of the timer writes to
 // the pipe, and the editor reads what's there when the host says it's readable. (See test-plugin-os-lin-vst3.cpp.)
+//
+// Every note expression value event (kNoteExpressionValueEvent) and poly pressure event (kPolyPressureEvent) which goes
+// in comes back out as it is.
 //
 // A sysex event (kDataEvent, kMidiSysEx) which goes in comes back out, reversed. The plug-in only keeps the bytes it
 // comes out with until the start of the next process() call (it scribbles over them then), so the host has to copy
@@ -112,6 +119,7 @@
 #include "pluginterfaces/vst/ivstchannelcontextinfo.h"
 #include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivstmidicontrollers.h"
+#include "pluginterfaces/vst/ivstnoteexpression.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
 #include "public.sdk/source/main/moduleinit.h"
 #include "public.sdk/source/main/pluginfactory.h"
@@ -275,7 +283,7 @@ auto arrangement_for(uint32 channels) -> SpeakerArrangement {
 	return (SpeakerArrangement{1} << channels) - 1;
 }
 
-auto u16(const std::string& s) -> std::u16string { return VST3::StringConvert::convert(s); }
+auto u16(const std::string& s) -> std::u16string { return Steinberg::Vst::StringConvert::convert(s); }
 
 struct config {
 	uint32 ports       = 1;
@@ -357,6 +365,8 @@ struct voice {
 	int16 channel;
 	int16 pitch;
 	float velocity;
+	float volume   = 1.0f;
+	float pressure = 0.0f;
 };
 
 class test_processor : public AudioEffect {
@@ -467,7 +477,7 @@ public:
 		}
 		if (kind_ == kind::synth) {
 			float velocities = 0.0f;
-			for (uint32 i = 0; i < voice_count_; i++) { velocities += voices_[i].velocity; }
+			for (uint32 i = 0; i < voice_count_; i++) { velocities += voices_[i].velocity * voices_[i].volume * (1.0f + voices_[i].pressure); }
 			for (int32 bus = 0; bus < data.numOutputs; bus++) {
 				auto& out = data.outputs[bus];
 				out.silenceFlags = 0;
@@ -618,6 +628,16 @@ private:
 					if (kind_ == kind::synth) { stop_notes(e.noteOff.noteId, e.noteOff.channel, e.noteOff.pitch); }
 					break;
 				}
+				case Event::kNoteExpressionValueEvent: {
+					if (kind_ == kind::synth) { note_expression(e.noteExpressionValue); }
+					echo(data, e);
+					break;
+				}
+				case Event::kPolyPressureEvent: {
+					if (kind_ == kind::synth) { poly_pressure(e.polyPressure); }
+					echo(data, e);
+					break;
+				}
 				case Event::kDataEvent: {
 					if (e.data.type == DataEvent::kMidiSysEx) { echo_sysex(data, e); }
 					break;
@@ -627,6 +647,34 @@ private:
 		}
 	}
 
+	// The voice which the host means: the one with the note ID, or else the one on the channel and key.
+	auto find_voice(int32 note_id, int16 channel, int16 pitch) -> voice* {
+		for (uint32 i = 0; i < voice_count_; i++) {
+			auto& v = voices_[i];
+			if (note_id != -1 ? v.note_id == note_id : (v.channel == channel && v.pitch == pitch)) { return &v; }
+		}
+		return nullptr;
+	}
+	auto note_expression(const NoteExpressionValueEvent& e) -> void {
+		const auto v = find_voice(e.noteId, -1, -1);
+		if (!v || e.noteId == -1 || !(e.value >= 0.0 && e.value <= 1.0)) {
+			violation();
+			return;
+		}
+		if (e.typeId == kVolumeTypeID) { v->volume = float(4.0 * e.value); }
+	}
+	auto poly_pressure(const PolyPressureEvent& e) -> void {
+		const auto v = find_voice(e.noteId, e.channel, e.pitch);
+		if (!v || !(e.pressure >= 0.0f && e.pressure <= 1.0f)) {
+			violation();
+			return;
+		}
+		v->pressure = e.pressure;
+	}
+	auto echo(ProcessData& data, const Event& in) -> void {
+		auto out = in;
+		if (data.outputEvents) { data.outputEvents->addEvent(out); }
+	}
 	auto echo_sysex(ProcessData& data, const Event& in) -> void {
 		if (!data.outputEvents || !in.data.bytes || in.data.size == 0 || in.data.size > sizeof(sysex_out_)) { return; }
 		std::reverse_copy(in.data.bytes, in.data.bytes + in.data.size, sysex_out_);
@@ -963,7 +1011,7 @@ public:
 		TChar name[256] = {};
 		if (list->getString(ChannelContext::kChannelNameKey, name, sizeof(name)) == kResultOk) {
 			name[255]   = 0;
-			const auto utf8 = VST3::StringConvert::convert(name);
+			const auto utf8 = Steinberg::Vst::StringConvert::convert(name);
 			name_length = utf8.size();
 			text        = utf8;
 		}

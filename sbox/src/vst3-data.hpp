@@ -87,6 +87,9 @@ struct active_note {
 	int16_t channel;
 	int16_t key;
 	int32_t note_id;
+	// The client didn't give the note an ID, so the host gave it one. The client never hears of that ID: an event about
+	// the note which comes out of the plugin goes back to the client without it (see from_vst3.)
+	bool host_id = false;
 };
 
 static constexpr size_t MAX_ACTIVE_NOTES = 1024;
@@ -131,6 +134,9 @@ struct device_service_audio {
 	// The input events of this cycle, made into VST3 events, before they're sorted.
 	boost::container::static_vector<Steinberg::Vst::Event, EVENT_PORT_SIZE * 2> converted_events;
 	boost::container::static_vector<active_note, MAX_ACTIVE_NOTES> active_notes;
+	// The notes with IDs the host gave them which ended this cycle. What the plugin outputs about them in the same
+	// cycle (its note offs, if it passes notes through) still has to be given back to the client without those IDs.
+	boost::container::static_vector<active_note, MAX_ACTIVE_NOTES> ended_host_notes;
 	// The note IDs which the host gives the notes which come without one. (Out of the way of the ones the client gives.)
 	int32_t next_note_id = 0x40000000;
 	// The last transport event the client sent, and how many samples have been processed since the start of the cycle
