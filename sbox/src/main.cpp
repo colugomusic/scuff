@@ -584,12 +584,96 @@ TEST_CASE("note routing: MIDI 2.0 to a port which doesn't support it") {
 	CHECK(std::get<events::midi>(*midi).data[2] == 127);
 	// And on to note events, if that's what the port wants.
 	CHECK(std::holds_alternative<events::note>(*route({note_dialects::clap}, wrapped)));
-	// A MIDI 2.0 message can't be.
-	events::midi2 native{};
-	native.header.event_type = events::type::midi2;
-	native.data[0]           = (0x4u << 28) | (0x90u << 16) | (60u << 8);
-	CHECK(!route({note_dialects::midi}, native));
-	CHECK(route({note_dialects::midi2}, native));
+	// A MIDI 2.0 channel voice message goes to a port which only takes note events as a note event, at its full
+	// resolution, and to one which takes MIDI 1.0 as that, at MIDI 1.0's.
+	const auto native = [](uint32_t status, uint32_t index, uint32_t value) {
+		events::midi2 e{};
+		e.header.event_type = events::type::midi2;
+		e.header.time       = 7;
+		e.data[0]           = (0x4u << 28) | (status << 16) | (index << 8);
+		e.data[1]           = value;
+		return e;
+	};
+	CHECK(route({note_dialects::midi2}, native(0x90, 60, 0xFFFFu << 16)));
+	const auto note = route({note_dialects::clap}, native(0x93, 60, 0x8000u << 16));
+	REQUIRE(note);
+	const auto& n = std::get<events::note>(*note);
+	CHECK(n.header.event_type == events::type::note_on);
+	CHECK(n.header.time == 7);
+	CHECK(n.channel == 3);
+	CHECK(n.key == 60);
+	CHECK(n.velocity == doctest::Approx(double(0x8000) / 65535.0));
+	// (A MIDI 2.0 note on with no velocity is still a note on.)
+	CHECK(std::get<events::note>(*route({note_dialects::clap}, native(0x90, 60, 0))).header.event_type == events::type::note_on);
+	CHECK(std::get<events::note>(*route({note_dialects::clap}, native(0x80, 60, 0))).header.event_type == events::type::note_off);
+	CHECK(std::get<events::note_expression>(*route({note_dialects::clap}, native(0xA0, 60, 0xFFFFFFFFu))).value == doctest::Approx(1.0));
+	// A port which takes note events and MIDI 1.0 gets the notes as note events, and the rest as MIDI 1.0.
+	CHECK(std::holds_alternative<events::note>(*route({note_dialects::clap | note_dialects::midi}, native(0x90, 60, 0xFFFFu << 16))));
+	CHECK(std::holds_alternative<events::midi>(*route({note_dialects::clap | note_dialects::midi}, native(0xB0, 7, 0x80000000u))));
+	// Something which isn't a note can't go to a port which only takes note events.
+	CHECK(!route({note_dialects::clap}, native(0xB0, 7, 0x80000000u)));
+	const auto midi1 = [&](uint32_t status, uint32_t index, uint32_t value) -> std::optional<events::midi> {
+		const auto routed = route({note_dialects::midi}, native(status, index, value));
+		if (!routed) { return std::nullopt; }
+		return std::get<events::midi>(*routed);
+	};
+	const auto on = midi1(0x91, 60, 0xFFFFu << 16);
+	REQUIRE(on);
+	CHECK(on->header.time == 7);
+	CHECK(on->data[0] == 0x91);
+	CHECK(on->data[1] == 60);
+	CHECK(on->data[2] == 127);
+	CHECK(midi1(0x90, 60, 0)->data[2] == 1);              // A MIDI 1.0 note on with no velocity would be a note off.
+	CHECK(midi1(0x80, 60, 0x8000u << 16)->data[2] == 64);
+	CHECK(midi1(0xA0, 60, 0xFFFFFFFFu)->data[2] == 127);
+	const auto cc = midi1(0xB2, 7, 0x80000000u);
+	CHECK(cc->data[0] == 0xB2);
+	CHECK(cc->data[1] == 7);
+	CHECK(cc->data[2] == 64);
+	CHECK(midi1(0xC0, 0, 5u << 24)->data[1] == 5);        // The program.
+	CHECK(midi1(0xD0, 0, 0xFFFFFFFFu)->data[1] == 127);
+	const auto bend = midi1(0xE0, 0, 0x80000000u);        // The middle.
+	CHECK(bend->data[1] == 0x00);
+	CHECK(bend->data[2] == 0x40);
+	// Registered and assignable controllers, and per-note messages, have no MIDI 1.0 equivalent in one message.
+	CHECK(!midi1(0x20, 0, 0));
+	CHECK(!midi1(0x60, 60, 0));
+	// Nor does a MIDI 2.0 message of another type (a utility message, say.)
+	events::midi2 utility{};
+	utility.header.event_type = events::type::midi2;
+	CHECK(!route({note_dialects::midi}, utility));
+	CHECK(!route({note_dialects::clap}, utility));
+}
+
+TEST_CASE("note routing: channels and keys which a plugin couldn't make sense of") {
+	// Note events whose channel or key isn't one CLAP allows (0..15, 0..127, or -1 for any) are dropped.
+	CHECK(!route({note_dialects::clap}, make_note(events::type::note_on, 0, 16, 60, 1.0)));
+	CHECK(!route({note_dialects::clap}, make_note(events::type::note_on, 0, 0, 128, 1.0)));
+	CHECK(!route({note_dialects::clap}, make_note(events::type::note_off, 0, -2, 60, 0.0)));
+	CHECK(!route({note_dialects::clap}, make_note(events::type::note_off, 0, 0, 300, 0.0)));
+	// A note on has to say exactly which note it is.
+	CHECK(!route({note_dialects::clap}, make_note(events::type::note_on, 0, -1, 60, 1.0)));
+	CHECK(!route({note_dialects::clap}, make_note(events::type::note_on, 0, 0, -1, 1.0)));
+	CHECK(route({note_dialects::clap}, make_note(events::type::note_on, 0, 15, 127, 1.0)));
+	// The others can be for any channel or key.
+	CHECK(route({note_dialects::clap}, make_note(events::type::note_off, 0, -1, -1, 0.0)));
+	// The same goes for note expressions, whose value has to be a number too.
+	events::note_expression ne{};
+	ne.header.event_type = events::type::note_expression;
+	ne.id                = events::note_expression_id::pressure;
+	ne.port_index        = 0;
+	ne.channel           = -1;
+	ne.key               = -1;
+	ne.value             = 0.5;
+	CHECK(route({note_dialects::clap}, ne));
+	ne.key = 128;
+	CHECK(!route({note_dialects::clap}, ne));
+	ne.key     = 60;
+	ne.channel = 16;
+	CHECK(!route({note_dialects::clap}, ne));
+	ne.channel = 0;
+	ne.value   = std::nan("");
+	CHECK(!route({note_dialects::clap}, ne));
 }
 
 TEST_CASE("is_valid_utf8") {

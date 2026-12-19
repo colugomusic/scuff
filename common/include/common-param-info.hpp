@@ -32,6 +32,17 @@ enum param_flags {
 	param_is_program_change          = 1 << 17,
 };
 
+// What a plugin asks the host to forget about one of its parameters (group_ui::on_device_param_cleared.) The same as
+// CLAP's clap_param_clear_flags.
+enum param_clear_flags : uint32_t {
+	// Everything the host has to do with the parameter: it has gone, or it means something else now.
+	param_clear_all         = 1 << 0,
+	// The host's automation of the parameter.
+	param_clear_automations = 1 << 1,
+	// The host's modulation of the parameter.
+	param_clear_modulations = 1 << 2,
+};
+
 struct param_info {
 	ext::id::param id; // Either a clap_id or a Steinberg::Vst::ParamID
 	uint32_t flags;

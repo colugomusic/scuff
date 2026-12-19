@@ -6,6 +6,7 @@
 #include "test-utils.hpp"
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <optional>
 
 namespace {
@@ -410,6 +411,106 @@ TEST_CASE("note events which a device can't be given are dropped") {
 		r.send(make_note(scuff::events::type::note_end, 60, 0.0));
 		for (int i = 0; i < 20; i++) { r.host.process(); }
 		CHECK(r.violations() == 0.0);
+	}
+}
+
+TEST_CASE("note and parameter events which a plugin couldn't make sense of are dropped") {
+	// The test synth counts anything which CLAP doesn't allow as a violation.
+	SUBCASE("a note whose channel or key is out of range") {
+		synth_rig r{CLAP};
+		r.send(make_note(scuff::events::type::note_on, 300, 1.0, -1, 0, 0));
+		r.send(make_note(scuff::events::type::note_on, 60, 1.0, -1, 0, 40));
+		r.send(make_note(scuff::events::type::note_on, 60, 1.0, -1, 0, -1)); // A note on has to say which note.
+		r.send(make_note(scuff::events::type::note_on, -1, 1.0, -1, 0, 0));
+		r.send(make_note(scuff::events::type::note_off, 200, 0.0, -1, 0, 0));
+		for (int i = 0; i < 20; i++) { r.host.process(); }
+		CHECK(r.settles_at(0.0f));
+		CHECK(r.voices() == 0.0);
+		CHECK(r.violations() == 0.0);
+	}
+	SUBCASE("a note expression whose key is out of range, or whose value isn't a number") {
+		synth_rig r{CLAP};
+		scuff::events::note_expression e{};
+		e.header.event_type = scuff::events::type::note_expression;
+		e.id                = scuff::events::note_expression_id::pressure;
+		e.note_id           = -1;
+		e.port_index        = 0;
+		e.channel           = 0;
+		e.key               = 200;
+		e.value             = 0.5;
+		r.send(e);
+		e.key   = 60;
+		e.value = std::numeric_limits<double>::quiet_NaN();
+		r.send(e);
+		for (int i = 0; i < 20; i++) { r.host.process(); }
+		CHECK(r.violations() == 0.0);
+	}
+	SUBCASE("a parameter event for a channel, key or port which can't be, or whose value isn't a number") {
+		synth_rig r{CLAP};
+		r.send(note_on(60, 1.0));
+		REQUIRE(r.settles_at(1.0f));
+		auto gain = std::get<scuff::events::param_value>(test::make_param_event(r.dev.id(), 0, 0.5).event);
+		auto bad  = gain;
+		bad.channel = 99;
+		r.send(bad);
+		bad = gain;
+		bad.key = 128;
+		r.send(bad);
+		bad = gain;
+		bad.port_index = 3;
+		r.send(bad);
+		bad = gain;
+		bad.value = std::numeric_limits<double>::quiet_NaN();
+		r.send(bad);
+		scuff::events::param_mod mod{};
+		mod.header.event_type = scuff::events::type::param_mod;
+		mod.param             = 0;
+		mod.note_id           = -1;
+		mod.port_index        = -1;
+		mod.channel           = 16;
+		mod.key               = -1;
+		mod.amount            = 0.5;
+		r.send(mod);
+		for (int i = 0; i < 20; i++) { r.host.process(); }
+		// None of them reached the plugin, so the gain is what it was.
+		CHECK(r.settles_at(1.0f));
+		CHECK(r.violations() == 0.0);
+		// One which makes sense does.
+		r.send(gain);
+		CHECK(r.settles_at(0.5f));
+		CHECK(r.violations() == 0.0);
+	}
+}
+
+TEST_CASE("MIDI 2.0 channel voice messages reach a port which doesn't support MIDI 2.0") {
+	SUBCASE("as note events, at their full resolution") {
+		synth_rig r{CLAP};
+		r.send(midi2_note(true, 60, 0x8000));
+		REQUIRE(r.settles_at(float(0x8000) / 65535.0f));
+		CHECK(r.last_dialect() == CLAP);
+		r.send(midi2_note(false, 60, 0));
+		CHECK(r.settles_at(0.0f));
+		CHECK(r.violations() == 0.0);
+	}
+	SUBCASE("as MIDI 1.0") {
+		synth_rig r{MIDI};
+		r.send(midi2_note(true, 60, 0xFFFF));
+		REQUIRE(r.settles_at(1.0f));
+		CHECK(r.last_dialect() == MIDI);
+		r.send(midi2_note(false, 60, 0));
+		CHECK(r.settles_at(0.0f));
+		CHECK(r.violations() == 0.0);
+	}
+	SUBCASE("a message which can't be a note event isn't given to a port which only takes note events") {
+		synth_rig r{CLAP};
+		scuff::events::midi2 cc{};
+		cc.header.event_type = scuff::events::type::midi2;
+		cc.data[0]           = (0x4u << 28) | (0xB0u << 16) | (1u << 8);
+		cc.data[1]           = 0x80000000u;
+		r.send(cc);
+		for (int i = 0; i < 20; i++) { r.host.process(); }
+		CHECK(r.violations() == 0.0);
+		CHECK(r.last_dialect() == 0);
 	}
 }
 

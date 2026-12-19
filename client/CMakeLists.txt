@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.30)
+include(../common/macos-arch.cmake)
 project(scuff-client)
 include(../common/util.cmake)
 option (SCUFF_BUILD_CLIENT_TESTS "Build the client tests" OFF)
@@ -16,7 +17,7 @@ set(sbox_target_file $<TARGET_FILE:scuff::sbox>)
 set(scan_target_file $<TARGET_FILE:scuff::scan>)
 source_group(common REGULAR_EXPRESSION [[scuff/common/]])
 # Library ######################################################################
-add_library(scuff-client STATIC ${scuff-client-src})
+add_library(scuff-client STATIC)
 add_library(scuff::client ALIAS scuff-client)
 target_sources(scuff-client PUBLIC
 	FILE_SET HEADERS

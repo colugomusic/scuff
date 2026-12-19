@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.30)
+include(common/macos-arch.cmake)
 project(scuff)
 
 enable_testing()

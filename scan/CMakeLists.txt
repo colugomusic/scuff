@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 3.30)
+include(../common/macos-arch.cmake)
 project(scuff-scan)
 include(../common/util.cmake)
 find_package(Boost REQUIRED COMPONENTS headers program_options CONFIG)
 find_package(nlohmann_json REQUIRED CONFIG)
 find_package(vst3sdk 3.8 REQUIRED CONFIG)
 add_subdirectory_if_target_doesnt_already_exist(common scuff::common::sources)
-add_executable(scuff-scan WIN32 ${src})
+add_executable(scuff-scan WIN32)
 add_executable(scuff::scan ALIAS scuff-scan)
 target_sources(scuff-scan PRIVATE
 	src/main.cpp
@@ -15,7 +16,7 @@ target_sources(scuff-scan PRIVATE
 )
 set_target_properties(scuff-scan PROPERTIES CXX_STANDARD 23)
 set_target_properties(scuff-scan PROPERTIES EXPORT_NAME scan)
-target_link_libraries(scuff-scan
+target_link_libraries(scuff-scan PRIVATE
 	Boost::headers
 	Boost::program_options
 	nlohmann_json::nlohmann_json
@@ -24,7 +25,7 @@ target_link_libraries(scuff-scan
 	scuff::common::sources
 )
 if (APPLE)
-	target_link_libraries(scuff-scan "-framework Foundation" "-framework CoreFoundation")
+	target_link_libraries(scuff-scan PRIVATE "-framework Foundation" "-framework CoreFoundation")
 endif()
 # The VST3 SDK's fplatform.h changes MSVC's warning settings for everything which includes it (it turns C4244 off, and
 # C4189 up to level 3), unless this is defined. Our warnings are ours to decide.

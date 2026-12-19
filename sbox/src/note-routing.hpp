@@ -7,6 +7,9 @@
 // - an event for a port the plugin doesn't have is dropped. (A plugin which trusts the port index would read past the
 //   end of its own port list.)
 // - an event in a dialect the port doesn't support is converted into one it does, if it can be, or else dropped.
+// - a note event (or note expression) whose channel or key isn't one CLAP allows (0..15 and 0..127, or -1 for any) is
+//   dropped. (A plugin which trusts them would index its own tables with them.) So is a note on which doesn't say
+//   exactly which note it is, or an expression whose value isn't a number.
 //
 // Events which aren't about notes (parameters, transport) don't go through here.
 
@@ -53,6 +56,13 @@ auto is_midi_channel(int16_t channel) -> bool { return channel >= 0 && channel <
 
 [[nodiscard]] inline
 auto is_midi_key(int16_t key) -> bool { return key >= 0 && key < 128; }
+
+// A channel or key which can be given to a plugin: one of MIDI's, or -1 (any.)
+[[nodiscard]] inline
+auto is_channel_or_any(int16_t channel) -> bool { return channel == -1 || is_midi_channel(channel); }
+
+[[nodiscard]] inline
+auto is_key_or_any(int16_t key) -> bool { return key == -1 || is_midi_key(key); }
 
 [[nodiscard]] inline
 auto make_header(const events::header& from, events::type type) -> events::header {
@@ -155,6 +165,90 @@ auto midi2_to_midi1(const events::midi2& e) -> std::optional<events::midi> {
 	return out;
 }
 
+// A MIDI 2.0 channel voice message (UMP message type 4) as a note event, at its full resolution. Note on, note off and
+// polyphonic key pressure can be. Nothing else can. (Unlike MIDI 1.0's, a MIDI 2.0 note on with a velocity of zero is a
+// note on.)
+[[nodiscard]] inline
+auto midi2_to_note(const events::midi2& e) -> std::optional<scuff::event> {
+	if ((e.data[0] >> 28) != 0x4) {
+		return std::nullopt;
+	}
+	const auto status  = (e.data[0] >> 20) & 0xF;
+	const auto channel = int16_t((e.data[0] >> 16) & 0xF);
+	const auto key     = int16_t((e.data[0] >> 8) & 0x7F);
+	if (status == 0x9 || status == 0x8) {
+		events::note out{};
+		out.header     = make_header(e.header, status == 0x9 ? events::type::note_on : events::type::note_off);
+		out.note_id    = -1;
+		out.port_index = int16_t(e.port_index);
+		out.channel    = channel;
+		out.key        = key;
+		out.velocity   = double(e.data[1] >> 16) / 65535.0;
+		return out;
+	}
+	if (status == 0xA) {
+		events::note_expression out{};
+		out.header     = make_header(e.header, events::type::note_expression);
+		out.id         = events::note_expression_id::pressure;
+		out.note_id    = -1;
+		out.port_index = int16_t(e.port_index);
+		out.channel    = channel;
+		out.key        = key;
+		out.value      = double(e.data[1]) / 4294967295.0;
+		return out;
+	}
+	return std::nullopt;
+}
+
+// A MIDI 2.0 channel voice message (UMP message type 4) as a MIDI 1.0 message, at MIDI 1.0's resolution (as the MIDI 2.0
+// specification's translation has it.) Note on and off, polyphonic and channel pressure, control change, program change
+// and pitch bend can be. The rest (registered and assignable controllers, per-note messages) have no MIDI 1.0 equivalent
+// in one message, and can't be.
+[[nodiscard]] inline
+auto midi2_cv_to_midi1(const events::midi2& e) -> std::optional<events::midi> {
+	if ((e.data[0] >> 28) != 0x4) {
+		return std::nullopt;
+	}
+	const auto status  = (e.data[0] >> 20) & 0xF;
+	const auto channel = uint8_t((e.data[0] >> 16) & 0xF);
+	const auto index   = uint8_t((e.data[0] >> 8) & 0x7F); // The key, or the controller.
+	const auto value   = e.data[1];
+	events::midi out{};
+	out.header     = make_header(e.header, events::type::midi);
+	out.port_index = e.port_index;
+	out.data[0]    = uint8_t((status << 4) | channel);
+	switch (status) {
+		case 0x9: {
+			out.data[1] = index;
+			// A MIDI 1.0 note on with a velocity of zero would be a note off.
+			out.data[2] = std::max<uint8_t>(uint8_t(value >> 25), 1);
+			return out;
+		}
+		case 0x8: case 0xA: case 0xB: {
+			out.data[1] = index;
+			out.data[2] = uint8_t(value >> 25);
+			return out;
+		}
+		case 0xC: {
+			out.data[1] = uint8_t((value >> 24) & 0x7F);
+			return out;
+		}
+		case 0xD: {
+			out.data[1] = uint8_t(value >> 25);
+			return out;
+		}
+		case 0xE: {
+			const auto bend = value >> 18; // 14 bits.
+			out.data[1] = uint8_t(bend & 0x7F);
+			out.data[2] = uint8_t((bend >> 7) & 0x7F);
+			return out;
+		}
+		default: {
+			return std::nullopt;
+		}
+	}
+}
+
 // A MIDI 1.0 message wrapped in a MIDI 2.0 event (UMP message type 2), in group 0. Only channel voice messages can be.
 [[nodiscard]] inline
 auto midi1_to_midi2(const events::midi& e) -> std::optional<events::midi2> {
@@ -189,6 +283,13 @@ auto route(port_dialects ports, const events::note& e) -> std::optional<scuff::e
 	if (e.header.event_type == events::type::note_end) {
 		return std::nullopt;
 	}
+	if (!is_channel_or_any(e.channel) || !is_key_or_any(e.key)) {
+		return std::nullopt;
+	}
+	// A note on starts one note, so it has to say which.
+	if (e.header.event_type == events::type::note_on && (!is_midi_channel(e.channel) || !is_midi_key(e.key))) {
+		return std::nullopt;
+	}
 	if (e.port_index == -1) {
 		// A note on has to be for a port. The others can be for all of them.
 		if (e.header.event_type != events::type::note_on && any_port_supports(ports, note_dialects::clap)) {
@@ -216,6 +317,9 @@ auto route(port_dialects ports, const events::note& e) -> std::optional<scuff::e
 
 [[nodiscard]] inline
 auto route(port_dialects ports, const events::note_expression& e) -> std::optional<scuff::event> {
+	if (!is_channel_or_any(e.channel) || !is_key_or_any(e.key) || !std::isfinite(e.value)) {
+		return std::nullopt;
+	}
 	if (e.port_index == -1) {
 		if (any_port_supports(ports, note_dialects::clap)) { return e; }
 		return std::nullopt;
@@ -264,8 +368,21 @@ auto route(port_dialects ports, const events::midi2& e) -> std::optional<scuff::
 	if (supports(*dialects, note_dialects::midi2)) {
 		return e;
 	}
+	// A MIDI 1.0 message, wrapped.
 	if (const auto midi1 = midi2_to_midi1(e)) {
 		return route(ports, *midi1);
+	}
+	// A MIDI 2.0 channel voice message. Its notes go as note events if the port takes them (they keep their resolution),
+	// and anything else goes as MIDI 1.0, if the port takes that.
+	if (supports(*dialects, note_dialects::clap)) {
+		// (Routed as a note event, which checks its channel and key.)
+		if (const auto converted = midi2_to_note(e)) {
+			if (const auto note = std::get_if<events::note>(&*converted))            { return route(ports, *note); }
+			if (const auto expr = std::get_if<events::note_expression>(&*converted)) { return route(ports, *expr); }
+		}
+	}
+	if (supports_midi1(*dialects)) {
+		if (const auto midi1 = midi2_cv_to_midi1(e)) { return *midi1; }
 	}
 	return std::nullopt;
 }

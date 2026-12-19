@@ -101,9 +101,12 @@ auto get_system_search_paths(plugin_type type) -> std::vector<std::filesystem::p
 }
 
 auto is_clap_file(const std::filesystem::path& path) -> bool {
+	// (Whether it's a directory can't always be found out, e.g. without permission. Then it's taken to be a file, and
+	// loading it says whether it's a plugin.)
+	std::error_code ec;
 	return
-		!std::filesystem::is_directory(path) &&
-		util::has_extension_case_insensitive(path, CLAP_EXT);
+		util::has_extension_case_insensitive(path, CLAP_EXT) &&
+		!std::filesystem::is_directory(path, ec);
 }
 
 auto is_vst3_file(const std::filesystem::path& path) -> bool {

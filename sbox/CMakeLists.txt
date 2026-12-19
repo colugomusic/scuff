@@ -1,16 +1,17 @@
 cmake_minimum_required(VERSION 3.30)
+include(../common/macos-arch.cmake)
 project(scuff-sbox)
 include(../common/util.cmake)
-set(CMAKE_OSX_ARCHITECTURES arm64;x86_64)
 find_package(Boost REQUIRED COMPONENTS headers program_options CONFIG)
 find_package(edwin REQUIRED CONFIG)
 find_package(ez REQUIRED CONFIG)
 find_package(fulog REQUIRED CONFIG)
+find_package(Immer REQUIRED CONFIG)
 find_package(readerwriterqueue REQUIRED CONFIG)
 find_package(tga REQUIRED CONFIG)
 find_package(vst3sdk 3.8 REQUIRED CONFIG)
 add_subdirectory_if_target_doesnt_already_exist(common scuff::common::sources)
-add_executable(scuff-sbox WIN32 ${scuff-sbox-src})
+add_executable(scuff-sbox WIN32)
 add_executable(scuff::sbox ALIAS scuff-sbox)
 target_sources(scuff-sbox PRIVATE
 	src/audio.hpp
@@ -64,7 +65,6 @@ set_target_properties(scuff-sbox PROPERTIES CXX_STANDARD 23 EXPORT_NAME sbox)
 target_compile_definitions(scuff-sbox PRIVATE
 	SMTG_DISABLE_DEFAULT_DIAGNOSTICS # (See the note in scan/CMakeLists.txt.)
 	BOOST_INTERPROCESS_SHARED_DIR_FUNC 
-	LOGURU_WITH_STREAMS=1
 )
 source_group(common REGULAR_EXPRESSION [[scuff/common/]])
 # The sandbox's own tests are built into it, and are run by passing it --test.

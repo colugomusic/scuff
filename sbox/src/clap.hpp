@@ -61,14 +61,6 @@ auto send_msg(ez::safe_t, clap::device_service_data* service, const clap::device
 	}
 }
 
-static
-auto send_msg(ez::safe_t, sbox::app* app, id::device dev_id, const clap::device_msg::msg& msg) -> void {
-	const auto m = app->model.read(ez::rt);
-	if (const auto dev = m->clap_devices.find(dev_id)) {
-		send_msg(ez::safe, dev->service.data.get(), msg);
-	}
-}
-
 [[nodiscard]] static
 auto to_log_severity(clap_log_severity severity) -> log_severity {
 	switch (severity) {
@@ -162,13 +154,28 @@ auto check_main_thread(const device_host_data& hd, std::string_view function) ->
 	return false;
 }
 
-static
-auto cb_params_rescan(ez::main_t, sbox::app* app, id::device dev_id, clap_param_rescan_flags flags) -> void {
-	send_msg(ez::main, app, dev_id, device_msg::params_rescan{flags});
-}
-
 // These only set flags, or queue messages, in the device's own data, so they work even before the device is in the
 // model (a plugin can call them during create_plugin and init.) The flags and messages are acted on once it is.
+static
+auto cb_params_rescan(ez::main_t, const device_host_data& hd, clap_param_rescan_flags flags) -> void {
+	send_msg(ez::safe, hd.service, device_msg::params_rescan{flags});
+}
+
+static
+// The client is told, because it's the client which has the parameter's automation and modulation (the host's, in
+// CLAP's terms.) The parameter is given by its ID: the plugin may already have taken it away.
+auto cb_params_clear(ez::main_t, const device_host_data& hd, clap_id param_id, clap_param_clear_flags flags) -> void {
+	static constexpr auto known = uint32_t(CLAP_PARAM_CLEAR_ALL | CLAP_PARAM_CLEAR_AUTOMATIONS | CLAP_PARAM_CLEAR_MODULATIONS);
+	static_assert(uint32_t(CLAP_PARAM_CLEAR_ALL) == uint32_t(scuff::param_clear_all));
+	static_assert(uint32_t(CLAP_PARAM_CLEAR_AUTOMATIONS) == uint32_t(scuff::param_clear_automations));
+	static_assert(uint32_t(CLAP_PARAM_CLEAR_MODULATIONS) == uint32_t(scuff::param_clear_modulations));
+	if ((flags & known) == 0) {
+		return;
+	}
+	fu::debug_log("msg out -> device_param_clear");
+	hd.app->msgs_out.lock()->push_back(scuff::msg::out::device_param_clear{hd.dev_id.value, param_id, flags & known});
+}
+
 static
 auto cb_request_param_flush(ez::safe_t, const device_host_data& hd) -> void {
 	hd.service->atomic_flags->value.fetch_or(device_atomic_flags::schedule_param_flush, std::memory_order_relaxed);
@@ -240,6 +247,26 @@ auto cb_state_mark_dirty(ez::safe_t, const device_host_data& hd) -> void {
 	hd.service->sbox_service->dirty_marker++;
 }
 
+[[nodiscard]] static
+// A parameter event (a value or a modulation) can be for one note, port, channel or key, or for all of them (-1.) It's
+// given to the plugin if those are ones it can have (a port it has, a MIDI channel and key), and the value is a number.
+// Any other event is fine as far as this goes.
+auto param_event_makes_sense(const scuff::event& event, size_t note_input_count) -> bool {
+	const auto targets_make_sense = [note_input_count](const auto& e) {
+		const auto port_ok    = e.port_index == -1 || (e.port_index >= 0 && size_t(e.port_index) < note_input_count);
+		const auto channel_ok = e.channel == -1 || (e.channel >= 0 && e.channel < 16);
+		const auto key_ok     = e.key == -1 || (e.key >= 0 && e.key < 128);
+		return port_ok && channel_ok && key_ok;
+	};
+	if (const auto e = std::get_if<scuff::events::param_value>(&event)) {
+		return targets_make_sense(*e) && std::isfinite(e->value);
+	}
+	if (const auto e = std::get_if<scuff::events::param_mod>(&event)) {
+		return targets_make_sense(*e) && std::isfinite(e->amount);
+	}
+	return true;
+}
+
 static
 // The sysex events which come out of this point into `source`, which has to last until the plugin is done with them.
 auto convert_input_events(ez::safe_t, const sbox::device& dev, const clap::device& clap_dev, std::span<const scuff::event> source) -> void {
@@ -268,6 +295,9 @@ auto convert_input_events(ez::safe_t, const sbox::device& dev, const clap::devic
 		if (const auto t = std::get_if<scuff::events::transport>(&event)) {
 			const auto epoch = clap_dev.service.data->host_data.app->audio_epoch.load(std::memory_order_relaxed);
 			clap_dev.service.data->transport = sbox::transport::last_event{*t, epoch, t->header.time};
+		}
+		if (!param_event_makes_sense(event, clap_dev.service.note_port_info->inputs.size())) {
+			continue;
 		}
 		// A note or MIDI event goes to one of the plugin's note ports, in a dialect the port supports.
 		if (note_routing::is_note_event(event)) {
@@ -563,6 +593,7 @@ auto process(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void
 		zero_outputs(ez::audio, dev.service->shm);
 		return;
 	}
+	zero_outputs_if_scheduled(ez::audio, dev);
 	if (is_scheduled_to_panic(ez::audio, clap_dev)) {
 		panic(ez::audio, clap_dev);
 	}
@@ -944,15 +975,6 @@ auto rescan_note_ports(ez::main_t, sbox::app* app, id::device dev_id, uint32_t f
 }
 
 [[nodiscard]] static
-auto init_params(ez::main_t, sbox::device&& dev, const clap::device& clap_dev) -> sbox::device {
-	const auto& iface = clap_dev.iface->plugin;
-	if (iface.params) {
-		dev.flags.value |= scuff::device_flags::has_params;
-	}
-	return dev;
-}
-
-[[nodiscard]] static
 auto init_params(ez::main_t, clap::device&& dev) -> clap::device {
 	const auto& iface = dev.iface->plugin;
 	if (iface.params) {
@@ -1030,6 +1052,9 @@ auto init_local_params(ez::main_t, sbox::device&& dev, const clap::device& clap_
 			dev.param_index = dev.param_index.set(param.info.id, i);
 		}
 	}
+	// A plugin with the params extension but no parameters (yet) has none, as far as the client is concerned.
+	if (clap_dev.params.empty()) { dev.flags.value &= ~scuff::device_flags::has_params; }
+	else                         { dev.flags.value |= scuff::device_flags::has_params; }
 	return dev;
 }
 
@@ -1100,6 +1125,8 @@ auto process_msg_(ez::main_t, sbox::app* app, clap::device clap_dev, const clap:
 	if (!still_exists) {
 		return;
 	}
+	// (The plugin may have gone from having no parameters to having some, or the other way.)
+	app->msgs_out.lock()->push_back(scuff::msg::out::device_flags{dev.id.value, dev.flags.value});
 	fu::debug_log("msg out -> device_param_info");
 	app->msgs_out.lock()->push_back(scuff::msg::out::device_param_info{dev.id.value, op::make_client_param_info(dev)});
 }
@@ -1340,7 +1367,13 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	};
 	// PARAMS ___________________________________________________________________
 	host_data->iface.params.clear = [](const clap_host* host, clap_id param_id, clap_param_clear_flags flags) -> void {
-		// FIXME: Implement this!
+		return guard_callback("params.clear", []{}, [&]{
+			const auto& hd = get_host_data(host);
+			if (!check_main_thread(hd, "params.clear")) {
+				return;
+			}
+			cb_params_clear(ez::main, hd, param_id, flags);
+		});
 	};
 	host_data->iface.params.request_flush = [](const clap_host* host) -> void {
 		return guard_callback("params.request_flush", []{}, [&]{
@@ -1351,7 +1384,10 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	host_data->iface.params.rescan = [](const clap_host* host, clap_param_rescan_flags flags) -> void {
 		return guard_callback("params.rescan", []{}, [&]{
 			const auto& hd = get_host_data(host);
-			cb_params_rescan(ez::main, hd.app, hd.dev_id, flags);
+			if (!check_main_thread(hd, "params.rescan")) {
+				return;
+			}
+			cb_params_rescan(ez::main, hd, flags);
 		});
 	};
 	// PRESET LOAD ______________________________________________________________
@@ -1606,7 +1642,6 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::fil
 	dev.name              = clap_dev.name;
 	clap_dev.service.data = std::move(ext_data);
 	dev                   = init_gui(ez::main, std::move(dev), clap_dev);
-	dev                   = init_params(ez::main, std::move(dev), clap_dev);
 	clap_dev              = init_audio(ez::main, std::move(clap_dev), dev);
 	clap_dev              = init_params(ez::main, std::move(clap_dev));
 	dev                   = init_local_params(ez::main, std::move(dev), clap_dev);
@@ -1754,6 +1789,9 @@ auto activate(ez::main_t, sbox::app* app, id::device dev_id, double sr, scuff::r
 		return false;
 	}
 	set_flags(clap_dev.service.data->atomic_flags, device_atomic_flags::plugin_activated);
+	// A panic which was asked for before it was deactivated (and wasn't done) is moot now: it's starting afresh.
+	unset_flags(clap_dev.service.data->atomic_flags, device_atomic_flags::schedule_panic);
+	set_flags(clap_dev.service.data->atomic_flags, device_atomic_flags::schedule_zero_outputs);
 	app->model.update_publish(ez::main, [dev_id, sr](model&& m) {
 		m.devices = m.devices.update(dev_id, [sr](sbox::device dev) {
 			dev.sample_rate = sr;
@@ -1914,6 +1952,9 @@ auto on_native_window_resize(ez::main_t, const sbox::app* app, const sbox::devic
 	const auto m                = app->model.read(ez::main);
 	const auto& clap_dev        = m.clap_devices.at(dev.id);
 	const auto iface            = clap_dev.iface->plugin;
+	if (!iface.gui || native_window_size.width <= 0 || native_window_size.height <= 0) {
+		return;
+	}
 	const auto old_size         = get_gui_size(ez::main, iface);
 	auto native_window_size_u32 = window_size_u32{native_window_size};
 	auto adjusted_size          = native_window_size_u32;
@@ -1953,6 +1994,10 @@ static
 auto panic(ez::main_t, sbox::app* app, id::device dev_id, double sr) -> void {
 	// A copy, not a reference: read() returns the model by value, so a reference into it wouldn't outlive this line.
 	const auto device = app->model.read(ez::main).clap_devices.at(dev_id);
+	// An inactive plugin isn't playing anything. (It's reset when it's next processed, which might be long after.)
+	if (!is_active(ez::main, device)) {
+		return;
+	}
 	set_flags(device.service.data->atomic_flags, device_atomic_flags::schedule_panic);
 }
 

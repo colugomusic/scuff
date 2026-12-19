@@ -420,6 +420,19 @@ auto zero_outputs(ez::audio_t, const shm::device& shm) -> void {
 	}
 }
 
+static
+// On the first cycle after the device is activated, its outputs are silenced before it's processed. The plugin only
+// writes to the channels it has, and the shared memory may still have something else in the rest (from when it had
+// more channels, before its buffers were last made.) Buffers are only made while the device is inactive, and it's
+// always activated again before it's processed. Only the audio thread writes to a device's outputs, which is why it's
+// done here rather than where the buffers are made.
+auto zero_outputs_if_scheduled(ez::audio_t, const sbox::device& dev) -> void {
+	const auto old_flags = dev.service->atomic_flags.value.fetch_and(~int(device_atomic_flags::schedule_zero_outputs), std::memory_order_relaxed);
+	if (is_flag_set(uint32_t(old_flags), device_atomic_flags::schedule_zero_outputs)) {
+		zero_outputs(ez::audio, dev.service->shm);
+	}
+}
+
 // Ports with more channels than the shared memory buffers have private buffers (see make_channel_buffers.)
 // These copy between the private buffer and the shared one. The channels which don't fit are not copied.
 static
@@ -459,10 +472,7 @@ auto make_channel_buffers(ez::main_t, const shm::audio_buffers_view& shm_buffers
 			for (uint32_t c = 0; c < channel_count; c++) {
 				arr[c] = shm_span.data() + (size_t(config.vector_size) * c);
 			}
-			// The plugin doesn't write to the channels it doesn't have, so they have to be silent. Otherwise, if it used
-			// to have more channels, they would go on playing the last thing it wrote to them.
-			const auto used = std::min(size_t(config.vector_size) * channel_count, shm_span.size());
-			std::fill(shm_span.begin() + used, shm_span.end(), 0.0f);
+			// (The channels the plugin doesn't have are silenced by the audio thread, see zero_outputs_if_scheduled.)
 		}
 		else {
 			// The port has more channels than the shared memory buffer, so the plugin gets a private buffer

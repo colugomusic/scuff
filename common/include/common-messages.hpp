@@ -92,6 +92,7 @@ struct device_latency                { id::device::type dev_id; uint32_t latency
 struct device_load_fail              { id::device::type dev_id; size_t callback; };
 struct device_load_success           { id::device::type dev_id; size_t callback; };
 struct device_param_info             { id::device::type dev_id; std::vector<client_param_info> info; };
+struct device_param_clear            { id::device::type dev_id; uint32_t param_id; uint32_t flags; }; // param_clear_flags.
 struct report_error                  { std::string text; };
 struct report_info                   { std::string text; };
 struct report_warning                { std::string text; };
@@ -115,6 +116,7 @@ using msg = std::variant<
 	device_load_fail,
 	device_load_success,
 	device_param_info,
+	device_param_clear,
 	report_error,
 	report_info,
 	report_warning,

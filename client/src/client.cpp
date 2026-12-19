@@ -670,6 +670,19 @@ auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_flags
 }
 
 static
+auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_param_clear& msg) -> void {
+	if (!is_current(DATA_->model.read(poll), sbox, {msg.dev_id})) {
+		return;
+	}
+	// (Only the flags there are: the sandbox isn't trusted.)
+	const auto flags = msg.flags & (param_clear_all | param_clear_automations | param_clear_modulations);
+	if (flags == 0) {
+		return;
+	}
+	ui::on_device_param_cleared(poll, sbox, {msg.dev_id}, {msg.param_id}, flags);
+}
+
+static
 auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_latency& msg) -> void {
 	transact([msg, &sbox](model&& m, effects& fx) {
 		if (!is_current(m, sbox, {msg.dev_id})) {
@@ -2415,16 +2428,12 @@ auto restart(ez::nort_t, id::sandbox sbox_id, const std::filesystem::path& sbox_
 			});
 		}
 		// Connections between the devices in the sandbox are made again, after the devices are created. A connection
-		// to a device which will be created later (its plugin isn't known yet, or it's a duplicate waiting for its
-		// source's state) is kept, and made when both ends exist (see connections_to_make.) A connection to a device
-		// which can't be brought back is forgotten.
+		// to a device which isn't being created now, but still exists, is kept: it can be created later (its plugin
+		// isn't known yet, or it's a duplicate waiting for its source's state), and the connection is made when both
+		// ends exist (see connections_to_make.) Only a connection to a device which has gone is forgotten.
 		for (const auto& conn : sandbox.conns) {
 			const auto restored = [&restorable](id::device id) { return std::ranges::find(restorable, id) != restorable.end(); };
-			const auto later    = [&m](id::device id) {
-				const auto dev = m.devices.find(id);
-				return dev && ((dev->flags.value & client_device_flags::awaiting_source_state) || !dev->plugin);
-			};
-			const auto keep = [&](id::device id) { return restored(id) || later(id); };
+			const auto keep     = [&](id::device id) { return restored(id) || m.devices.find(id) != nullptr; };
 			if (!keep(conn.out_dev_id) || !keep(conn.in_dev_id)) {
 				m.sandboxes = m.sandboxes.update_if_exists(sbox_id, [conn](scuff::sandbox sbox) {
 					sbox.conns = sbox.conns.erase(conn);

@@ -2,8 +2,10 @@
 // The test plugin's 'ports', 'channels' and 'extra_params' parameters make it do that (see client/test/plugin.)
 
 #include "test-utils.hpp"
+#include <algorithm>
 #include <span>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -59,11 +61,14 @@ struct changes {
 	scuff::id::device dev;
 	int ports  = 0;
 	int params = 0;
+	// The parameters the plugin asked the host to clear (on_device_param_cleared), and with which flags.
+	std::vector<std::pair<uint32_t, uint32_t>> cleared;
 	std::vector<std::string> warnings;
 	scuff::group_ui ui = test::make_group_ui();
 	explicit changes(scuff::id::device dev) : dev{dev} {
 		ui.on_device_ports_changed  = [this](scuff::id::device d) { if (d == this->dev) { ports++; } };
 		ui.on_device_params_changed = [this](scuff::id::device d) { if (d == this->dev) { params++; } };
+		ui.on_device_param_cleared  = [this](scuff::id::device d, scuff::ext::id::param p, uint32_t flags) { if (d == this->dev) { cleared.emplace_back(p.value, flags); } };
 		ui.on_sbox_warning          = [this](scuff::id::sandbox, std::string_view text) { warnings.emplace_back(text); };
 	}
 	auto update(scuff::id::group group) -> void { scuff::ui_update(group, ui); }
@@ -257,6 +262,24 @@ TEST_CASE("a plugin which isn't active can change its parameters") {
 	CHECK_THROWS(std::ignore = scuff::get_info(dev.id(), second));
 	CHECK(!scuff::find(dev.id(), scuff::ext::id::param{EXTRA_PARAM_ID + 1}));
 	CHECK(scuff::is_running(sbox));
+	check_no_violations(dev.id());
+}
+
+TEST_CASE("the host is told when a plugin clears what it has to do with a parameter") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	changes changes{dev.id()};
+	set_param(dev.id(), PARAM_EXTRA_PARAMS, 3);
+	REQUIRE(test::wait_until([&] { return scuff::get_param_count(dev.id()) == FIXED_PARAMS + 3; }));
+	changes.update(rig.group.id());
+	CHECK(changes.cleared.empty());
+	// The plugin clears each parameter which goes away, before it rescans.
+	set_param(dev.id(), PARAM_EXTRA_PARAMS, 1);
+	REQUIRE(test::wait_until([&] { changes.update(rig.group.id()); return changes.cleared.size() == 2 && scuff::get_param_count(dev.id()) == FIXED_PARAMS + 1; }));
+	std::ranges::sort(changes.cleared);
+	CHECK(changes.cleared[0] == std::pair{EXTRA_PARAM_ID + 1, uint32_t{scuff::param_clear_all}});
+	CHECK(changes.cleared[1] == std::pair{EXTRA_PARAM_ID + 2, uint32_t{scuff::param_clear_all}});
 	check_no_violations(dev.id());
 }
 

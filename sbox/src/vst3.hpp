@@ -939,31 +939,13 @@ auto midi2(const sbox::device& dev, const vst3::device& vst3_dev, device_service
 	const auto channel  = int16_t((e.data[0] >> 16) & 0xF);
 	const auto index    = int32_t((e.data[0] >> 8) & 0x7F); // The key, or the controller.
 	const auto value32  = double(e.data[1]) / 4294967295.0;
-	const auto velocity = double(e.data[1] >> 16) / 65535.0;
 	switch (status) {
-		case 0x9: case 0x8: {
-			// A MIDI 2.0 note on with a velocity of zero is a note on (unlike MIDI 1.0's.)
-			const auto on = status == 0x9;
-			auto n = scuff::events::note{};
-			n.header     = {e.header.time, on ? scuff::events::type::note_on : scuff::events::type::note_off, e.header.flags};
-			n.note_id    = -1;
-			n.port_index = int16_t(e.port_index);
-			n.channel    = channel;
-			n.key        = int16_t(index);
-			n.velocity   = velocity;
-			note(audio, offset, n);
-			return;
-		}
-		case 0xA: {
-			auto x = scuff::events::note_expression{};
-			x.header     = {e.header.time, scuff::events::type::note_expression, e.header.flags};
-			x.id         = scuff::events::note_expression_id::pressure;
-			x.note_id    = -1;
-			x.port_index = int16_t(e.port_index);
-			x.channel    = channel;
-			x.key        = int16_t(index);
-			x.value      = value32;
-			note_expression(audio, offset, x);
+		case 0x9: case 0x8: case 0xA: {
+			// Note on, note off and polyphonic key pressure go the same way as scuff's own note events.
+			const auto converted = note_routing::detail::midi2_to_note(e);
+			if (!converted) { return; }
+			if (const auto n = std::get_if<scuff::events::note>(&*converted))            { note(audio, offset, *n); }
+			if (const auto x = std::get_if<scuff::events::note_expression>(&*converted)) { note_expression(audio, offset, *x); }
 			return;
 		}
 		case 0xB: {
@@ -1357,6 +1339,7 @@ auto process(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void
 		zero_outputs(ez::audio, dev.service->shm);
 		return;
 	}
+	zero_outputs_if_scheduled(ez::audio, dev);
 	if (!is_flag_set(*data.atomic_flags, device_atomic_flags::processing)) {
 		data.processor->setProcessing(true);
 		set_flags(data.atomic_flags, device_atomic_flags::processing);
@@ -1460,6 +1443,9 @@ auto activate(ez::main_t, sbox::app* app, id::device dev_id, double sr, scuff::r
 	}
 	data.render_mode = mode;
 	set_flags(data.atomic_flags, device_atomic_flags::plugin_activated);
+	// A panic which was asked for before it was deactivated (and wasn't done) is moot now: it has no notes.
+	unset_flags(data.atomic_flags, device_atomic_flags::schedule_panic);
+	set_flags(data.atomic_flags, device_atomic_flags::schedule_zero_outputs);
 	// The changes which were made while it was inactive.
 	for (const auto& [id, value] : data.pending_for_processor) {
 		send_to_processor(ez::main, &data, id, value);
@@ -2179,6 +2165,11 @@ auto reload(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 	// The device has the new plugin now.
 	instance_guard.armed   = false;
 	old_plugin_guard.armed = false;
+	// The old controller is ignored from now on, even if the old plugin isn't taken down straight away (see below): its
+	// edits would go to a processor which is no longer processed, and to the client as if they were the device's.
+	if (old.service.data->handler) {
+		old.service.data->handler->detach();
+	}
 	publish_audio_port_counts(ez::main, dev.service->shm, inst.buses.audio_inputs.size(), inst.buses.audio_outputs.size());
 	// The audio thread may still have the old plugin. When it's done with the cycle it's in, it never will again. (It
 	// isn't processing: it was deactivated, or was never active.) If it seems to be stuck, the old plugin is taken down
@@ -2348,6 +2339,10 @@ auto on_scale_changed(ez::main_t, sbox::app* app, const sbox::device& dev, doubl
 // VST3 has no reset. The audio thread gives the plugin a note off for every note the host knows it's holding.
 static
 auto panic(ez::main_t, sbox::app* app, id::device dev_id) -> void {
+	// An inactive plugin isn't playing anything (and has no notes when it's activated again, see activate.)
+	if (!is_active(ez::main, *app, dev_id)) {
+		return;
+	}
 	const auto dev = app->model.read(ez::main).devices.at(dev_id);
 	set_flags(&dev.service->atomic_flags, device_atomic_flags::schedule_panic);
 }

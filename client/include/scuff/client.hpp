@@ -147,6 +147,7 @@ using on_device_flags_changed          = std::function<auto (id::device dev) -> 
 using on_device_ports_changed          = std::function<auto (id::device dev) -> void>;
 using on_device_latency_changed        = std::function<auto (id::device dev) -> void>;
 using on_device_params_changed         = std::function<auto (id::device dev) -> void>;
+using on_device_param_cleared          = std::function<auto (id::device dev, ext::id::param param, uint32_t flags) -> void>;
 using on_error                         = std::function<auto (std::string_view error) -> void>;
 using on_plugfile_broken               = std::function<auto (id::plugfile plugfile) -> void>;
 using on_plugfile_scanned              = std::function<auto (id::plugfile plugfile) -> void>;
@@ -229,6 +230,11 @@ struct group_ui {
 	// Optional: unlike the other callbacks, this one can be left empty.
 	scuff::on_device_latency_changed on_device_latency_changed;
 	scuff::on_device_params_changed on_device_params_changed;
+	// The plugin asked the host to forget what it has to do with one of its parameters: its automation, its
+	// modulation, or both (`flags` is param_clear_flags.) A plugin does this when it removes a parameter, or changes
+	// what it means. The parameter is given by its ID, because it may already have gone from the device's parameters
+	// (and its index with it.) CLAP only. Optional: it can be left empty.
+	scuff::on_device_param_cleared on_device_param_cleared;
 	scuff::on_device_late_create on_device_late_create;
 	scuff::on_error on_error;
 	scuff::on_sbox_crashed on_sbox_crashed;

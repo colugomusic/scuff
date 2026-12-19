@@ -25,7 +25,9 @@
 // - 'extra_params' is how many more parameters it has, after the fixed ones. They have IDs from 100 (so the index of a
 //   parameter isn't its ID) and each one's value starts at its number.
 // When one of these changes while the plugin is inactive, on the main thread, it changes straight away and the plugin
-// asks the host to rescan. Otherwise the plugin asks the host to restart it, and changes in deactivate().
+// asks the host to rescan. Otherwise the plugin asks the host to restart it, and changes in deactivate(). When extra
+// parameters go away, the plugin first asks the host to clear everything it has to do with each of them
+// (params.clear, with CLAP_PARAM_CLEAR_ALL.)
 // A negative 'ports' is a plugin which breaks the rules: it changes its ports in its next main thread callback, and
 // asks the host to rescan them, even though it's still active. The host has to refuse.
 //
@@ -41,7 +43,10 @@
 // is. When a note stops, the synth says so with a note end event. When no note is being held, it asks to sleep
 // (CLAP_PROCESS_SLEEP), like a real instrument, so the host has to wake it up when a note comes in. Its read-only
 // 'voices' parameter is the number of notes being held, and 'last_dialect' is the dialect of the last note event it
-// was given. Notes are only played in process(): a note event which is given to params.flush is ignored.
+// was given. Notes are only played in process(): a note event which is given to params.flush is ignored. A note event
+// (or note expression) whose channel or key isn't one CLAP allows (0..15 and 0..127, or -1 for any; a note on has to say
+// exactly which note it is) is a violation, as is a parameter event for a port, channel or key which it can't have, or
+// whose value isn't a number.
 //
 // Every plugin has a 'latency' parameter (in samples, the latency extension.) Like a real plugin, it can only change its
 // latency while it's being activated, so a change waits for that: if the plugin is active it asks the host to restart
@@ -85,6 +90,7 @@
 #include <iterator>
 #include <chrono>
 #include <clap/clap.h>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -211,6 +217,11 @@ auto apply_note_dialects(test_plugin* t, uint32_t n) -> void {
 	if (t->host_note_ports) { t->host_note_ports->rescan(t->host, CLAP_NOTE_PORTS_RESCAN_ALL); }
 }
 auto apply_extra_params(test_plugin* t, uint32_t n) -> void {
+	if (t->host_params) {
+		for (auto i = n; i < t->extra_params; i++) {
+			t->host_params->clear(t->host, EXTRA_PARAM_ID + i, CLAP_PARAM_CLEAR_ALL);
+		}
+	}
 	t->extra_params = n;
 	if (t->host_params) { t->host_params->rescan(t->host, CLAP_PARAM_RESCAN_ALL); }
 }
@@ -289,12 +300,22 @@ auto check_note_event(test_plugin* t, int32_t port_index, uint32_t dialect, bool
 	t->last_dialect = dialect & t->note_dialects;
 	return true;
 }
+// A channel and key which CLAP allows: 0..15 and 0..127, or -1 (any) where wildcards are allowed.
+auto check_note_target(test_plugin* t, int16_t channel, int16_t key, bool wildcard_allowed) -> bool {
+	const auto ok = [wildcard_allowed](int16_t value, int16_t count) { return (value >= 0 && value < count) || (wildcard_allowed && value == -1); };
+	if (!ok(channel, 16) || !ok(key, 128)) {
+		violation(t);
+		return false;
+	}
+	return true;
+}
 auto handle_note_event(test_plugin* t, const clap_event_header_t* hdr, const clap_output_events_t* out) -> void {
 	switch (hdr->type) {
 		case CLAP_EVENT_NOTE_ON:
 		case CLAP_EVENT_NOTE_OFF:
 		case CLAP_EVENT_NOTE_CHOKE: {
 			const auto ev = reinterpret_cast<const clap_event_note_t*>(hdr);
+			if (!check_note_target(t, ev->channel, ev->key, hdr->type != CLAP_EVENT_NOTE_ON)) { return; }
 			if (!check_note_event(t, ev->port_index, CLAP_NOTE_DIALECT_CLAP, hdr->type != CLAP_EVENT_NOTE_ON)) { return; }
 			if (hdr->type == CLAP_EVENT_NOTE_ON) { start_note(t, ev->note_id, ev->port_index, ev->channel, ev->key, ev->velocity); }
 			else                                 { stop_notes(t, ev->note_id, ev->port_index, ev->channel, ev->key, hdr->time, out); }
@@ -302,6 +323,8 @@ auto handle_note_event(test_plugin* t, const clap_event_header_t* hdr, const cla
 		}
 		case CLAP_EVENT_NOTE_EXPRESSION: {
 			const auto ev = reinterpret_cast<const clap_event_note_expression_t*>(hdr);
+			if (!check_note_target(t, ev->channel, ev->key, true)) { return; }
+			if (!std::isfinite(ev->value)) { violation(t); return; }
 			check_note_event(t, ev->port_index, CLAP_NOTE_DIALECT_CLAP, true);
 			return;
 		}
@@ -356,6 +379,12 @@ auto echo_sysex(const clap_event_midi_sysex_t& in, const clap_output_events_t* o
 	std::memset(bytes, 0xEE, sizeof(bytes));
 }
 
+// Whether a parameter event is for a port, channel and key the plugin can have (-1 is any.) Its only note port is 0.
+auto check_param_target(const test_plugin* t, int16_t port, int16_t channel, int16_t key) -> bool {
+	const auto port_ok = port == -1 || (port == 0 && t->note_dialects != 0);
+	return port_ok && channel >= -1 && channel < 16 && key >= -1 && key < 128;
+}
+
 // `in_process` is false for params.flush, where note events are ignored.
 auto handle_events(test_plugin* t, const clap_input_events_t* events, const clap_output_events_t* out, bool in_process) -> void {
 	if (!events) { return; }
@@ -372,8 +401,17 @@ auto handle_events(test_plugin* t, const clap_input_events_t* events, const clap
 			if (in_process && t->synth) { handle_note_event(t, hdr, out); }
 			continue;
 		}
+		if (hdr->type == CLAP_EVENT_PARAM_MOD) {
+			const auto ev = reinterpret_cast<const clap_event_param_mod_t*>(hdr);
+			if (!check_param_target(t, ev->port_index, ev->channel, ev->key) || !std::isfinite(ev->amount)) { violation(t); }
+			continue;
+		}
 		if (hdr->type != CLAP_EVENT_PARAM_VALUE) { continue; }
 		const auto ev = reinterpret_cast<const clap_event_param_value_t*>(hdr);
+		if (!check_param_target(t, ev->port_index, ev->channel, ev->key) || !std::isfinite(ev->value)) {
+			violation(t);
+			continue;
+		}
 		if (ev->param_id == param_gain)         { t->gain = ev->value; }
 		if (ev->param_id == param_ports)        { change_ports(t, ev->value); }
 		if (ev->param_id == param_channels)     { change_channels(t, ev->value); }

@@ -38,6 +38,9 @@ struct device_atomic_flags {
 		// The plugin says its latency has changed, so the client has to be told. (CLAP plugins are only supposed to change
 		// it while they're being activated, after which it's reported anyway, but they say so with latency.changed.)
 		schedule_latency_report = 1 << 7,
+		// The device has just been activated, so its outputs are to be silenced before it's next processed (see
+		// zero_outputs_if_scheduled.)
+		schedule_zero_outputs   = 1 << 8,
 	};
 	std::atomic<int> value = 0;
 };

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <edwin.hpp>
+#include <algorithm>
+#include <cstdint>
 
 namespace scuff::sbox {
 
@@ -27,7 +29,8 @@ struct window_size_u32 {
 inline window_size_f::window_size_f(float w, float h) : width(w), height(h) {}
 inline window_size_f::window_size_f(const window_size_u32& u32) : width(static_cast<float>(u32.width)), height(static_cast<float>(u32.height)) {}
 inline window_size_u32::window_size_u32(uint32_t w, uint32_t h) : width(w), height(h) {}
-inline window_size_u32::window_size_u32(const window_size_f& f) : width(static_cast<uint32_t>(f.width)), height(static_cast<uint32_t>(f.height)) {}
-inline window_size_u32::window_size_u32(const edwin::size& ez) : width(static_cast<uint32_t>(ez.width)), height(static_cast<uint32_t>(ez.height)) {}
+// A negative size (or NaN) is zero, not an enormous unsigned one.
+inline window_size_u32::window_size_u32(const window_size_f& f) : width(f.width > 0.0f ? static_cast<uint32_t>(f.width) : 0u), height(f.height > 0.0f ? static_cast<uint32_t>(f.height) : 0u) {}
+inline window_size_u32::window_size_u32(const edwin::size& ez) : width(static_cast<uint32_t>(std::max(ez.width, 0))), height(static_cast<uint32_t>(std::max(ez.height, 0))) {}
 
 } // scuff::sbox

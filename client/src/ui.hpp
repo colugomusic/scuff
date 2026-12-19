@@ -191,6 +191,13 @@ auto on_device_params_changed(ez::nort_t, const sandbox& sbox, id::device dev_id
 }
 
 static
+auto on_device_param_cleared(ez::nort_t, const sandbox& sbox, id::device dev_id, ext::id::param param, uint32_t flags) -> void {
+	enqueue(ez::nort, sbox, [dev_id, param, flags](const group_ui& ui) {
+		invoke_if_not_null(ui, &group_ui::on_device_param_cleared, dev_id, param, flags);
+	});
+}
+
+static
 auto on_device_latency_changed(ez::nort_t, const sandbox& sbox, id::device dev_id) -> void {
 	enqueue(ez::nort, sbox, [dev_id](const group_ui& ui) {
 		invoke_if_not_null(ui, &group_ui::on_device_latency_changed, dev_id);

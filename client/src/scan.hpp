@@ -461,7 +461,12 @@ auto retry_failed_devices(effects& fx, model&& m, const scuff::plugin& plugin, s
 	if (!(flags.value & scuff::scan_flags::retry_failed_devices)) {
 		return std::move(m);
 	}
-	const auto plugfile = m.plugfiles.at(plugin.plugfile);
+	// (A plugin is only ever read from a file which is known, but what the scanner says isn't trusted.)
+	const auto found = m.plugfiles.find(plugin.plugfile);
+	if (!found) {
+		return std::move(m);
+	}
+	const auto plugfile = *found;
 	const auto devices  = m.devices;
 	for (auto dev : devices) {
 		if (dev.plugin_ext_id != plugin.ext_id || dev.type != plugin.type) {

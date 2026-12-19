@@ -1,10 +1,5 @@
 cmake_minimum_required(VERSION 3.30)
 project(scuff-common)
-if(UNIX AND NOT APPLE)
-	set(LINUX TRUE)
-else()
-	set(LINUX FALSE)
-endif()
 
 find_package(clap REQUIRED CONFIG)
 find_package(CsLibGuarded REQUIRED CONFIG)

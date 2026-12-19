@@ -568,20 +568,25 @@ auto scan_vst3_plugfile_full(const plugfile& pf) -> void {
 
 static
 auto scan_plugfile_full(const options& opts) -> int {
-	if (const auto pf = to_plugfile(opts.file_to_scan)) {
-		try {
-			switch (pf->type) {
-				case scuff::plugin_type::clap: { scan_clap_plugfile_full(*pf); break; }
-				case scuff::plugin_type::vst3: { scan_vst3_plugfile_full(*pf); break; }
-				default:                       { break; }
-			}
-			return 0;
+	// Whatever goes wrong is reported as a broken plugin file, even if it's before the file's type is known. (Anything
+	// which gets out of here would end the scanner without saying why.)
+	auto pf = plugfile{scuff::plugin_type::unknown, opts.file_to_scan};
+	try {
+		const auto found = to_plugfile(opts.file_to_scan);
+		if (!found) {
+			report_broken_plugfile(pf, "This doesn't look like a real plugin file.");
+			return 1;
 		}
-		catch (const std::exception& err) { report_broken_plugfile(*pf, err.what()); return 1; }
-		catch (...)                       { report_broken_plugfile(*pf, "Unknown error"); return 1; }
+		pf = *found;
+		switch (pf.type) {
+			case scuff::plugin_type::clap: { scan_clap_plugfile_full(pf); break; }
+			case scuff::plugin_type::vst3: { scan_vst3_plugfile_full(pf); break; }
+			default:                       { break; }
+		}
+		return 0;
 	}
-	report_broken_plugfile({scuff::plugin_type::unknown, opts.file_to_scan}, "This doesn't look like a real plugin file.");
-	return 1;
+	catch (const std::exception& err) { report_broken_plugfile(pf, err.what()); return 1; }
+	catch (...)                       { report_broken_plugfile(pf, "Unknown error"); return 1; }
 }
 
 static
