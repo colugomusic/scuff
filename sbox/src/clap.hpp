@@ -636,8 +636,8 @@ static constexpr uint32_t MAX_PLUGIN_PORT_CHANNELS = 256;
 auto retrieve_audio_port_info(ez::main_t, const iface_plugin& iface) -> audio_port_info {
 	auto out = audio_port_info{};
 	if (iface.audio_ports) {
-		const auto input_count  = iface.audio_ports->count(iface.plugin, true);
-		const auto output_count = iface.audio_ports->count(iface.plugin, false);
+		const auto input_count  = std::min<uint32_t>(iface.audio_ports->count(iface.plugin, true), MAX_PLUGIN_AUDIO_PORTS);
+		const auto output_count = std::min<uint32_t>(iface.audio_ports->count(iface.plugin, false), MAX_PLUGIN_AUDIO_PORTS);
 		// A port whose info the plugin won't give us is kept (so the indices of the others don't change) but it has
 		// no channels.
 		const auto get = [&iface](uint32_t index, bool is_input) {
@@ -689,7 +689,7 @@ auto make_output_event_list(ez::main_t, const clap::device& dev) -> clap_output_
 	list.try_push = [](const clap_output_events_t* list, const clap_event_header_t* hdr) -> bool {
 		const auto ctx = static_cast<clap::event_queue_context*>(list->ctx);
 		auto& buffer   = ctx->service_data->output_event_buffer;
-		if (hdr->space_id != CLAP_CORE_EVENT_SPACE_ID || buffer.size() >= buffer.max_size()) {
+		if (!hdr || hdr->space_id != CLAP_CORE_EVENT_SPACE_ID || buffer.size() >= buffer.max_size()) {
 			return false;
 		}
 		try {

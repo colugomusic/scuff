@@ -14,6 +14,7 @@
 #include <iostream>
 #include <string>
 #include <utility>
+#include <variant>
 
 namespace lg = libguarded;
 
@@ -134,8 +135,18 @@ struct receiver {
 					deserialize(byte_buffer_, &msg);
 				}
 				catch (const std::exception& err) {
-					// Dropped. The messages around it are still good. See take_errors().
+					// Dropped. The messages around it are still good. See take_errors() and take_dropped_types().
 					errors_.push_back(err.what());
+					// The message starts with its type (the variant index), which is remembered if it's a real one,
+					// even though the rest of the message didn't make sense.
+					auto span = std::span<const std::byte>{byte_buffer_};
+					auto type = size_t{};
+					if (span.size() >= sizeof(type)) {
+						deserialize(&span, &type);
+						if (type < std::variant_size_v<MsgT>) {
+							dropped_types_.push_back(type);
+						}
+					}
 					continue;
 				}
 				msg_buffer_.push_back(msg);
@@ -152,6 +163,12 @@ struct receiver {
 	auto take_errors() -> std::vector<std::string> {
 		return std::exchange(errors_, {});
 	}
+	// The types (variant indices) of the dropped messages whose type could be read, since the last call. For anything
+	// which has to be counted whether the message made sense or not (see msg_events_received.)
+	[[nodiscard]]
+	auto take_dropped_types() -> std::vector<size_t> {
+		return std::exchange(dropped_types_, {});
+	}
 	// Throw away any partially received message.
 	auto reset() -> void {
 		msg_buffer_.clear();
@@ -162,6 +179,7 @@ struct receiver {
 	}
 private:
 	std::vector<std::string> errors_;
+	std::vector<size_t> dropped_types_;
 	std::vector<MsgT> msg_buffer_;
 	std::vector<std::byte> byte_buffer_;
 	size_t bytes_remaining_ = 0;

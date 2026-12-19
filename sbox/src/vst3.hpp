@@ -435,8 +435,8 @@ auto retrieve_bus_info(ez::main_t, sv::IComponent* component) -> bus_info {
 		info.name[127] = 0;
 		return sv::StringConvert::convert(info.name, 128);
 	};
-	const auto audio_in_count  = std::max(0, component->getBusCount(sv::kAudio, sv::kInput));
-	const auto audio_out_count = std::max(0, component->getBusCount(sv::kAudio, sv::kOutput));
+	const auto audio_in_count  = std::clamp<Steinberg::int32>(component->getBusCount(sv::kAudio, sv::kInput), 0, MAX_PLUGIN_AUDIO_PORTS);
+	const auto audio_out_count = std::clamp<Steinberg::int32>(component->getBusCount(sv::kAudio, sv::kOutput), 0, MAX_PLUGIN_AUDIO_PORTS);
 	for (Steinberg::int32 i = 0; i < audio_in_count; i++)  { out.audio_inputs.push_back(get_channels(sv::kInput, i)); }
 	for (Steinberg::int32 i = 0; i < audio_out_count; i++) { out.audio_outputs.push_back(get_channels(sv::kOutput, i)); }
 	out.event_input_count  = std::max(0, component->getBusCount(sv::kEvent, sv::kInput));
@@ -2118,7 +2118,10 @@ auto reload(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 	const auto dev        = m.devices.at(dev_id);
 	const auto old        = m.vst3_devices.at(dev_id);
 	const auto was_active = is_active(ez::main, old);
-	if (was_active) {
+	// Also if an earlier deactivation timed out, which left the plugin activated (and the flag which says so set, which
+	// is shared with the new plugin.) The old plugin must be inactive before it's terminated (see destroy), and the new
+	// one mustn't start out looking activated.
+	if (was_active || is_flag_set(*old.service.data->atomic_flags, device_atomic_flags::plugin_activated)) {
 		deactivate(ez::main, app, dev_id);
 	}
 	// Until the new plugin has taken its place, anything which goes wrong leaves the old one, activated again if it was.

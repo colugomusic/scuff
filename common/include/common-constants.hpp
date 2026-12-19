@@ -38,6 +38,10 @@ static constexpr auto INVALID_INDEX             = SIZE_MAX;
 // The audio thread waits at most this many vector durations for the sandboxes.
 static constexpr auto CYCLE_TIMEOUT_VECTORS     = 8;
 static constexpr auto MAX_AUDIO_PORTS           = 16;
+// The most audio ports (CLAP) or buses (VST3) in each direction which a plugin is believed to have. A count which no real
+// plugin would have is a bug in the plugin, and believing it would mean allocating gigabytes for nothing, so only this
+// many are looked at. (More than MAX_AUDIO_PORTS is still too many for a device which is being created, see create_device.)
+static constexpr auto MAX_PLUGIN_AUDIO_PORTS    = 256;
 // A device with more note ports than this (in either direction) only gets the first MAX_NOTE_PORTS of them.
 static constexpr auto MAX_NOTE_PORTS            = 64;
 static constexpr auto MIN_CYCLE_TIMEOUT_MS      = 20;

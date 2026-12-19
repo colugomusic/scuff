@@ -245,6 +245,8 @@ struct group_ui {
 // - It doesn't throw. (It does nothing at all if the library isn't initialized.)
 // - Events which can't be delivered immediately (because the sandbox isn't processing audio yet) are queued
 //   and sent in the background. If there are too many they are dropped.
+// - Invalid events are dropped: one whose header's event_type isn't one of its type's (e.g. a midi event whose header
+//   says note_on, which is what a value-initialized header says), or a sysex event bigger than events::MAX_SYSEX_SIZE.
 //
 // This may not be "strictly" realtime-safe depending on the OS (see README.md)
 //
@@ -322,7 +324,8 @@ auto connect(id::device dev_out, size_t port_out, id::device dev_in, size_t port
 //    in the meantime (its connections, track name and colour, autosave interval) is given to it then.
 //  - If the sandbox doesn't answer within CREATE_REQUEST_TIMEOUT_MS, the result is request_error::timed_out. The
 //    device still exists (with the ID in the error) and the sandbox may still create it later. Erase it if you
-//    don't want it.
+//    don't want it. If you keep it, the sandbox's answer when it does come (the device was created, or it failed to
+//    be) is reported through group_ui::on_device_late_create.
 [[nodiscard]]
 auto create_device(id::sandbox sbox, id::plugin plugin_id) -> create_device_result;
 [[nodiscard]]
@@ -331,6 +334,8 @@ auto create_device(id::sandbox sbox, plugin_type type, ext::id::plugin plugin_id
 // Create a device and add it to the sandbox asynchronously.
 //  - When the operation is complete, the callback will be called on the next call to ui_update(group).
 //  - If the sandbox stops before it answers, the result is a failure.
+//  - It times out like create_device does, and an answer which comes after that is reported the same way (through
+//    group_ui::on_device_late_create.)
 //  - Before the operation is complete, the returned device ID will be valid, but the device will be in an unloaded state.
 //  - For an ext::id that hasn't been scanned yet, the result is request_error::plugin_not_found, straight away (on the
 //    next call to ui_update), as it is for create_device.
@@ -595,6 +600,8 @@ auto panic() -> void;
 
 // Push a device event. A note or MIDI event goes to the note input port its port_index names, and is converted to a
 // dialect the port supports, or dropped if it can't be (see device_port_info.)
+// Throws if the event is invalid: its header's event_type isn't one of its type's (e.g. a midi event whose header says
+// note_on, which is what a value-initialized header says), or it's a sysex event bigger than events::MAX_SYSEX_SIZE.
 auto push_event(id::device dev, const scuff::event& event) -> void;
 
 // Restart the sandbox.
@@ -635,6 +642,12 @@ auto set_autosave_callback(id::device dev, return_bytes bytes) -> void;
 // The default autosave interval in milliseconds is scuff::DEFAULT_AUTOSAVE_MS. Zero means as often as possible (the
 // sandbox checks every SBOX_FRAME_INTERVAL_MS.) A negative interval is an error. The interval is kept if the sandbox is
 // restarted.
+//
+// If an autosave fails (the plugin can't save its state, or its state is bigger than MAX_STATE_SIZE), it's tried again,
+// but the time until the next try doubles with each failure in a row: it starts from the interval (or one second, if the
+// interval is shorter than that), and it stops doubling at five minutes (or at the interval, if that's longer.) The
+// first failure in a row is reported (through the group's on_sbox_error or on_sbox_warning callback), and the rest
+// aren't. Once an autosave succeeds, or this is called, it's back to the interval.
 auto set_autosave_interval(id::device dev, std::chrono::steady_clock::duration interval) -> void;
 
 // Set the render mode for the given group.

@@ -74,6 +74,9 @@ struct device_service {
 	std::atomic<uint64_t> dirty_marker    = 0;
 	std::atomic<uint64_t> autosave_marker = 0;
 	bool autosave_failure_reported = false; // Main thread only.
+	// While autosaves are failing, the time between them, which doubles with each failure (see autosave.) Zero when
+	// the last one succeeded. Main thread only.
+	std::chrono::steady_clock::duration autosave_backoff{};
 	// A hash of the state the client has for the device, as far as the sandbox knows: the bytes of the last autosave.
 	// Nothing if it doesn't know (the client has loaded a state since, or asked for one, which it may or may not have
 	// kept.) An autosave of the same bytes isn't sent (see autosave.) Main thread only.
