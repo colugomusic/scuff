@@ -217,13 +217,26 @@ static
 auto write_input_events(ez::audio_t, const scuff::model& m, const scuff::group& group, const scuff::input_events& input_events) -> void {
 	auto& backlog = group.service->event_backlog;
 	backlogged_devices backlogged;
+	// The events are written before the cycle starts, so they're in the next one.
+	const auto epoch = group.service->signaler.local->epoch + 1;
+	// A transport event is remembered (by the poll thread) once it has been dealt with, so that it can be given to the
+	// device again if its sandbox is restarted: as it went, in the cycle it went in. One which is held back hasn't gone
+	// yet (it goes later, at time 0), and one which the full backlog drops never goes. (One which is dropped because the
+	// device has no sandbox process at the moment is remembered: it's what the device has to be given when it has one.)
+	const auto remember_transport = [&group, epoch](const scuff::input_event& event) {
+		if (const auto t = std::get_if<scuff::events::transport>(&event.event)) {
+			std::ignore = group.service->sent_transports.try_enqueue(sent_transport{event.device_id, *t, epoch, t->header.time});
+		}
+	};
 	// The events which were held back from earlier cycles go first, in order.
 	size_t kept = 0;
 	for (size_t i = 0; i < backlog.size(); i++) {
-		if (!write_input_event(ez::audio, m, group, backlog[i], backlogged)) {
-			backlogged.add(backlog[i].device_id);
-			backlog[kept++] = backlog[i];
+		if (write_input_event(ez::audio, m, group, backlog[i], backlogged)) {
+			remember_transport(backlog[i]);
+			continue;
 		}
+		backlogged.add(backlog[i].device_id);
+		backlog[kept++] = backlog[i];
 	}
 	backlog.erase(backlog.begin() + kept, backlog.end());
 	if (!input_events.count || !input_events.pop) {
@@ -235,18 +248,13 @@ auto write_input_events(ez::audio_t, const scuff::model& m, const scuff::group& 
 	event_buffer.resize(events_to_pop);
 	const auto events_popped = input_events.pop(events_to_pop, event_buffer.data());
 	event_buffer.resize(std::min(events_popped, events_to_pop));
-	// The events are written before the cycle starts, so they're in the next one.
-	const auto epoch = group.service->signaler.local->epoch + 1;
 	for (auto event : event_buffer) {
 		if (!scuff::is_valid(event.event)) {
 			// Dropped. The sandbox couldn't do anything with it, whichever way it went (see push_event.)
 			continue;
 		}
-		if (const auto t = std::get_if<scuff::events::transport>(&event.event)) {
-			// Remembered (by the poll thread), so that it can be given to the device again if its sandbox is restarted.
-			std::ignore = group.service->sent_transports.try_enqueue(sent_transport{event.device_id, *t, epoch, t->header.time});
-		}
 		if (write_input_event(ez::audio, m, group, event, backlogged)) {
+			remember_transport(event);
 			continue;
 		}
 		backlogged.add(event.device_id);
@@ -1006,7 +1014,7 @@ auto save_async(ez::nort_t, const scuff::device& dev, return_state return_state_
 			return_state_fn(state);
 		}
 	};
-	const auto deadline = state_request_deadline(2 * dev.last_saved_state->size());
+	const auto deadline = sbox.service->request_deadline(state_request_timeout(2 * dev.last_saved_state->size()), request_speed::slow);
 	sbox.service->enqueue(msg::in::device_request_state{dev.id.value, sbox.service->return_buffers.states.put(wrapper_fn, deadline)});
 }
 
@@ -1394,14 +1402,16 @@ struct blocking_sandbox_operation {
 			state->cv.notify_all();
 		};
 	}
-	// Waits for the result of a request whose deadline is `request_deadline`. Gives up a little after that (see
-	// BLOCKING_WAIT_SLACK), or as soon as `aborted()` returns true.
-	template <typename Aborted>
-	auto wait(Aborted aborted, std::chrono::steady_clock::time_point request_deadline) -> std::optional<Result> {
-		const auto deadline = request_deadline + BLOCKING_WAIT_SLACK;
+	// Waits for the result of a request. `request_deadline()` says when the request is failed if it hasn't been
+	// answered: it's asked again as the wait goes on, because a request which is sent on from the answer to another
+	// one (see duplicate) only gets its deadline then. Gives up a little after that (see BLOCKING_WAIT_SLACK), or as soon
+	// as `aborted()` returns true.
+	template <typename Aborted, typename Deadline>
+	auto wait(Aborted aborted, Deadline request_deadline) -> std::optional<Result> {
 		auto lock = std::unique_lock{state_->mutex};
 		while (!state_->result) {
-			const auto now = std::chrono::steady_clock::now();
+			const auto now      = std::chrono::steady_clock::now();
+			const auto deadline = request_deadline() + BLOCKING_WAIT_SLACK;
 			if (now >= deadline || aborted()) {
 				return std::nullopt;
 			}
@@ -1417,6 +1427,16 @@ private:
 	};
 	std::shared_ptr<state> state_ = std::make_shared<state>();
 };
+
+// The latest deadline of the requests which have been sent to the sandbox (see sandbox_service::request_deadline.) A
+// blocking call waits until then for the answer to a request it has sent: it may be later than the request's own
+// deadline, but the request is failed at that, so the wait is never longer than it needs to be.
+[[nodiscard]] static
+auto last_request_deadline(id::sandbox sbox_id) -> std::chrono::steady_clock::time_point {
+	const auto m    = DATA_->model.read(ez::nort);
+	const auto sbox = m.sandboxes.find(sbox_id);
+	return sbox && sbox->service ? sbox->service->last_deadline() : std::chrono::steady_clock::now();
+}
 
 // A wait for a reply from a sandbox gives up as soon as the sandbox process is gone.
 [[nodiscard]] static
@@ -1445,8 +1465,7 @@ auto create_device(ez::nort_t, id::sandbox sbox_id, id::plugin plugin_id) -> cre
 		const auto sbox = m.sandboxes.at(sbox_id);
 		return create_plugin_device_async(std::move(m), fx, dev_id, sbox, m.plugins.at(plugin_id), fn);
 	});
-	// The request's deadline starts when the message is queued, which is after this. So this is never earlier.
-	const auto result = bso.wait([sbox_id]{ return is_gone(sbox_id); }, request_deadline(CREATE_REQUEST_TIMEOUT_MS));
+	const auto result = bso.wait([sbox_id]{ return is_gone(sbox_id); }, [sbox_id]{ return last_request_deadline(sbox_id); });
 	if (!result) {
 		// The device exists whether or not the sandbox has made it yet, so the host has to be given its ID.
 		return create_failure(dev_id, no_answer_error(sbox_id));
@@ -1478,8 +1497,7 @@ auto create_device(ez::nort_t, id::sandbox sbox_id, plugin_type type, ext::id::p
 	if (!plugin_found) {
 		return create_failure(dev_id, request_error::plugin_not_found);
 	}
-	// The request's deadline starts when the message is queued, which is after this. So this is never earlier.
-	const auto result = bso.wait([sbox_id]{ return is_gone(sbox_id); }, request_deadline(CREATE_REQUEST_TIMEOUT_MS));
+	const auto result = bso.wait([sbox_id]{ return is_gone(sbox_id); }, [sbox_id]{ return last_request_deadline(sbox_id); });
 	if (!result) {
 		// The device exists whether or not the sandbox has made it yet, so the host has to be given its ID.
 		return create_failure(dev_id, no_answer_error(sbox_id));
@@ -1614,7 +1632,8 @@ auto duplicate_async(ez::nort_t, id::device src_dev_id, id::sandbox dst_sbox_id,
 					fn(create_failure(new_dev_id, *not_created));
 				}
 			};
-			const auto save_cb = src_service->return_buffers.states.put(on_saved, state_request_deadline(2 * src_state_size));
+			const auto save_deadline = src_service->request_deadline(state_request_timeout(2 * src_state_size), request_speed::slow);
+			const auto save_cb       = src_service->return_buffers.states.put(on_saved, save_deadline);
 			src_service->enqueue(msg::in::device_request_state{src_dev_id.value, save_cb});
 		});
 		// The device exists (without a remote counterpart) from now on, as far as the host is concerned.
@@ -1636,18 +1655,13 @@ auto duplicate_async(ez::nort_t, id::device src_dev_id, id::sandbox dst_sbox_id,
 static
 auto duplicate(ez::nort_t, id::device src_dev_id, id::sandbox dst_sbox_id) -> create_device_result {
 	blocking_sandbox_operation<create_device_result> bso;
-	const auto src_state_size = DATA_->model.read(ez::nort).devices.at(src_dev_id).last_saved_state->size();
-	const auto new_dev_id = duplicate_async(ez::nort, src_dev_id, dst_sbox_id, bso.make_fn(), false);
-	// The source is saved, the new device is created, and then the state is loaded into it. Each step has its own
-	// request deadline, so this waits for as long as all three could take, one after the other. (If the plugin isn't
-	// known, the callback has already been called with plugin_not_found and the wait is over straight away.)
-	using std::chrono::milliseconds;
-	const auto now           = std::chrono::steady_clock::now();
-	const auto save_time     = state_request_deadline(2 * src_state_size) - now;
-	const auto create_time   = milliseconds{CREATE_REQUEST_TIMEOUT_MS};
-	const auto load_time     = state_request_deadline(src_state_size) - now;
-	const auto deadline      = now + save_time + create_time + load_time;
-	const auto result = bso.wait([dst_sbox_id]{ return is_gone(dst_sbox_id); }, deadline);
+	const auto src_sbox_id = DATA_->model.read(ez::nort).devices.at(src_dev_id).sbox;
+	const auto new_dev_id  = duplicate_async(ez::nort, src_dev_id, dst_sbox_id, bso.make_fn(), false);
+	// The source is saved, and when its state arrives the new device is created and the state is loaded into it. Until
+	// then the save's deadline is the one which counts, and after that the creation's and the load's. (If the plugin
+	// isn't known, the callback has already been called with plugin_not_found and the wait is over straight away.)
+	const auto deadline = [src_sbox_id, dst_sbox_id] { return std::max(last_request_deadline(src_sbox_id), last_request_deadline(dst_sbox_id)); };
+	const auto result   = bso.wait([dst_sbox_id]{ return is_gone(dst_sbox_id); }, deadline);
 	if (!result) {
 		// The new device exists, so the host has to be given its ID.
 		return create_failure(new_dev_id, no_answer_error(dst_sbox_id));
@@ -2036,7 +2050,8 @@ auto get_value_async(ez::nort_t, id::device dev_id, idx::param param, return_dou
 		wrapper(std::unexpected{not_in_sandbox_error(m, device)});
 		return;
 	}
-	const auto callback = sbox.service->return_buffers.doubles.put(wrapper, request_deadline(REQUEST_TIMEOUT_MS));
+	const auto deadline = sbox.service->request_deadline(std::chrono::milliseconds{REQUEST_TIMEOUT_MS}, request_speed::quick);
+	const auto callback = sbox.service->return_buffers.doubles.put(wrapper, deadline);
 	sbox.service->enqueue(scuff::msg::in::get_param_value{dev_id.value, param.value, callback});
 }
 
@@ -2058,10 +2073,10 @@ auto get_value(ez::nort_t, id::device dev_id, idx::param param) -> double {
 	if (!exists_remotely(device)) {
 		throw std::runtime_error(std::format("The device couldn't provide the value. {}", to_string(not_in_sandbox_error(m, device))));
 	}
-	const auto deadline = request_deadline(REQUEST_TIMEOUT_MS);
+	const auto deadline = sbox.service->request_deadline(std::chrono::milliseconds{REQUEST_TIMEOUT_MS}, request_speed::quick);
 	const auto callback = sbox.service->return_buffers.doubles.put(bso.make_fn(), deadline);
 	sbox.service->enqueue(scuff::msg::in::get_param_value{dev_id.value, param.value, callback});
-	const auto result = bso.wait([sbox_id = sbox.id]{ return is_gone(sbox_id); }, deadline);
+	const auto result = bso.wait([sbox_id = sbox.id]{ return is_gone(sbox_id); }, [sbox_id = sbox.id]{ return last_request_deadline(sbox_id); });
 	if (!result) {
 		throw_no_answer(sbox.id, "The device couldn't provide the value.");
 	}
@@ -2171,7 +2186,8 @@ auto get_value_text_async(ez::nort_t, id::device dev_id, idx::param param, doubl
 		wrapper(std::unexpected{not_in_sandbox_error(m, dev)});
 		return;
 	}
-	const auto callback = sbox.service->return_buffers.strings.put(wrapper, request_deadline(REQUEST_TIMEOUT_MS));
+	const auto deadline = sbox.service->request_deadline(std::chrono::milliseconds{REQUEST_TIMEOUT_MS}, request_speed::quick);
+	const auto callback = sbox.service->return_buffers.strings.put(wrapper, deadline);
 	sbox.service->enqueue(scuff::msg::in::get_param_value_text{dev_id.value, param.value, value, callback});
 }
 
@@ -2185,10 +2201,10 @@ auto get_value_text(ez::nort_t, id::device dev_id, idx::param param, double valu
 		throw std::runtime_error(std::format("The device couldn't provide the value text. {}", to_string(not_in_sandbox_error(m, dev))));
 	}
 	// The text is allowed to be empty. We know the reply arrived because the result is set.
-	const auto deadline = request_deadline(REQUEST_TIMEOUT_MS);
+	const auto deadline = sbox.service->request_deadline(std::chrono::milliseconds{REQUEST_TIMEOUT_MS}, request_speed::quick);
 	const auto callback = sbox.service->return_buffers.strings.put(bso.make_fn<request_result<std::string_view>>(), deadline);
 	sbox.service->enqueue(scuff::msg::in::get_param_value_text{dev_id.value, param.value, value, callback});
-	const auto result = bso.wait([sbox_id = sbox.id]{ return is_gone(sbox_id); }, deadline);
+	const auto result = bso.wait([sbox_id = sbox.id]{ return is_gone(sbox_id); }, [sbox_id = sbox.id]{ return last_request_deadline(sbox_id); });
 	if (!result) {
 		throw_no_answer(sbox.id, "The device couldn't provide the value text.");
 	}
@@ -2210,10 +2226,9 @@ auto get_version(ez::nort_t, id::plugin plugin) -> std::string {
 
 static
 // If the sandbox stops before it replies then fn is called with request_error::sandbox_not_running.
-// Returns the request's deadline.
-auto load_async(ez::nort_t, const model& m, const scuff::device& dev, const scuff::bytes& state, return_load_device_result fn) -> std::chrono::steady_clock::time_point {
+auto load_async(ez::nort_t, const model& m, const scuff::device& dev, const scuff::bytes& state, return_load_device_result fn) -> void {
 	const auto sbox     = m.sandboxes.at(dev.sbox);
-	const auto deadline = state_request_deadline(state.size());
+	const auto deadline = sbox.service->request_deadline(state_request_timeout(state.size()), request_speed::slow);
 	// Once the state has been loaded, it's the one to restore the device with if the sandbox has to be restarted. Most
 	// plugins don't report a change of state which the host made, so otherwise a restart would bring back the state
 	// from before the load. (The sandbox autosaves after a load too, which replaces this with what the plugin made of
@@ -2224,7 +2239,6 @@ auto load_async(ez::nort_t, const model& m, const scuff::device& dev, const scuf
 	};
 	const auto callback = sbox.service->return_buffers.device_load_results.put(wrapper, deadline);
 	sbox.service->enqueue(msg::in::device_load{dev.id.value, state, callback});
-	return deadline;
 }
 
 // A state which is too big to send to a sandbox in one message.
@@ -2448,8 +2462,8 @@ auto load(ez::nort_t, id::device dev_id, const scuff::bytes& bytes) -> load_devi
 	const auto m       = DATA_->model.read(ez::nort);
 	const auto& dev    = m.devices.at(dev_id);
 	const auto sbox_id = dev.sbox;
-	const auto deadline = load_async(ez::nort, m, dev, bytes, bso.make_fn());
-	const auto result   = bso.wait([sbox_id]{ return is_gone(sbox_id); }, deadline);
+	load_async(ez::nort, m, dev, bytes, bso.make_fn());
+	const auto result = bso.wait([sbox_id]{ return is_gone(sbox_id); }, [sbox_id]{ return last_request_deadline(sbox_id); });
 	if (!result) {
 		return std::unexpected{no_answer_error(sbox_id)};
 	}
@@ -2476,9 +2490,9 @@ auto save(ez::nort_t, id::device dev_id) -> scuff::bytes {
 		fn(state);
 	};
 	// The size of the state is not known until it arrives so allow for twice what the last one was.
-	const auto deadline = state_request_deadline(2 * dev.last_saved_state->size());
+	const auto deadline = sbox.service->request_deadline(state_request_timeout(2 * dev.last_saved_state->size()), request_speed::slow);
 	sbox.service->enqueue(msg::in::device_request_state{dev.id.value, sbox.service->return_buffers.states.put(wrapper_fn, deadline)});
-	const auto result = bso.wait([sbox_id = sbox.id]{ return is_gone(sbox_id); }, deadline);
+	const auto result = bso.wait([sbox_id = sbox.id]{ return is_gone(sbox_id); }, [sbox_id = sbox.id]{ return last_request_deadline(sbox_id); });
 	if (!result) {
 		throw_no_answer(sbox.id, "The device couldn't be saved.");
 	}

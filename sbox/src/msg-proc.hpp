@@ -412,6 +412,9 @@ auto process_client_messages(ez::main_t, sbox::app* app) -> void {
 	try {
 		const auto& input_msgs = app->client_msg_receiver.receive(receive);
 		for (const auto& msg : input_msgs) {
+			// A message can block for a long time (creating a device, loading a state), and a batch can have many of
+			// them (e.g. every device of a sandbox which has been restarted.) The timeout is for each, not the batch.
+			signal_main_thread_alive(ez::main, app);
 			msg_from_client(ez::main, app, msg);
 		}
 	}

@@ -134,6 +134,8 @@ auto process_is_running(int pid) -> bool {
 			return true;
 		}
 	}
+	// (kill can't fail any other way with a signal of 0 and a positive PID. If it somehow did, the process is taken to
+	// have gone, as on Windows.)
 	return false;
 }
 
@@ -178,7 +180,7 @@ auto redirect_stream(FILE* stream) -> int {
 auto restore_stream(FILE* stream, int old) -> void {
 	if (old != -1) {
 		fflush(stream);
-		// Restore the original stdout on Unix-like systems
+		// The stream's descriptor goes back to what it was.
 		dup2(old, fileno(stream));
 		close(old);
 	}

@@ -207,4 +207,15 @@ auto get_audio_config(const sbox::app& app) -> scuff::audio_config {
 	return app.shm_group.data->config;
 }
 
+// Tells the client that the main thread is still getting things done (see SANDBOX_HEARTBEAT_TIMEOUT_MS.) Called once a
+// frame, and also before each thing in a frame which can block for a long time (each message from the client, each
+// autosave), so that the timeout applies to each of those, not to everything a frame happens to do. (Only in sandbox
+// mode: in the test modes there is no client.) Main thread only.
+static
+auto signal_main_thread_alive(ez::main_t, sbox::app* app) -> void {
+	if (app->shm_sbox.data) {
+		app->shm_sbox.data->sandbox_heartbeat.fetch_add(1, std::memory_order_release);
+	}
+}
+
 } // scuff::sbox

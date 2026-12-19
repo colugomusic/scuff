@@ -170,6 +170,8 @@ static
 auto autosave(ez::main_t, sbox::app* app) -> void {
 	const auto m = app->model.read(ez::main);
 	for (const auto& dev : m.devices) {
+		// Saving a plugin's state can take a while, and many can be due in the same frame.
+		signal_main_thread_alive(ez::main, app);
 		autosave(ez::main, app, dev);
 	}
 }
@@ -219,7 +221,7 @@ auto sandbox(sbox::app* app) -> int {
 	}
 	auto frame = [app]{
 		// The client can see that this loop is still going round (see SANDBOX_HEARTBEAT_TIMEOUT_MS.)
-		app->shm_sbox.data->sandbox_heartbeat.fetch_add(1, std::memory_order_release);
+		signal_main_thread_alive(ez::main, app);
 		frame_step(app, "Processing client messages", [app] { process_client_messages(ez::main, app); });
 		frame_step(app, "Destroying closed windows",  [app] { gui::destroy_closed_windows(ez::main, app); });
 		frame_step(app, "Resizing windows",           [app] { do_scheduled_window_resizes(app); });

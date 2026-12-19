@@ -40,7 +40,7 @@ namespace scuff::os {
 
 [[nodiscard]] static
 auto get_known_folder(KNOWNFOLDERID id) -> std::optional<std::filesystem::path> {
-	PWSTR path;
+	PWSTR path = nullptr;
 	if (SHGetKnownFolderPath(id, 0, nullptr, &path) == S_OK) {
 		std::filesystem::path p{path};
 		CoTaskMemFree(path);
@@ -290,7 +290,7 @@ auto redirect_stream(FILE* stream) -> int {
 auto restore_stream(FILE* stream, int old) -> void {
 	if (old != -1) {
 		fflush(stream);
-		// Restore the original stdout on Windows
+		// The stream's descriptor goes back to what it was.
 		_dup2(old, _fileno(stream));
 		_close(old);
 	}

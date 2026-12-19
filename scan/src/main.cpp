@@ -323,19 +323,6 @@ auto report_plugin(const plugfile& pf, const plugin_desc& desc, bool has_gui) ->
 	write(stdout, j);
 }
 
-static
-// Listing the plugin files does not load them. Loading runs the plugin's code, and anything which goes wrong there
-// (a crash, or a hang, or a plugin which prints to stdout and breaks the protocol) would take down the listing of
-// every file after it. Each file is loaded in a process of its own by the full scan.
-auto scan_clap_plugfile_safe(const plugfile& pf) -> void {
-	report_plugfile(pf);
-}
-
-static
-auto scan_vst3_plugfile_safe(const plugfile& pf) -> void {
-	report_plugfile(pf);
-}
-
 static auto clap_host_get_extension(const clap_host* host, const char* id) -> const void* { return nullptr; }
 static auto clap_host_request_callback(const clap_host* host) -> void {}
 static auto clap_host_request_process(const clap_host* host) -> void {}
@@ -598,12 +585,11 @@ auto scan_plugfile_full(const options& opts) -> int {
 }
 
 static
+// Listing the plugin files does not load them. Loading runs the plugin's code, and anything which goes wrong there
+// (a crash, or a hang, or a plugin which prints to stdout and breaks the protocol) would take down the listing of
+// every file after it. Each file is loaded in a process of its own by the full scan.
 auto scan_plugfile_safe(const plugfile& pf) -> void {
-	switch (pf.type) {
-		case scuff::plugin_type::clap: { scan_clap_plugfile_safe(pf); break; }
-		case scuff::plugin_type::vst3: { scan_vst3_plugfile_safe(pf); break; }
-		default:                       { break; }
-	}
+	report_plugfile(pf);
 }
 
 [[nodiscard]] static

@@ -5,6 +5,7 @@
 #include "test-utils.hpp"
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 
 namespace {
@@ -14,6 +15,8 @@ static constexpr auto PARAM_STALL_MS  = scuff::idx::param{1};
 static constexpr auto PARAM_INSTANCES = scuff::idx::param{7};
 static constexpr auto CRASH_ON_INIT   = "SCUFF_TEST_PLUGIN_CRASH_ON_INIT";
 static constexpr auto LINGERING_CHILD = "SCUFF_TEST_PLUGIN_LINGERING_CHILD";
+static constexpr auto FAKE_SCAN_REPORTS   = "SCUFF_TEST_PLUGIN_FAKE_SCAN_REPORTS";
+static constexpr auto FAKE_SCAN_REPORT_ID = "scuff.test.fake-scan-report"; // (See the test plugin.)
 
 using test::rig;
 using test::make_device;
@@ -173,6 +176,25 @@ TEST_CASE("a scan finishes even if a plugin leaves something behind which keeps 
 	// The lingering process keeps the pipes open for 20 seconds.
 	CHECK(test::clock::now() - start < std::chrono::seconds(15));
 	CHECK(bool(scuff::find(scuff::ext::id::plugin{test::GAIN_PLUGIN})));
+}
+
+TEST_CASE("a plugin which prints its own scanner reports can't add plugin files or plugins to the scan") {
+	test::ensure_scanned();
+	const auto plugfile = scuff::get_plugfile(scuff::find(scuff::ext::id::plugin{test::GAIN_PLUGIN}));
+	const auto other    = std::filesystem::path{scuff::get_path(plugfile).string() + ".other"};
+	// The plugin says its own file is a plugin file every time it's scanned, which would have it scanned for ever. The
+	// scan has to finish.
+	set_env(FAKE_SCAN_REPORTS, "1");
+	scan_and_wait();
+	set_env(FAKE_SCAN_REPORTS, nullptr);
+	// Nor was the other file it named scanned, or the plugin it made up taken in.
+	const auto broken = scuff::get_broken_plugfiles();
+	CHECK(std::ranges::none_of(broken, [&other](scuff::id::plugfile pf) { return scuff::get_path(pf) == other; }));
+	CHECK(!scuff::find(scuff::ext::id::plugin{FAKE_SCAN_REPORT_ID}));
+	// The real plugin is still there, and works.
+	CHECK(scuff::get_error(plugfile).empty());
+	const auto working = scuff::get_working_plugins();
+	CHECK(std::ranges::find(working, scuff::find(scuff::ext::id::plugin{test::GAIN_PLUGIN})) != working.end());
 }
 
 TEST_CASE("a state which is too big to send is refused straight away") {

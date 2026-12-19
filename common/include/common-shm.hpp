@@ -240,8 +240,9 @@ struct sandbox_data {
 	// The client increments this regularly to show that it is still alive. This is out of
 	// band (not a message) so that it can't get stuck behind a big message in the queue.
 	std::atomic<uint64_t> client_heartbeat;
-	// The other way round: the sandbox increments this on every frame of its main loop, so that the client can tell a
-	// sandbox which is stuck (still running, but not answering anything) from one which is only busy. A process which is
+	// The other way round: the sandbox increments this on every frame of its main loop, and before each thing in a frame
+	// which can take a long time (see sbox::signal_main_thread_alive), so that the client can tell a sandbox which is
+	// stuck (still running, but not answering anything) from one which is only busy. A process which is
 	// stuck is still running as far as the system is concerned. See SANDBOX_HEARTBEAT_TIMEOUT_MS.
 	std::atomic<uint64_t> sandbox_heartbeat;
 	// How many event messages (msg::in::event) the sandbox has received. The client compares it with how many it has

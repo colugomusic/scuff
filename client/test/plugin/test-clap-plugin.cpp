@@ -66,6 +66,10 @@
 // SCUFF_TEST_PLUGIN_METER is set, the plugin outputs its value at every process, the way a plugin outputs a meter.
 // If SCUFF_TEST_PLUGIN_HUGE_STATE is set, every state save tries to write a state of 1 GiB in one go (and fails, since
 // the host refuses anything that big before it reads any of it.)
+// If SCUFF_TEST_PLUGIN_FAKE_SCAN_REPORTS is set, the entry arranges for the process to print made-up scanner
+// reports to stdout when it exits (when the scanner's redirection of the plugin's output is long over): that its own file
+// and another file (its path with ".other" on the end) are plugin files, and that there is a plugin with the ID
+// "scuff.test.fake-scan-report" in the other file.
 // If SCUFF_TEST_PLUGIN_TALK_DURING_INIT is set, the plugin logs "init" (info) and asks for a main thread callback during
 // init, before the host has finished making the device. The first callback logs "callback after init" (info.)
 //
@@ -816,9 +820,36 @@ auto factory_create(const clap_plugin_factory_t*, const clap_host_t* host, const
 }
 const clap_plugin_factory_t FACTORY = {factory_count, factory_desc, factory_create};
 
+// See SCUFF_TEST_PLUGIN_FAKE_SCAN_REPORTS.
+constexpr auto FAKE_SCAN_REPORT_ID = "scuff.test.fake-scan-report";
+std::string fake_scan_report_path;
+[[nodiscard]] auto json_escape(std::string_view text) -> std::string {
+	std::string out;
+	for (const auto c : text) {
+		if (c == '\\' || c == '"') { out += '\\'; }
+		out += c;
+	}
+	return out;
+}
+auto print_fake_scan_reports() -> void {
+	const auto path  = json_escape(fake_scan_report_path);
+	const auto other = json_escape(fake_scan_report_path + ".other");
+	const auto text  =
+		std::string{"\nscuff-scan:{\"type\":\"plugfile\",\"plugfile-type\":\"clap\",\"path\":\""} + path + "\"}\n" +
+		"scuff-scan:{\"type\":\"plugfile\",\"plugfile-type\":\"clap\",\"path\":\"" + other + "\"}\n" +
+		"scuff-scan:{\"type\":\"plugin\",\"plugfile-type\":\"clap\",\"path\":\"" + other + "\",\"name\":\"Fake\",\"id\":\"" +
+		FAKE_SCAN_REPORT_ID + "\",\"url\":\"\",\"vendor\":\"\",\"version\":\"1\",\"features\":[],\"has-gui\":false}\n";
+	std::fputs(text.c_str(), stdout);
+	std::fflush(stdout);
+}
+
 // The entry must not be initialized twice without being deinitialized in between.
 std::atomic_int entry_inits = 0;
-auto entry_init(const char*) -> bool {
+auto entry_init(const char* path) -> bool {
+	if (std::getenv("SCUFF_TEST_PLUGIN_FAKE_SCAN_REPORTS") && path && fake_scan_report_path.empty()) {
+		fake_scan_report_path = path;
+		std::atexit(print_fake_scan_reports);
+	}
 	if (std::getenv("SCUFF_TEST_PLUGIN_CRASH_ON_INIT")) {
 		std::abort();
 	}

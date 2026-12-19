@@ -21,10 +21,11 @@ static constexpr auto HEARTBEAT_INTERVAL_MS     = 1000;
 // stopped sending heartbeats (e.g. it's stuck), and is long, because a client which is just busy (or being debugged)
 // shouldn't lose its plugins.
 static constexpr auto HEARTBEAT_TIMEOUT_MS      = 60000;
-// The client terminates a sandbox whose main loop hasn't moved for this long (see sandbox_data::sandbox_heartbeat), and
-// reports it as a crash. The main loop is legitimately blocked while a plugin is loading, or a state is being saved or
-// loaded, or when a plugin is being debugged, so this is as long as the client's own heartbeat timeout, and as long
-// as a plugin is given to load (CREATE_REQUEST_TIMEOUT_MS.)
+// The client terminates a sandbox whose main thread hasn't moved on for this long (see sandbox_data::sandbox_heartbeat),
+// and reports it as a crash. The main thread is legitimately blocked while a plugin is loading, or a state is being
+// saved or loaded, or when a plugin is being debugged, so this is as long as the client's own heartbeat timeout, and as
+// long as a plugin is given to load (CREATE_REQUEST_TIMEOUT_MS.) The sandbox moves the heartbeat on before each of
+// those things, not just once a frame, so this is how long any one of them can take.
 static constexpr auto SANDBOX_HEARTBEAT_TIMEOUT_MS = 60000;
 // How long the sandbox waits for its audio thread to stop. A plugin which is stuck in its process function would make
 // it wait for ever. The sandbox can't carry on with the audio thread in an unknown state, so it exits, and the client

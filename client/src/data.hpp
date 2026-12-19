@@ -66,16 +66,15 @@ struct return_buffers {
 	return_string_fns               strings;
 };
 
-// When a request to a sandbox is given up on, if it hasn't been answered.
+// How long the sandbox is given to save or load a state of this size (see sandbox_service::request_deadline.)
 [[nodiscard]] static
-auto request_deadline(int timeout_ms) -> std::chrono::steady_clock::time_point {
-	return std::chrono::steady_clock::now() + std::chrono::milliseconds{timeout_ms};
+auto state_request_timeout(size_t state_size) -> std::chrono::milliseconds {
+	return std::chrono::milliseconds{STATE_REQUEST_TIMEOUT_MS + static_cast<int64_t>(std::min<size_t>(state_size / 1024, INT32_MAX / 2))};
 }
 
-[[nodiscard]] static
-auto state_request_deadline(size_t state_size) -> std::chrono::steady_clock::time_point {
-	return request_deadline(STATE_REQUEST_TIMEOUT_MS + static_cast<int>(std::min<size_t>(state_size / 1024, INT32_MAX / 2)));
-}
+// Whether a request can keep the sandbox busy for a long time (creating a device, saving or loading a state), which
+// the requests sent after it have to wait for (see sandbox_service::request_deadline.)
+enum class request_speed { quick, slow };
 
 // Fail every request which is still waiting for a reply, because the reply is never going to come.
 static
@@ -214,6 +213,30 @@ struct sandbox_service {
 		retired_.store(true, std::memory_order_release);
 		close_pending(&return_buffers);
 	}
+	// When a request which is sent to the sandbox now is given up on, if it hasn't been answered. The sandbox handles
+	// requests one at a time, in the order they were sent, and the slow ones (see request_speed) can each take as long
+	// as they're given. So a request gets its `timeout` from when the slow requests which were sent before it would
+	// have run out of time, if that's later than now, rather than from now. (Otherwise, when many slow requests are
+	// sent together, e.g. to make every device of a restarted sandbox again, the later ones would time out while
+	// waiting their turn.) Call it just before the request is queued.
+	[[nodiscard]]
+	auto request_deadline(std::chrono::milliseconds timeout, request_speed speed) -> std::chrono::steady_clock::time_point {
+		const auto lock     = std::lock_guard{deadline_mutex_};
+		const auto start    = std::max(std::chrono::steady_clock::now(), slow_requests_end_);
+		const auto deadline = start + timeout;
+		if (speed == request_speed::slow) {
+			slow_requests_end_ = deadline;
+		}
+		last_deadline_ = std::max(last_deadline_, deadline);
+		return deadline;
+	}
+	// The latest deadline of all the requests sent to the sandbox so far. A request which has been sent is answered,
+	// or failed, by then (if the poll thread is running.)
+	[[nodiscard]]
+	auto last_deadline() -> std::chrono::steady_clock::time_point {
+		const auto lock = std::lock_guard{deadline_mutex_};
+		return last_deadline_;
+	}
 	[[nodiscard]]
 	auto get_shmid() const -> std::string_view {
 		return shm.seg.id;
@@ -252,6 +275,9 @@ public:
 	// says it has received (sandbox_data::msg_events_received), see get_event_route.
 	std::atomic<uint64_t> msg_events_sent = 0;
 private:
+	std::mutex deadline_mutex_;
+	std::chrono::steady_clock::time_point slow_requests_end_; // (See request_deadline.)
+	std::chrono::steady_clock::time_point last_deadline_;
 	uint64_t last_sandbox_heartbeat_value_ = 0;
 	std::chrono::steady_clock::time_point last_sandbox_heartbeat_ = std::chrono::steady_clock::now();
 	msg::sender<msg::in::msg> msg_sender_;
@@ -620,8 +646,8 @@ static
 // `has_gui` is what the scanner found out about the plugin (scuff::plugin::has_gui.)
 auto send_device_create(sandbox_service& service, id::device dev_id, plugin_type type, const std::filesystem::path& path, ext::id::plugin ext_id, bool has_gui, return_create_device_result return_fn) -> void {
 	const auto on_fail  = [dev_id, return_fn](request_error error) { if (return_fn) { return_fn(create_failure(dev_id, error)); } };
-	// The request is given up on at its deadline. A blocking create_device waits for exactly as long (see create_deadline.)
-	const auto callback = service.return_buffers.device_create_results.put({return_fn, on_fail}, request_deadline(CREATE_REQUEST_TIMEOUT_MS));
+	const auto deadline = service.request_deadline(std::chrono::milliseconds{CREATE_REQUEST_TIMEOUT_MS}, request_speed::slow);
+	const auto callback = service.return_buffers.device_create_results.put({return_fn, on_fail}, deadline);
 	service.enqueue(msg::in::device_create{dev_id.value, type, path, ext_id.value, has_gui, callback});
 }
 
@@ -686,8 +712,8 @@ auto send_device_create(sandbox_service& service, id::device dev_id, plugin_type
 		if (return_fn) { return_fn(result); }
 	};
 	send_device_create(service, dev_id, type, path, ext_id, has_gui, on_created);
-	// The load is only handled once the creation has been, so its deadline is after the creation's.
-	const auto deadline = request_deadline(CREATE_REQUEST_TIMEOUT_MS) + (state_request_deadline(state.size()) - std::chrono::steady_clock::now());
+	// The load is only handled once the creation has been, so its time starts when the creation's runs out.
+	const auto deadline = service.request_deadline(state_request_timeout(state.size()), request_speed::slow);
 	const auto callback = service.return_buffers.device_load_results.put(on_loaded, deadline);
 	service.enqueue(msg::in::device_load{dev_id.value, state, callback});
 }

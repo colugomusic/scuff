@@ -89,11 +89,11 @@ struct scanner {
 	std::map<std::filesystem::path, size_t> plugfile_priority;
 };
 
-using respond_fn = auto(*)(scan_::scanner* scanner, const nlohmann::json& j) -> void;
+using respond_fn = auto(*)(scan_::scanner* scanner, const scan_proc& proc, const nlohmann::json& j) -> void;
 
 static auto start_reading(scan_::scanner* scanner, scan_proc* proc, bp::v1::async_pipe* pipe, basio::streambuf* buffer, respond_fn respond) -> void;
-static auto stderr_respond(scan_::scanner*, const nlohmann::json& j) -> void;
-static auto stdout_respond(scan_::scanner* scanner, const nlohmann::json& j) -> void;
+static auto stderr_respond(scan_::scanner*, const scan_proc& proc, const nlohmann::json& j) -> void;
+static auto stdout_respond(scan_::scanner* scanner, const scan_proc& proc, const nlohmann::json& j) -> void;
 
 // Throws if the process couldn't be started.
 static
@@ -136,6 +136,18 @@ auto make_exe_args_for_scanning_plugin(const std::filesystem::path& path) -> std
 [[nodiscard]] static
 auto json_path(const nlohmann::json& j) -> std::filesystem::path {
 	return util::path_from_utf8(j.at("path").get<std::string>());
+}
+
+[[nodiscard]] static
+auto is_listing(const scan_proc& proc) -> bool {
+	return proc.path.empty();
+}
+
+[[nodiscard]] static
+// A scan of a file only reports on that file. Anything it says about another one came from the plugin, which mustn't
+// be able to stand in for other plugins (e.g. to be the copy of a plugin which is used, see better_than.)
+auto is_about_own_file(const scan_proc& proc, const nlohmann::json& j) -> bool {
+	return is_listing(proc) || !j.contains("path") || json_path(j) == proc.path;
 }
 
 static
@@ -369,6 +381,11 @@ static
 auto read_plugfile(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 	const std::string plugfile_type = j.at("plugfile-type");
 	const auto path                 = json_path(j);
+	// A file is only scanned once in a scan, however many times it's reported. (The listing doesn't report a file twice,
+	// but nothing it says is trusted.)
+	if (scanner->seen_plugfiles.contains(path)) {
+		return;
+	}
 	plugfile pf;
 	pf.path = path;
 	pf.type = scuff::plugin_type_from_string(plugfile_type);
@@ -606,7 +623,7 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 }
 
 static
-auto stderr_respond(scan_::scanner* scanner, const nlohmann::json& j) -> void {
+auto stderr_respond(scan_::scanner* scanner, const scan_proc&, const nlohmann::json& j) -> void {
 	const std::string type = j.at("type");
 	if (type == "broken-plugfile") { read_broken_plugfile(scanner, j); return; }
 	if (type == "broken-plugin")   { read_broken_plugin(scanner, j); return; }
@@ -615,9 +632,11 @@ auto stderr_respond(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 }
 
 static
-auto stdout_respond(scan_::scanner* scanner, const nlohmann::json& j) -> void {
+auto stdout_respond(scan_::scanner* scanner, const scan_proc& proc, const nlohmann::json& j) -> void {
 	const std::string type = j.at("type");
-	if (type == "plugfile") { read_plugfile(scanner, j); return; }
+	// Only the listing reports plugin files. A scan of a file runs the plugin's code, which could otherwise have files
+	// scanned which aren't plugins, or have its own file scanned again every time it's scanned (for ever.)
+	if (type == "plugfile") { if (is_listing(proc)) { read_plugfile(scanner, j); } return; }
 	if (type == "plugin")   { read_plugin(scanner, j); return; }
 }
 
@@ -644,9 +663,10 @@ auto respond_to_line(scan_::scanner* scanner, const scan_proc& proc, const std::
 	// of plugin calls, but it can't stop a plugin's own threads from printing. The scanner starts each of its lines on
 	// a new line, but a plugin which writes to the stream without going through stdio could still get something in
 	// just before one, so the prefix is looked for anywhere in the line.
-	// A plugin can also print the prefix itself, and so report plugins or files which aren't there. That's no worse than
-	// what it can already do (it runs code), but nothing read here is trusted any more than the plugin is: each report
-	// is checked like any other input, and paths are only ever scanned or loaded in processes of their own.
+	// A plugin can also print the prefix itself, and so report plugins or files which aren't there. Nothing read here is
+	// trusted any more than the plugin is: each report is checked like any other input, a scan of a file can only report
+	// on that file (see is_about_own_file and stdout_respond), and paths are only ever scanned or loaded in processes of
+	// their own.
 	const auto prefix = std::string_view{SCAN_OUTPUT_PREFIX};
 	auto text = std::string_view{line};
 	if (text.ends_with('\r')) {
@@ -658,8 +678,15 @@ auto respond_to_line(scan_::scanner* scanner, const scan_proc& proc, const std::
 	}
 	text.remove_prefix(pos + prefix.size());
 	// nlohmann::json throws (rather than anything worse) for a missing key when it's asked for with at().
-	try                               { respond(scanner, nlohmann::json::parse(text)); }
-	catch (const std::exception& err) { report_exception(proc.args, err); }
+	try {
+		const auto j = nlohmann::json::parse(text);
+		if (is_about_own_file(proc, j)) {
+			respond(scanner, proc, j);
+		}
+	}
+	catch (const std::exception& err) {
+		report_exception(proc.args, err);
+	}
 }
 
 static
