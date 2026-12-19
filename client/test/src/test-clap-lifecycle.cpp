@@ -239,7 +239,7 @@ TEST_CASE("parameter values") {
 	rig rig;
 	const auto sbox = rig.add_sandbox();
 	const auto dev  = scuff::managed_device{make_device(sbox)};
-	CHECK(scuff::get_param_count(dev.id()) == 15);
+	CHECK(scuff::get_param_count(dev.id()) == 16);
 	CHECK(scuff::get_value(dev.id(), {0}) == doctest::Approx(1.0));
 	CHECK(scuff::find(dev.id(), scuff::ext::id::param{0}).value == 0);
 }
@@ -292,6 +292,56 @@ TEST_CASE("an autosave which would be the same as the last one isn't sent") {
 	// A real change is sent.
 	set_gain(&host, dev.id(), 0.25);
 	CHECK(host.process_until([&] { scuff::ui_update(rig.group.id(), ui); return saves > 0; }));
+}
+
+// The autosave which was scheduled with the old interval isn't waited for when the interval is made shorter.
+TEST_CASE("a shorter autosave interval takes effect straight away") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	std::atomic<int> saves = 0;
+	REQUIRE_NOTHROW(scuff::set_autosave_callback(dev.id(), [&](const scuff::bytes&) { saves++; }));
+	REQUIRE_NOTHROW(scuff::set_autosave_interval(dev.id(), std::chrono::hours(1)));
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	const auto ui = test::make_group_ui();
+	// Long enough for the sandbox to have scheduled the next autosave an hour from now, even if it first scheduled one
+	// with the default interval (before it was told the interval.)
+	const auto until = test::clock::now() + std::chrono::milliseconds(1500);
+	CHECK(host.process_until([&] { scuff::ui_update(rig.group.id(), ui); return test::clock::now() > until; }));
+	set_gain(&host, dev.id(), 0.5);
+	const auto before = saves.load();
+	REQUIRE_NOTHROW(scuff::set_autosave_interval(dev.id(), std::chrono::milliseconds(50)));
+	CHECK(host.process_until([&] { scuff::ui_update(rig.group.id(), ui); return saves > before; }, std::chrono::seconds(3)));
+}
+
+// A plugin's read-only parameters are outputs (meters and the like), so a change to one isn't a change to its state, and
+// the plugin isn't asked to save it for one.
+TEST_CASE("a meter doesn't make a CLAP plugin save its state") {
+	static constexpr auto PARAM_SAVES = scuff::idx::param{15};
+	rig rig;
+	test::set_env("SCUFF_TEST_PLUGIN_METER", "1");
+	const auto sbox = rig.add_sandbox();
+	test::set_env("SCUFF_TEST_PLUGIN_METER", nullptr);
+	const auto dev = scuff::managed_device{make_device(sbox)};
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	REQUIRE_NOTHROW(scuff::set_autosave_interval(dev.id(), std::chrono::milliseconds(20)));
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	const auto is_meter = [&dev](const scuff::output_event& e) {
+		const auto pv = std::get_if<scuff::events::param_value>(&e.event);
+		return e.device_id == dev.id() && pv && pv->param == PARAM_SAVES.value;
+	};
+	REQUIRE(host.process_until([&] { return std::ranges::count_if(host.output_events, is_meter) > 10; }));
+	const auto saves = scuff::get_value(dev.id(), PARAM_SAVES);
+	const auto meters = std::ranges::count_if(host.output_events, is_meter);
+	for (int i = 0; i < 50; i++) { host.process(); std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+	REQUIRE(std::ranges::count_if(host.output_events, is_meter) > meters);
+	CHECK(scuff::get_value(dev.id(), PARAM_SAVES) == saves);
+	// A real change is still saved.
+	set_gain(&host, dev.id(), 0.5);
+	CHECK(host.process_until([&] { return scuff::get_value(dev.id(), PARAM_SAVES) > saves; }));
 }
 
 // Duplicating a device asks its sandbox for its state, which the client gives to the copy but doesn't keep as the

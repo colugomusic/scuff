@@ -472,7 +472,7 @@ auto retry_failed_devices(effects& fx, model&& m, const scuff::plugin& plugin, s
 			ui::on_device_late_create(ez::nort, group, result);
 		};
 		fx.add([service = sbox->service, dev, path = *plugfile.path, has_gui = plugin.has_gui, conns, fn] {
-			impl::send_device_create(*service, dev.id, dev.type, path, dev.plugin_ext_id, has_gui, *dev.last_saved_state, fn);
+			impl::send_device_create(*service, dev.id, dev.type, path, dev.plugin_ext_id, has_gui, *dev.last_saved_state, fn, [dev_id = dev.id](request_error reason) { ui::late_create_state_load_failed(ez::nort, dev_id, reason); });
 			impl::send_device_settings(*service, dev);
 			impl::send_connections(*service, conns);
 		});

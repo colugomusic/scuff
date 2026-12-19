@@ -1311,7 +1311,7 @@ auto create_plugin_device_async(model&& m, effects& fx, id::device dev_id, const
 	// waiting for it, go after the device_create.
 	const auto conns = connections_to_make(m, dev.id);
 	fx.add([service = sbox.service, dev, path = *plugfile.path, has_gui = plugin.has_gui, conns, return_fn] {
-		send_device_create(*service, dev.id, dev.type, path, dev.plugin_ext_id, has_gui, *dev.last_saved_state, return_fn);
+		send_device_create(*service, dev.id, dev.type, path, dev.plugin_ext_id, has_gui, *dev.last_saved_state, return_fn, [dev_id = dev.id](request_error reason) { ui::late_create_state_load_failed(ez::nort, dev_id, reason); });
 		send_device_settings(*service, dev);
 		send_connections(*service, conns);
 	});
@@ -2389,7 +2389,7 @@ auto restart(ez::nort_t, id::sandbox sbox_id, const std::filesystem::path& sbox_
 			fx.add([service = new_service, gs = group.service, dev, path = *plugfile.path, has_gui = plugin.has_gui, with_created_device] {
 				// (A device which has never been saved has nothing to load. Most plugins consider an empty state to be an
 				// error.)
-				send_device_create(*service, dev.id, dev.type, path, dev.plugin_ext_id, has_gui, *dev.last_saved_state, with_created_device);
+				send_device_create(*service, dev.id, dev.type, path, dev.plugin_ext_id, has_gui, *dev.last_saved_state, with_created_device, [dev_id = dev.id](request_error reason) { ui::late_create_state_load_failed(ez::nort, dev_id, reason); });
 				// Whatever the host told the old device, the new one is told too.
 				send_device_settings(*service, dev);
 				// And it's where the transport is now, as if it had been there all along. (The sandbox moves the
@@ -2540,12 +2540,8 @@ auto create_sandbox(ez::nort_t, id::group group_id, const std::filesystem::path&
 
 [[nodiscard]] static auto is_marked_for_delete(const group& g) -> bool { return g.flags.value & group_flags::marked_for_delete; } 
 [[nodiscard]] static auto is_marked_for_delete(const sandbox& s) -> bool { return s.flags.value & sandbox_flags::marked_for_delete; } 
-[[nodiscard]] static auto is_marked_for_delete(const model& m, id::group group_id) -> bool { return m.groups.at(group_id).flags.value & group_flags::marked_for_delete; } 
-[[nodiscard]] static auto is_marked_for_delete(const model& m, id::sandbox sbox_id) -> bool { return m.sandboxes.at(sbox_id).flags.value & sandbox_flags::marked_for_delete; } 
 [[nodiscard]] static auto is_ready_to_erase(const group& g) -> bool { return is_marked_for_delete(g) && g.sandboxes.empty(); } 
 [[nodiscard]] static auto is_ready_to_erase(const sandbox& s) -> bool { return is_marked_for_delete(s) && s.devices.empty(); } 
-[[nodiscard]] static auto is_ready_to_erase(const model& m, id::group group_id) -> bool { return is_ready_to_erase(m.groups.at(group_id)); } 
-[[nodiscard]] static auto is_ready_to_erase(const model& m, id::sandbox sbox_id) -> bool { return is_ready_to_erase(m.sandboxes.at(sbox_id)); } 
 [[nodiscard]] static auto mark_for_delete(group&& g) -> group { g.flags.value |= group_flags::marked_for_delete; return g; }
 [[nodiscard]] static auto mark_for_delete(sandbox&& s) -> sandbox { s.flags.value |= sandbox_flags::marked_for_delete; return s; }
 

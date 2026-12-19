@@ -334,12 +334,15 @@ auto take_output_events(ez::safe_t, const sbox::device& dev, const clap::device&
 	auto fns = scuff::events::clap::clap_to_scuff_conversion_fns{find_param};
 	scuff::event_buffer output_scuff_events;
 	for (const auto& event : clap_dev.service.data->output_event_buffer) {
-		// If a parameter changed, mark the device state as dirty
-		if (std::holds_alternative<clap_event_param_value_t>(event)) {
+		const auto param_id = event_param_id(event);
+		const auto param    = param_id ? find_param(*param_id) : idx::param{};
+		// If a parameter changed, mark the device state as dirty. Not a read-only one: those are outputs, like meters,
+		// which change all the time and aren't part of the state.
+		if (std::holds_alternative<clap_event_param_value_t>(event) && !(param && (dev.param_info[param.value].flags & scuff::param_is_readonly))) {
 			dev.service->dirty_marker++;
 		}
 		// An event about a parameter we don't know couldn't be given an index, so it isn't passed on.
-		if (const auto param_id = event_param_id(event); param_id && !find_param(*param_id)) {
+		if (param_id && !param) {
 			continue;
 		}
 		if (output_scuff_events.size() >= output_scuff_events.max_size()) {
@@ -956,8 +959,11 @@ auto init_params(ez::main_t, clap::device&& dev) -> clap::device {
 		const auto count = iface.params->count(iface.plugin);
 		dev.params = {};
 		for (const auto i : std::ranges::views::iota(0u, count)) {
-			clap_param_info_t info;
+			clap_param_info_t info{};
 			if (iface.params->get_info(iface.plugin, i, &info)) {
+				// The names are the plugin's, which might not have terminated them.
+				info.name[CLAP_NAME_SIZE - 1]   = '\0';
+				info.module[CLAP_PATH_SIZE - 1] = '\0';
 				clap::param p;
 				p.info = info;
 				dev.params = dev.params.push_back(p);
@@ -1334,7 +1340,7 @@ auto make_host_for_instance(ez::main_t, device_host_data* host_data) -> void {
 	};
 	// PARAMS ___________________________________________________________________
 	host_data->iface.params.clear = [](const clap_host* host, clap_id param_id, clap_param_clear_flags flags) -> void {
-		// I don't do anything with this yet
+		// FIXME: Implement this!
 	};
 	host_data->iface.params.request_flush = [](const clap_host* host) -> void {
 		return guard_callback("params.request_flush", []{}, [&]{

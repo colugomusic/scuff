@@ -632,7 +632,10 @@ static
 // `return_fn` is called once, when the state has been loaded, or with the reason the device wasn't created. If the
 // device was created but the state couldn't be loaded, the result is a failure with the device's ID in it
 // (request_error::state_load_failed, or the reason the sandbox didn't answer), although the device exists.
-auto send_device_create(sandbox_service& service, id::device dev_id, plugin_type type, const std::filesystem::path& path, ext::id::plugin ext_id, bool has_gui, const scuff::bytes& state, return_create_device_result return_fn) -> void {
+// If the creation's answer comes too late (return_fn has been given request_error::timed_out, and the creation goes to
+// on_device_late_create instead), and the state then can't be loaded, `on_late_load_failure` is called with the reason,
+// on the poll thread. Whether the device was created in the end is for it to find out (see has_remote.)
+auto send_device_create(sandbox_service& service, id::device dev_id, plugin_type type, const std::filesystem::path& path, ext::id::plugin ext_id, bool has_gui, const scuff::bytes& state, return_create_device_result return_fn, std::function<void(request_error)> on_late_load_failure) -> void {
 	if (state.empty()) {
 		send_device_create(service, dev_id, type, path, ext_id, has_gui, return_fn);
 		return;
@@ -642,7 +645,8 @@ auto send_device_create(sandbox_service& service, id::device dev_id, plugin_type
 	struct progress {
 		std::mutex mutex;
 		std::optional<create_device_result> created;
-		bool done = false;
+		bool done              = false;
+		bool creation_too_late = false;
 	};
 	const auto p          = std::make_shared<progress>();
 	const auto on_created = [p, return_fn](create_device_result result) {
@@ -650,23 +654,34 @@ auto send_device_create(sandbox_service& service, id::device dev_id, plugin_type
 			const auto lock = std::lock_guard{p->mutex};
 			if (p->done) { return; }
 			if (result)  { p->created = result; return; }
-			p->done = true;
+			p->done              = true;
+			p->creation_too_late = result.error().error == request_error::timed_out;
 		}
 		if (return_fn) { return_fn(result); }
 	};
-	const auto on_loaded = [p, dev_id, return_fn](load_device_result loaded) {
+	// The plugin said no. (If the sandbox didn't answer, that's what the error says instead.)
+	const auto load_error = [](request_error error) {
+		return error == request_error::failed ? request_error::state_load_failed : error;
+	};
+	const auto on_loaded = [p, dev_id, return_fn, load_error, on_late_load_failure](load_device_result loaded) {
 		auto result = create_device_result{dev_id};
 		{
-			const auto lock = std::lock_guard{p->mutex};
-			if (p->done) { return; }
+			auto lock = std::unique_lock{p->mutex};
+			if (p->done) {
+				const auto report = p->creation_too_late && !loaded && on_late_load_failure;
+				lock.unlock();
+				if (report) {
+					on_late_load_failure(load_error(loaded.error()));
+				}
+				return;
+			}
 			p->done = true;
 			if (loaded && p->created) {
 				result = *p->created;
 			}
 		}
 		if (!loaded) {
-			// The plugin said no. (If the sandbox didn't answer, that's what the error says instead.)
-			result = create_failure(dev_id, loaded.error() == request_error::failed ? request_error::state_load_failed : loaded.error());
+			result = create_failure(dev_id, load_error(loaded.error()));
 		}
 		if (return_fn) { return_fn(result); }
 	};

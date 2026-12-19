@@ -25,9 +25,10 @@ struct device_state {
 	// Throws if the sandbox doesn't answer in time, or if there is no state (see request_error.)
 	auto get_bytes() const -> const scuff::bytes& {
 		// The request itself is given up on (and the state gets request_error::timed_out) once its deadline has passed. That
-		// depends on how big the state is, which isn't known here, so this allows for the biggest state there can be. It only
+		// depends on how big the state is, which isn't known here, so this allows for the longest deadline there can be (the
+		// library allows for twice the size of the last state, which can be the biggest state there can be.) It only
 		// matters if the library itself is stuck.
-		static constexpr auto MAX_WAIT = std::chrono::milliseconds{STATE_REQUEST_TIMEOUT_MS + MAX_STATE_SIZE / 1024} + std::chrono::seconds{10};
+		static constexpr auto MAX_WAIT = std::chrono::milliseconds{STATE_REQUEST_TIMEOUT_MS + 2 * (MAX_STATE_SIZE / 1024)} + std::chrono::seconds{10};
 		if (!body_) {
 			throw std::runtime_error("Device state is invalid.");
 		}

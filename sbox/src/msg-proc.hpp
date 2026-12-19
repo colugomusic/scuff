@@ -302,9 +302,10 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::set_autos
 		});
 		return m;
 	});
-	// If its autosaves were failing, and being tried less often because of it (see autosave_failed), the new interval
-	// starts over.
-	if (const auto dev = app->model.read(ez::main).devices.find(dev_id); dev && dev->service->autosave_backoff > std::chrono::steady_clock::duration::zero()) {
+	// The next autosave was scheduled with the old interval, which might be much longer than the new one. If its
+	// autosaves were failing, and being tried less often because of it (see autosave_failed), the new interval starts
+	// over too.
+	if (const auto dev = app->model.read(ez::main).devices.find(dev_id)) {
 		dev->service->autosave_backoff = {};
 		dev->service->next_save        = std::min(dev->service->next_save, std::chrono::steady_clock::now() + dev->autosave_interval);
 	}

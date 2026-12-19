@@ -24,12 +24,15 @@ target_sources(scuff-sbox PRIVATE
 	src/main.cpp
 	src/main.hpp
 	src/msg-proc.hpp
+	src/note-routing.hpp
 	src/op.hpp
 	src/options.hpp
 	src/os.hpp
+	src/transport.hpp
 	src/vst3.hpp
 	src/vst3-data.hpp
 	src/vst3-module.hpp
+	src/window-size.hpp
 	$<$<BOOL:${APPLE}>:src/os-mac.mm>
 	$<$<BOOL:${LINUX}>:src/os-lin.cpp>
 	$<$<NOT:$<BOOL:${WIN32}>>:src/os-posix.hpp>

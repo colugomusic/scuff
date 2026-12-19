@@ -334,7 +334,8 @@ auto connect(id::device dev_out, size_t port_out, id::device dev_in, size_t port
 //  - If the sandbox doesn't answer within CREATE_REQUEST_TIMEOUT_MS, the result is request_error::timed_out. The
 //    device still exists (with the ID in the error) and the sandbox may still create it later. Erase it if you
 //    don't want it. If you keep it, the sandbox's answer when it does come (the device was created, or it failed to
-//    be) is reported through group_ui::on_device_late_create.
+//    be) is reported through group_ui::on_device_late_create. If it was created with a state (see above) which then
+//    couldn't be loaded, that's reported through the group's on_error.
 [[nodiscard]]
 auto create_device(id::sandbox sbox, id::plugin plugin_id) -> create_device_result;
 [[nodiscard]]
@@ -658,7 +659,9 @@ auto set_autosave_callback(id::device dev, return_bytes bytes) -> void;
 
 // Set the autosave interval for the device.
 // Devices will be automatically saved at regular intervals but only if their
-// parameters have changed since the previous save.
+// parameters have changed since the previous save. (A change to a read-only parameter, like a meter, doesn't count.)
+// A new interval takes effect straight away: if it's shorter than the time left until the next autosave, that one
+// is brought forward.
 // The default autosave interval in milliseconds is scuff::DEFAULT_AUTOSAVE_MS. Zero means as often as possible (the
 // sandbox checks every SBOX_FRAME_INTERVAL_MS.) A negative interval is an error. The interval is kept if the sandbox is
 // restarted.

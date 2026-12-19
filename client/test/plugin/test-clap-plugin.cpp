@@ -60,6 +60,8 @@
 // starts a child process (POSIX only) which inherits the process's stdout and stderr, and keeps them open for a while
 // after the process which loaded the plugin has gone. (Like a plugin which starts a helper process.)
 // If SCUFF_TEST_PLUGIN_REJECT_STATE is set, every state load fails.
+// Every plugin has a read-only 'saves' parameter, the number of times its state has been saved. If
+// SCUFF_TEST_PLUGIN_METER is set, the plugin outputs its value at every process, the way a plugin outputs a meter.
 // If SCUFF_TEST_PLUGIN_HUGE_STATE is set, every state save tries to write a state of 1 GiB in one go (and fails, since
 // the host refuses anything that big before it reads any of it.)
 // If SCUFF_TEST_PLUGIN_TALK_DURING_INIT is set, the plugin logs "init" (info) and asks for a main thread callback during
@@ -99,8 +101,8 @@ constexpr uint32_t STATE_MAGIC = 0x50544353; // 'SCTP'
 enum param_id : clap_id {
 	param_gain = 0, param_stall_ms = 1, param_violations = 2, param_track = 3, param_ports = 4, param_channels = 5, param_extra_params = 6,
 	param_instances = 7, param_note_dialects = 8, param_voices = 9, param_last_dialect = 10, param_latency = 11,
-	param_tempo = 12, param_beats = 13, param_playing = 14,
-	param_count = 15,
+	param_tempo = 12, param_beats = 13, param_playing = 14, param_saves = 15,
+	param_count = 16,
 };
 constexpr clap_id EXTRA_PARAM_ID = 100;
 constexpr uint32_t MAX_EXTRA_PARAMS = 64;
@@ -139,6 +141,8 @@ struct test_plugin {
 	const clap_host_timer_support_t* host_timer_support = nullptr;
 	const clap_host_latency_t* host_latency       = nullptr;
 	std::atomic_uint32_t latency         = 0;
+	std::atomic_uint32_t saves           = 0;
+	bool meter                           = false;
 	std::atomic_int pending_latency      = -1; // A latency which is waiting for the plugin to be activated (or -1.)
 	bool timer_reported = false;
 	std::atomic_uint32_t ports        = 1;
@@ -465,6 +469,7 @@ auto params_get_info(const clap_plugin_t* p, uint32_t index, clap_param_info_t* 
 	if (index == param_tempo)         { std::strcpy(info->name, "tempo");   info->flags = CLAP_PARAM_IS_READONLY; info->min_value = -1.0; info->max_value = 1000.0; info->default_value = -1.0; }
 	if (index == param_beats)         { std::strcpy(info->name, "beats");   info->flags = CLAP_PARAM_IS_READONLY; info->min_value = -1.0; info->max_value = 1e9;    info->default_value = -1.0; }
 	if (index == param_playing)       { std::strcpy(info->name, "playing"); info->flags = CLAP_PARAM_IS_READONLY; info->min_value = -1.0; info->max_value = 1.0;    info->default_value = -1.0; }
+	if (index == param_saves)         { std::strcpy(info->name, "saves");   info->flags = CLAP_PARAM_IS_READONLY; info->min_value = 0.0;  info->max_value = 1e9;    info->default_value = 0.0; }
 	if (index == param_last_dialect)  { std::strcpy(info->name, "last_dialect");  info->flags = CLAP_PARAM_IS_READONLY; info->min_value = 0.0; info->max_value = ALL_NOTE_DIALECTS; info->default_value = 0.0; }
 	return true;
 }
@@ -484,6 +489,7 @@ auto params_get_value(const clap_plugin_t* p, clap_id id, double* out) -> bool {
 	if (id == param_tempo)         { *out = self(p)->seen_tempo;    return true; }
 	if (id == param_beats)         { *out = self(p)->seen_beats;    return true; }
 	if (id == param_playing)       { *out = self(p)->seen_playing;  return true; }
+	if (id == param_saves)         { *out = self(p)->saves.load();  return true; }
 	if (id >= EXTRA_PARAM_ID && id < EXTRA_PARAM_ID + self(p)->extra_params) { *out = self(p)->extra_values[id - EXTRA_PARAM_ID]; return true; }
 	return false;
 }
@@ -507,6 +513,7 @@ const clap_plugin_params_t EXT_PARAMS = {params_count, params_get_info, params_g
 // State
 auto state_save(const clap_plugin_t* p, const clap_ostream_t* stream) -> bool {
 	const auto t = self(p);
+	t->saves++;
 	if (std::getenv("SCUFF_TEST_PLUGIN_HUGE_STATE")) {
 		// Claims far more bytes than there are. The host has to refuse it by its size alone.
 		static const std::byte byte{};
@@ -632,6 +639,7 @@ auto init(const clap_plugin_t* p) -> bool {
 	// A host which has the extension has to support at least one dialect.
 	if (t->host_note_ports && t->host_note_ports->supported_dialects(t->host) == 0) { violation(t); }
 	fetch_track_info(t);
+	t->meter = std::getenv("SCUFF_TEST_PLUGIN_METER") != nullptr;
 	if (std::getenv("SCUFF_TEST_PLUGIN_TIMER")) {
 		t->host_timer_support = static_cast<const clap_host_timer_support_t*>(t->host->get_extension(t->host, CLAP_EXT_TIMER_SUPPORT));
 		clap_id timer_id = CLAP_INVALID_ID;
@@ -702,6 +710,17 @@ auto process(const clap_plugin_t* p, const clap_process_t* proc) -> clap_process
 		t->seen_playing = (tr->flags & CLAP_TRANSPORT_IS_PLAYING) ? 1.0 : 0.0;
 	}
 	handle_events(t, proc->in_events, proc->out_events, true);
+	if (t->meter && proc->out_events) {
+		clap_event_param_value_t meter{};
+		meter.header     = {sizeof(meter), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0};
+		meter.param_id   = param_saves;
+		meter.note_id    = -1;
+		meter.port_index = -1;
+		meter.channel    = -1;
+		meter.key        = -1;
+		meter.value      = double(t->saves.load());
+		proc->out_events->try_push(proc->out_events, &meter.header);
+	}
 	if (t->can_stall && t->stall_ms > 0.0) {
 		std::this_thread::sleep_for(std::chrono::microseconds(int64_t(t->stall_ms * 1000.0)));
 	}

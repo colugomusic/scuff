@@ -161,6 +161,24 @@ auto on_device_late_create(ez::nort_t, const scuff::sandbox& sbox, create_device
 }
 
 static
+// For send_device_create's on_late_load_failure: a device's creation, with a state, was answered too late, so it went to
+// on_device_late_create, and then its state couldn't be loaded. It's only reported if the device was created (otherwise
+// the failure to create it is what was reported) and its sandbox is still running (otherwise that's what's reported.)
+auto late_create_state_load_failed(ez::nort_t, id::device dev_id, request_error reason) -> void {
+	if (reason == request_error::sandbox_not_running) {
+		return;
+	}
+	const auto m   = DATA_->model.read(ez::nort);
+	const auto dev = m.devices.find(dev_id);
+	if (!dev || !impl::has_remote(*dev)) {
+		return;
+	}
+	if (const auto sbox = m.sandboxes.find(dev->sbox)) {
+		error(ez::nort, *sbox, std::format("Device {} was created, but its state couldn't be loaded, so it has the plugin's default state: {}", dev_id.value, to_string(reason)));
+	}
+}
+
+static
 auto on_device_params_changed(ez::nort_t, const sandbox& sbox, id::device dev_id) -> void {
 	enqueue(ez::nort, sbox, [dev_id](const group_ui& ui) {
 		invoke_if_not_null(ui, &group_ui::on_device_params_changed, dev_id);
