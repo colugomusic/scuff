@@ -410,6 +410,13 @@ auto create_device(std::string_view id, bool remove_when_done, const audio_confi
 
 // Client side. The sandbox is not trusted, so nothing it says about the segment is believed without looking: the
 // segment has to be big enough for the config which the client expects, and the client only ever uses its own config.
+// Known limitation (Linux): the size is only checked here, when the segment is mapped. On Linux a POSIX shared memory
+// object is a file in /dev/shm which anyone who can write to it can resize, so a sandbox could ftruncate this segment
+// (or the group and sandbox segments, which it opens read-write) to something smaller afterwards. The client's next
+// access past the new end would then raise SIGBUS and crash the client. A plugin which is merely buggy won't do that,
+// only one which sets out to, and protecting the client from deliberately malicious plugins is out of scope. (It could
+// be prevented with memfd_create and F_SEAL_SHRINK, which Boost.Interprocess doesn't support.) Windows and macOS are
+// not affected: a section can't be resized there, and a POSIX shared memory object can only be sized once.
 [[nodiscard]] static
 auto open_device(std::string_view id, bool remove_when_done, const audio_config& expected_config) -> device {
 	if (!scuff::is_valid(expected_config)) {
