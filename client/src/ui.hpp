@@ -174,7 +174,12 @@ auto late_create_state_load_failed(ez::nort_t, id::device dev_id, request_error 
 		return;
 	}
 	if (const auto sbox = m.sandboxes.find(dev->sbox)) {
-		error(ez::nort, *sbox, std::format("Device {} was created, but its state couldn't be loaded, so it has the plugin's default state: {}", dev_id.value, to_string(reason)));
+		// Only a plugin which refused the state is known to have its default one. A sandbox which didn't answer in time
+		// might still load it.
+		const auto text = reason == request_error::state_load_failed
+			? std::format("Device {} was created, but its plugin couldn't load its state, so it has the plugin's default state.", dev_id.value)
+			: std::format("Device {} was created, but its state might not have been loaded: {}", dev_id.value, to_string(reason));
+		error(ez::nort, *sbox, text);
 	}
 }
 

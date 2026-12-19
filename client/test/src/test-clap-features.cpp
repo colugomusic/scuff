@@ -235,6 +235,23 @@ TEST_CASE("in offline render mode the host waits for a slow plugin instead of dr
 	CHECK(settles_at(&host, dev.id(), 0.5f));
 }
 
+// The sandbox refuses it too, without calling anything in it, even though it's in a plugin file which is fine.
+TEST_CASE("a plugin made for an incompatible version of CLAP can't be created") {
+	test::ensure_scanned();
+	const auto old = scuff::find(scuff::ext::id::plugin{"scuff.test.old"});
+	REQUIRE(old);
+	rig rig;
+	const auto sbox   = rig.add_sandbox();
+	const auto result = scuff::create_device(sbox, old);
+	REQUIRE_FALSE(result.has_value());
+	CHECK(result.error().error == scuff::request_error::failed);
+	const auto dev = scuff::managed_device{result.error().id};
+	CHECK(scuff::get_error(dev.id()).find("CLAP 0.9.0") != std::string::npos);
+	// The others in the same file still can be.
+	const auto ok = scuff::managed_device{make_device(sbox)};
+	CHECK(scuff::get_error(ok.id()).empty());
+}
+
 TEST_CASE("the scanner reports what the plugin says about itself") {
 	test::ensure_scanned();
 	const auto plugin = scuff::find(scuff::ext::id::plugin{test::GAIN_PLUGIN});
@@ -257,6 +274,11 @@ TEST_CASE("the scanner reports what the plugin says about itself") {
 		CHECK(found);
 		CHECK(std::ranges::count(broken, found) == 0);
 	}
+	// Except the one which was made for a version of CLAP which isn't compatible.
+	const auto old = scuff::find(scuff::ext::id::plugin{"scuff.test.old"});
+	REQUIRE(old);
+	CHECK(std::ranges::count(broken, old) == 1);
+	CHECK(scuff::get_error(old).find("CLAP 0.9.0") != std::string::npos);
 	// A device knows which plugin it came from.
 	rig rig;
 	const auto sbox = rig.add_sandbox();

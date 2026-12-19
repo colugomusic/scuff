@@ -1529,6 +1529,11 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::fil
 	if (!entry) {
 		throw std::runtime_error("Couldn't resolve clap_entry");
 	}
+	// A plugin made for a version of CLAP which isn't compatible doesn't agree with us about what the structs look like,
+	// so nothing in it can be called (not even init.)
+	if (!clap_version_is_compatible(entry->clap_version)) {
+		throw std::runtime_error(std::format("The plugin file was made for CLAP {}.{}.{}, which isn't compatible.", entry->clap_version.major, entry->clap_version.minor, entry->clap_version.revision));
+	}
 	// The entry is initialized once, however many devices use it. (Before CLAP 1.2 calling init more than once wasn't allowed.)
 	// The plugin's entry is given the path as UTF-8, on every platform.
 	if (!acquire_entry(ez::main, app, entry, scuff::util::path_to_utf8(plugfile_path))) {
@@ -1549,6 +1554,13 @@ auto create_device(ez::main_t, sbox::app* app, id::device dev_id, const std::fil
 			throw std::runtime_error("clap_plugin_factory.get_plugin_descriptor failed");
 		}
 		plugin_id = desc->id;
+	}
+	// The same goes for each plugin in the file. (A plugin which isn't there is left to create_plugin to fail.)
+	for (uint32_t i = 0, count = factory->get_plugin_count(factory); i < count; i++) {
+		const auto desc = factory->get_plugin_descriptor(factory, i);
+		if (desc && desc->id && plugin_id == desc->id && !clap_version_is_compatible(desc->clap_version)) {
+			throw std::runtime_error(std::format("The plugin was made for CLAP {}.{}.{}, which isn't compatible.", desc->clap_version.major, desc->clap_version.minor, desc->clap_version.revision));
+		}
 	}
 	// The generic part of the device is made first: the plugin can log and register timers while it's being created,
 	// and they go there.

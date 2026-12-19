@@ -5,6 +5,8 @@
 //                    This is how we test what happens when a plugin takes far too long.
 // scuff.test.sleepy: like scuff.test.gain, but asks to sleep (CLAP_PROCESS_SLEEP) after every process() call.
 //                    The host has to wake it up whenever there is input for it.
+// scuff.test.old   : like scuff.test.gain, but its descriptor says it was made for CLAP 0.9, which isn't compatible
+//                    with CLAP 1. A host mustn't create it.
 //
 // Every plugin has a read-only 'violations' parameter which counts the times the host broke CLAP's rules about
 // what is called when, and on which thread (e.g. start_processing on the main thread, process() while not
@@ -118,6 +120,7 @@ const char* const FEATURES[] = {CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, CLAP_PLUGIN_FE
 const clap_plugin_descriptor_t DESC_GAIN  = {CLAP_VERSION_INIT, "scuff.test.gain",  "Scuff Test Gain",  "scuff", "", "", "", "1.0.0", "Test plugin", FEATURES};
 const clap_plugin_descriptor_t DESC_STALL = {CLAP_VERSION_INIT, "scuff.test.stall", "Scuff Test Stall", "scuff", "", "", "", "1.0.0", "Test plugin", FEATURES};
 const clap_plugin_descriptor_t DESC_SLEEPY = {CLAP_VERSION_INIT, "scuff.test.sleepy", "Scuff Test Sleepy", "scuff", "", "", "", "1.0.0", "Test plugin", FEATURES};
+const clap_plugin_descriptor_t DESC_OLD    = {clap_version_t{0, 9, 0}, "scuff.test.old", "Scuff Test Old", "scuff", "", "", "", "1.0.0", "Test plugin", FEATURES};
 // An instrument: it has audio outputs but no audio inputs. Every output channel is the gain.
 const char* const SYNTH_FEATURES[] = {CLAP_PLUGIN_FEATURE_INSTRUMENT, CLAP_PLUGIN_FEATURE_STEREO, nullptr};
 const clap_plugin_descriptor_t DESC_SYNTH = {CLAP_VERSION_INIT, "scuff.test.synth", "Scuff Test Synth", "scuff", "", "", "", "1.0.0", "Test plugin", SYNTH_FEATURES};
@@ -794,7 +797,7 @@ auto on_main_thread_callback(const clap_plugin_t* p) -> void {
 }
 
 // Factory
-const clap_plugin_descriptor_t* const DESCRIPTORS[] = {&DESC_GAIN, &DESC_STALL, &DESC_SLEEPY, &DESC_SYNTH};
+const clap_plugin_descriptor_t* const DESCRIPTORS[] = {&DESC_GAIN, &DESC_STALL, &DESC_SLEEPY, &DESC_SYNTH, &DESC_OLD};
 auto factory_count(const clap_plugin_factory_t*) -> uint32_t { return uint32_t(std::size(DESCRIPTORS)); }
 auto factory_desc(const clap_plugin_factory_t*, uint32_t i) -> const clap_plugin_descriptor_t* { return i < std::size(DESCRIPTORS) ? DESCRIPTORS[i] : nullptr; }
 auto factory_create(const clap_plugin_factory_t*, const clap_host_t* host, const char* id) -> const clap_plugin_t* {

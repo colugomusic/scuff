@@ -8,6 +8,7 @@
 #include <boost/program_options.hpp>
 #include <clap/factory/plugin-factory.h>
 #include <clap/string-sizes.h>
+#include <clap/version.h>
 #include <iostream>
 #include <fstream>
 #include <format>
@@ -361,6 +362,11 @@ auto scan_clap_plugin(const plugfile& pf, const clap_plugin_factory_t& factory, 
 		report_broken_plugin(pf, to_plugin_desc(*desc), "The plugin's descriptor has no ID.");
 		return;
 	}
+	// A plugin made for a version of CLAP which isn't compatible doesn't agree with us about what the structs look like.
+	if (!clap_version_is_compatible(desc->clap_version)) {
+		report_broken_plugin(pf, to_plugin_desc(*desc), std::format("The plugin was made for CLAP {}.{}.{}, which isn't compatible.", desc->clap_version.major, desc->clap_version.minor, desc->clap_version.revision));
+		return;
+	}
 	const auto device = stream_redirector::invoke(factory, &clap_plugin_factory_t::create_plugin, &factory, &host, desc->id);
 	if (!device) {
 		report_broken_plugin(pf, to_plugin_desc(*desc), "clap_plugin_factory.create_plugin failed");
@@ -399,6 +405,11 @@ auto scan_clap_plugfile_full(const plugfile& pf) -> void {
 	const auto entry = stream_redirector::call([&pf] { return scuff::os::dso::find_fn<clap_plugin_entry_t>({pf.path}, {scuff::CLAP_SYMBOL_ENTRY}); });
 	if (!entry) {
 		report_broken_plugfile(pf, "Couldn't resolve clap_entry");
+		return;
+	}
+	// The entry is plain data, which is in the library as soon as it's loaded, so it can be looked at before init.
+	if (!clap_version_is_compatible(entry->clap_version)) {
+		report_broken_plugfile(pf, std::format("The plugin file was made for CLAP {}.{}.{}, which isn't compatible.", entry->clap_version.major, entry->clap_version.minor, entry->clap_version.revision));
 		return;
 	}
 	// UTF-8, like the path which the sandbox gives it.
