@@ -231,6 +231,32 @@ TEST_CASE("the state of a duplicate survives a restart of its sandbox before it 
 	CHECK(test::wait_until([&] { return scuff::get_value(dup_dev.id(), {0}) == 0.375; }));
 }
 
+// A duplicate is made once its source's state has arrived. If its sandbox is restarted before then, the restart
+// mustn't make it as well (it used to, and the second creation failed, and the duplicate lost the source's state.)
+TEST_CASE("a duplicate whose sandbox is restarted while it waits for its source's state is made once, with that state") {
+	rig rig;
+	const auto sbox_a = rig.add_sandbox();
+	const auto sbox_b = rig.add_sandbox();
+	const auto src    = scuff::managed_device{make_device(sbox_a)};
+	scuff::push_event(src.id(), test::make_param_event(src.id(), 0, 0.375).event);
+	REQUIRE(test::wait_until([&] { return scuff::get_value(src.id(), {0}) == 0.375; }));
+	std::optional<scuff::create_device_result> result;
+	const auto dup = scuff::duplicate_async(src.id(), sbox_b, [&](scuff::create_device_result r) { result = r; });
+	const auto dup_dev = scuff::managed_device{dup};
+	// (Usually before the source's state has come back.)
+	REQUIRE_NOTHROW(scuff::restart(sbox_b, test::sbox_exe_path()));
+	auto ui = test::make_group_ui();
+	REQUIRE(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return result.has_value(); }, std::chrono::seconds(20)));
+	INFO("request error ", int(result->has_value() ? -1 : int(result->error().error)));
+	REQUIRE(result->has_value());
+	CHECK(scuff::get_error(dup) == "");
+	CHECK(test::wait_until([&] { return scuff::get_value(dup, {0}) == 0.375; }));
+	// Nothing else comes in about it later.
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));
+	scuff::ui_update(rig.group.id(), ui);
+	CHECK(scuff::get_error(dup) == "");
+}
+
 TEST_CASE("a duplicate of a device whose sandbox is down gets the state the device last saved") {
 	rig rig;
 	const auto sbox_a = rig.add_sandbox();

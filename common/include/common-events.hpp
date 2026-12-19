@@ -63,6 +63,12 @@ enum class note_expression_id {
 	pressure   = 6,
 };
 
+// An ID which came from outside (the client, or a plugin) can be any value.
+[[nodiscard]] inline
+auto is_valid(note_expression_id id) -> bool {
+	return int32_t(id) >= int32_t(note_expression_id::volume) && int32_t(id) <= int32_t(note_expression_id::pressure);
+}
+
 struct note_expression {
 	events::header header;
 	note_expression_id id;

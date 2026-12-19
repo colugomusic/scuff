@@ -334,6 +334,9 @@ struct device_service_audio {
 	ended_notes ended;
 	// The next note ID for the host to give a note (see make_host_note_id.)
 	int32_t next_note_id = FIRST_HOST_NOTE_ID;
+	// Whether next_note_id has gone back to FIRST_HOST_NOTE_ID. Until it has, every ID it gives is one it hasn't given
+	// before, so it doesn't have to look for the ID among the notes it knows of (see make_host_note_id.)
+	bool note_ids_wrapped = false;
 	// The last transport event the client sent, and the sandbox's audio cycle counter (app::audio_cycle) in the cycle it
 	// came in. The transport moves on by every cycle the sandbox has processed since then, whether or not this device
 	// was active for them (see make_process_context.)

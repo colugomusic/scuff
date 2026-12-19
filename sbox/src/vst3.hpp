@@ -571,7 +571,8 @@ static
 auto keep_state_of_audio(ez::main_t, const device_service_audio& from, device_service_audio* to) -> void {
 	to->transport       = from.transport;
 	to->transport_cycle = from.transport_cycle;
-	to->next_note_id    = from.next_note_id;
+	to->next_note_id     = from.next_note_id;
+	to->note_ids_wrapped = from.note_ids_wrapped;
 }
 
 [[nodiscard]] static
@@ -693,9 +694,20 @@ auto is_note_id_in_use(const device_service_audio& audio, int32_t note_id) -> bo
 auto make_host_note_id(device_service_audio* audio) -> int32_t {
 	const auto advance = [audio] {
 		const auto id = audio->next_note_id;
-		audio->next_note_id = id == std::numeric_limits<int32_t>::max() ? FIRST_HOST_NOTE_ID : id + 1;
+		if (id == std::numeric_limits<int32_t>::max()) {
+			audio->next_note_id     = FIRST_HOST_NOTE_ID;
+			audio->note_ids_wrapped = true;
+		}
+		else {
+			audio->next_note_id = id + 1;
+		}
 		return id;
 	};
+	// An ID which has never been given out can't be in use. (Looking for it would mean going through every note the host
+	// knows of, about two thousand once enough notes have ended, for every note.)
+	if (!audio->note_ids_wrapped) {
+		return advance();
+	}
 	// (There are fewer active notes than IDs to try, so one of these is free.)
 	for (size_t i = 0; i <= audio->active_notes.size() + audio->ended.size(); i++) {
 		if (const auto id = advance(); !is_note_id_in_use(*audio, id)) {
@@ -1087,7 +1099,9 @@ auto from_vst3_expression(sv::NoteExpressionTypeID type, double value) -> std::o
 [[nodiscard]] static
 // The note which the host gave this ID to (see active_note), if it did. It may have ended (see ended_notes.)
 auto find_note(const device_service_audio& audio, int32_t note_id) -> const active_note* {
-	if (note_id == -1) {
+	// The host's IDs are never below FIRST_HOST_NOTE_ID, so the IDs a plugin gives its own notes (usually small ones)
+	// don't have to be looked for.
+	if (note_id < FIRST_HOST_NOTE_ID) {
 		return nullptr;
 	}
 	const auto is_it = [note_id](const active_note& note) { return note.note_id == note_id; };

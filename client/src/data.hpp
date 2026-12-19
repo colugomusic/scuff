@@ -257,6 +257,9 @@ struct client_device_flags {
 		// A device_create has been sent to the current sandbox process, and it hasn't answered yet. If the device is
 		// erased before then, the sandbox still has to be told to erase it (it will have been created by then.)
 		create_sent = 1 << 3,
+		// A duplicate which is waiting for its source's state (see duplicate_async.) It's created, with that state, when
+		// the state arrives, so it mustn't be created any other way before then (by a restart of its sandbox, say.)
+		awaiting_source_state = 1 << 4,
 	};
 	int value = 0;
 };
@@ -346,7 +349,7 @@ struct group {
 	id::group id;
 	group_flags flags;
 	int ref_count = 0;
-	double sample_rate = 0.0f;
+	double sample_rate = 0.0;
 	scuff::audio_config config;
 	void* parent_window_handle = nullptr;
 	scuff::render_mode render_mode = scuff::render_mode::realtime;

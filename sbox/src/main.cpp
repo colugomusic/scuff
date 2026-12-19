@@ -565,6 +565,23 @@ TEST_CASE("note routing: MIDI 2.0 to a port which doesn't support it") {
 	CHECK(route({note_dialects::midi2}, native));
 }
 
+TEST_CASE("is_valid_utf8") {
+	using scuff::util::is_valid_utf8;
+	CHECK(is_valid_utf8(""));
+	CHECK(is_valid_utf8("plain"));
+	CHECK(is_valid_utf8("caf\xC3\xA9"));               // é
+	CHECK(is_valid_utf8("\xE2\x82\xAC"));              // €
+	CHECK(is_valid_utf8("\xF0\x9F\x8E\xB5"));          // A four-byte character.
+	CHECK(!is_valid_utf8("b\xFF.clap"));                // A byte which is never UTF-8.
+	CHECK(!is_valid_utf8("caf\xE9"));                  // Latin-1.
+	CHECK(!is_valid_utf8("\xC3"));                     // Cut short.
+	CHECK(!is_valid_utf8("\x80"));                     // A continuation byte on its own.
+	CHECK(!is_valid_utf8("\xC0\xAF"));                 // Overlong.
+	CHECK(!is_valid_utf8("\xE0\x80\xAF"));             // Overlong.
+	CHECK(!is_valid_utf8("\xED\xA0\x80"));             // A surrogate.
+	CHECK(!is_valid_utf8("\xF4\x90\x80\x80"));         // Past U+10FFFF.
+}
+
 TEST_CASE("vst3 parameters: a stepped parameter's normalized value is the step VST3 makes of it") {
 	scuff::param_info stepped{};
 	stepped.step_count = 3;

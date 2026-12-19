@@ -517,27 +517,41 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 		plugin.id       = candidate_id;
 		duplicate       = false;
 		displaced_duplicate = false;
+		// Every copy is looked at before anything is decided, so that the order they're in doesn't matter.
+		std::optional<scuff::plugin> same_file; // This plugin's entry for this file, from an earlier scan.
+		std::optional<scuff::plugin> displaced; // A working copy in another file which this one is better than.
 		for (const auto& existing : m.plugins) {
 			if (existing.ext_id != plugin.ext_id || existing.type != plugin.type) {
 				continue;
 			}
-			if (existing.plugfile != plugin.plugfile) {
-				if (!existing.error->empty()) {
-					// The same plugin in a different file, which is broken. A working one wins, whatever the
-					// versions. (They are both kept, and find() prefers the working one.)
-					continue;
-				}
-				// The same plugin in a different file. Only one of them is used (see better_than.)
-				if (!better_than(*scanner, m, plugin, path, existing)) {
-					duplicate    = true;
-					duplicate_of = existing.id;
-					return m;
-				}
+			if (existing.plugfile == plugin.plugfile) {
+				same_file = existing;
+				continue;
 			}
-			// Update the plugin that's already there instead of making a second one, so its ID stays the same.
-			plugin.id = existing.id;
-			displaced_duplicate = existing.plugfile != plugin.plugfile && scanner->seen_plugins.contains(existing.id);
-			break;
+			if (!existing.error->empty()) {
+				// The same plugin in a different file, which is broken. A working one wins, whatever the
+				// versions. (They are both kept, and find() prefers the working one.)
+				continue;
+			}
+			// The same plugin in a different file. Only one of them is used (see better_than.)
+			if (!better_than(*scanner, m, plugin, path, existing)) {
+				duplicate    = true;
+				duplicate_of = existing.id;
+				return m;
+			}
+			if (!displaced) {
+				displaced = existing;
+			}
+		}
+		// The entry which is updated instead of making another one, so its ID stays the same. A working copy which
+		// this one displaces comes first: it's the one devices and the host know the plugin by. (An entry this file
+		// has from when it was broken is left as it was. find() prefers the working one.)
+		if (displaced) {
+			plugin.id           = displaced->id;
+			displaced_duplicate = scanner->seen_plugins.contains(displaced->id);
+		}
+		else if (same_file) {
+			plugin.id = same_file->id;
 		}
 		m.plugins = m.plugins.insert(plugin);
 		return retry_failed_devices(fx, std::move(m), plugin, scanner->flags);
@@ -564,6 +578,7 @@ auto stderr_respond(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 	if (type == "broken-plugfile") { read_broken_plugfile(scanner, j); return; }
 	if (type == "broken-plugin")   { read_broken_plugin(scanner, j); return; }
 	if (type == "error")           { ui::scan_error(ez::nort, std::format("The scanner failed: {}", j.at("error").get<std::string>())); return; }
+	if (type == "warning")         { ui::scan_warning(ez::nort, j.at("warning").get<std::string>()); return; }
 }
 
 static
@@ -596,6 +611,9 @@ auto respond_to_line(scan_::scanner* scanner, const scan_proc& proc, const std::
 	// of plugin calls, but it can't stop a plugin's own threads from printing. The scanner starts each of its lines on
 	// a new line, but a plugin which writes to the stream without going through stdio could still get something in
 	// just before one, so the prefix is looked for anywhere in the line.
+	// A plugin can also print the prefix itself, and so report plugins or files which aren't there. That's no worse than
+	// what it can already do (it runs code), but nothing read here is trusted any more than the plugin is: each report
+	// is checked like any other input, and paths are only ever scanned or loaded in processes of their own.
 	const auto prefix = std::string_view{SCAN_OUTPUT_PREFIX};
 	auto text = std::string_view{line};
 	if (text.ends_with('\r')) {
@@ -681,6 +699,9 @@ auto thread(scuff::stop_token token, std::filesystem::path scan_exe_path, scan_f
 	catch (...) {
 		ui::scan_error(ez::nort, "Unknown error in scan thread");
 	}
+	// Before the host hears that it's complete, so that is_scanning() says so in on_scan_complete. (A scan started from
+	// there joins this thread first, so the scope exit above can't undo the new scan's flag.)
+	DATA_->scanning = false;
 	ui::scan_complete(ez::nort);
 }
 

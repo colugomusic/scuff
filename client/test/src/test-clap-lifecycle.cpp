@@ -292,6 +292,31 @@ TEST_CASE("an autosave which would be the same as the last one isn't sent") {
 	CHECK(host.process_until([&] { scuff::ui_update(rig.group.id(), ui); return saves > 0; }));
 }
 
+// Duplicating a device asks its sandbox for its state, which the client gives to the copy but doesn't keep as the
+// source's saved state. The source's next autosave has to be sent even though it's the same bytes.
+TEST_CASE("a device changed and then duplicated is still autosaved") {
+	rig rig;
+	const auto sbox1 = rig.add_sandbox();
+	const auto sbox2 = rig.add_sandbox();
+	const auto src   = scuff::managed_device{make_device(sbox1)};
+	test::host host{rig.group.id()};
+	host.add(src.id(), 1.0f);
+	std::atomic<int> saves = 0;
+	REQUIRE_NOTHROW(scuff::set_autosave_callback(src.id(), [&](const scuff::bytes&) { saves++; }));
+	// No autosave yet.
+	REQUIRE_NOTHROW(scuff::set_autosave_interval(src.id(), std::chrono::hours(1)));
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	set_gain(&host, src.id(), 0.5);
+	REQUIRE(settles_at(&host, src.id(), 0.5f));
+	const auto result = scuff::duplicate(src.id(), sbox2);
+	REQUIRE(result.has_value());
+	const auto dst = scuff::managed_device{scuff::device_id(result)};
+	// Now the change is autosaved.
+	REQUIRE_NOTHROW(scuff::set_autosave_interval(src.id(), std::chrono::milliseconds(50)));
+	const auto ui = test::make_group_ui();
+	CHECK(host.process_until([&] { scuff::ui_update(rig.group.id(), ui); return saves > 0; }));
+}
+
 TEST_CASE("duplicate a device") {
 	rig rig;
 	const auto sbox1 = rig.add_sandbox();

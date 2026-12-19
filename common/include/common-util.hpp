@@ -17,6 +17,38 @@ auto to_upper(std::string_view s) -> std::string {
 	return flux::ref(s).map(fn).to<std::string>();
 }
 
+// Whether the bytes are well-formed UTF-8: no stray or missing continuation bytes, no overlong forms, no surrogates
+// and nothing past U+10FFFF.
+[[nodiscard]] static
+auto is_valid_utf8(std::string_view s) -> bool {
+	const auto at = [s](size_t i) { return static_cast<unsigned char>(s[i]); };
+	const auto is_cont = [](unsigned char c) { return (c & 0xC0) == 0x80; };
+	for (size_t i = 0; i < s.size();) {
+		const auto c = at(i);
+		size_t len = 0;
+		if      (c < 0x80)               { i++; continue; }
+		else if (c >= 0xC2 && c <= 0xDF) { len = 2; }
+		else if (c >= 0xE0 && c <= 0xEF) { len = 3; }
+		else if (c >= 0xF0 && c <= 0xF4) { len = 4; }
+		else                             { return false; }
+		if (s.size() - i < len) {
+			return false;
+		}
+		for (size_t k = 1; k < len; k++) {
+			if (!is_cont(at(i + k))) {
+				return false;
+			}
+		}
+		const auto c1 = at(i + 1);
+		if (c == 0xE0 && c1 < 0xA0) { return false; } // Overlong.
+		if (c == 0xED && c1 > 0x9F) { return false; } // Surrogate.
+		if (c == 0xF0 && c1 < 0x90) { return false; } // Overlong.
+		if (c == 0xF4 && c1 > 0x8F) { return false; } // Past U+10FFFF.
+		i += len;
+	}
+	return true;
+}
+
 // Paths cross process boundaries (command lines, JSON, messages) as UTF-8. On Windows, std::filesystem::path's
 // conversions to and from std::string use the ANSI code page instead (and throw for characters which aren't in it),
 // so these are used for every path which goes to or comes from another process.

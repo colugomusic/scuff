@@ -1007,9 +1007,18 @@ auto process_msg_(ez::main_t, sbox::app* app, const device& dev, const clap::dev
 }
 
 static
+// The plugin's GUI may have become resizable, or stopped being. (Its other hints, such as an aspect ratio, are already
+// followed: the window's new size is always put through the plugin's adjust_size, see on_native_window_resize.)
 auto process_msg_(ez::main_t, sbox::app* app, const device& dev, const clap::device_msg::gui_resize_hints_changed& msg) -> void {
-	// FIXME: Stop ignoring this
-	fu::debug_log("WARNING: clap_host_gui.resize_hints_changed is currently ignored");
+	const auto sbox_dev = app->model.read(ez::main).devices.find(dev.id);
+	if (!sbox_dev || !sbox_dev->ui.window) {
+		return; // There's no editor open. It's asked again when there is (see create_gui.)
+	}
+	const auto& iface = dev.iface->plugin;
+	if (!iface.gui) {
+		return;
+	}
+	edwin::set(sbox_dev->ui.window, edwin::resizable{iface.gui->can_resize(iface.plugin)});
 }
 
 static

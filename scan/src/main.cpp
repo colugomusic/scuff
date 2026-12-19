@@ -261,9 +261,12 @@ auto add(nlohmann::json* j, const plugin_desc& desc) -> void {
 // redirected.) So the line starts with a newline of its own, in case a plugin has left a line unfinished (otherwise
 // ours would be stuck on the end of it, and the client wouldn't recognise it), and the whole thing is written in one
 // go, so that nothing a plugin prints can end up in the middle of it.
+// Bytes which aren't UTF-8 (a plugin's name in some other encoding, say) are replaced, so that writing a line can't fail.
+// Anything which has to survive the trip exactly (a path, a plugin's ID) is checked before it gets here.
 static
 auto write(FILE* stream, const nlohmann::json& j) -> void {
-	const auto line = std::string{"\n"} + scuff::SCAN_OUTPUT_PREFIX + j.dump() + "\n";
+	const auto text = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+	const auto line = std::string{"\n"} + scuff::SCAN_OUTPUT_PREFIX + text + "\n";
 	std::fflush(stream);
 	std::fwrite(line.data(), 1, line.size(), stream);
 	std::fflush(stream);
@@ -297,7 +300,20 @@ auto report_plugfile(const plugfile& pf) -> void {
 }
 
 static
+auto report_warning(std::string_view warning) -> void {
+	nlohmann::json j;
+	j["type"]    = "warning";
+	j["warning"] = warning;
+	write(stderr, j);
+}
+
+static
 auto report_plugin(const plugfile& pf, const plugin_desc& desc, bool has_gui, bool has_params) -> void {
+	// The client gives the ID back to the sandbox to find the plugin with, so it has to arrive as it is.
+	if (!scuff::util::is_valid_utf8(desc.id)) {
+		report_broken_plugin(pf, desc, "The plugin's ID isn't valid UTF-8.");
+		return;
+	}
 	nlohmann::json j;
 	j["type"]       = "plugin";
 	j["has-gui"]    = has_gui;
@@ -575,11 +591,36 @@ auto scan_plugfile_safe(const plugfile& pf) -> void {
 	}
 }
 
+[[nodiscard]] static
+// Whether the path can be given to the client, and back to a scanner or a sandbox, as it is. Paths go between processes
+// as UTF-8, and a file's name doesn't have to be (on Linux it can be any bytes.)
+auto is_representable(const std::filesystem::path& path) -> bool {
+	try                           { return scuff::util::is_valid_utf8(scuff::util::path_to_utf8(path)); }
+	catch (const std::exception&) { return false; }
+}
+
+[[nodiscard]] static
+// The path for a message, as well as it can be given (write() replaces what isn't UTF-8.)
+auto describe(const std::filesystem::path& path) -> std::string {
+	try                           { return scuff::util::path_to_utf8(path); }
+	catch (const std::exception&) { return "(a path which can't be converted)"; }
+}
+
 static
 auto scan_system_for_plugfiles(const options& opts) -> int {
 	try {
+		// One file which can't be reported mustn't keep the rest from being listed.
 		for (const auto& pf : find_all_plugfiles(opts)) {
-			scan_plugfile_safe(pf);
+			if (!is_representable(pf.path)) {
+				report_warning(std::format("Skipped a plugin file whose path isn't valid UTF-8: {}", describe(pf.path)));
+				continue;
+			}
+			try {
+				scan_plugfile_safe(pf);
+			}
+			catch (const std::exception& err) {
+				report_warning(std::format("Skipped a plugin file which couldn't be reported ({}): {}", err.what(), describe(pf.path)));
+			}
 		}
 		return 0;
 	}

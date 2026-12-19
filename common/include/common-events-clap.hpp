@@ -196,6 +196,9 @@ auto from_scuff_(const midi2& e, const Conv& fns) -> event {
 
 template <scuff_to_clap_conversion Conv> [[nodiscard]] static
 auto from_scuff_(const note_expression& e, const Conv& fns) -> event {
+	if (!is_valid(e.id)) {
+		throw std::runtime_error("scuff::events::clap::from_scuff: unknown note expression");
+	}
 	clap_event_note_expression_t out{};
 	out.expression_id = int32_t(e.id);
 	out.header        = from_scuff(e.header, sizeof(clap_event_note_expression_t));
@@ -361,6 +364,9 @@ template <clap_to_scuff_conversion Conv> [[nodiscard]] static
 auto to_scuff_(const clap_event_note_expression_t& e, const Conv& fns) -> scuff::event {
 	scuff::events::note_expression out{};
 	out.id            = scuff::events::note_expression_id(e.expression_id);
+	if (!is_valid(out.id)) {
+		throw std::runtime_error("scuff::events::clap::to_scuff: unknown note expression");
+	}
 	out.header        = to_scuff(e.header);
 	out.channel       = e.channel;
 	out.key           = e.key;

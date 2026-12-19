@@ -607,7 +607,7 @@ auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_edito
 
 static
 auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_flags& msg) -> void {
-	transact([msg, &sbox](model&& m, effects&) {
+	transact([msg, &sbox](model&& m, effects& fx) {
 		if (!is_current(m, sbox, {msg.dev_id})) {
 			return m;
 		}
@@ -618,9 +618,10 @@ auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_flags
 			if (msg.flags & device_flags::has_params) { dev.flags.value |= client_device_flags::has_params; }
 			return dev;
 		});
+		// Only for a device which is still there, in the process which said so.
+		fx.add([&sbox, dev_id = id::device{msg.dev_id}] { ui::on_device_flags_changed(poll, sbox, dev_id); });
 		return m;
 	});
-	ui::on_device_flags_changed(poll, sbox, {msg.dev_id});
 }
 
 static
@@ -645,7 +646,7 @@ auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_laten
 
 static
 auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_port_info& msg) -> void {
-	transact([msg, &sbox](model&& m, effects&) {
+	transact([msg, &sbox](model&& m, effects& fx) {
 		if (!is_current(m, sbox, {msg.dev_id})) {
 			return m;
 		}
@@ -653,14 +654,14 @@ auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_port_
 			dev.port_info = msg.info;
 			return dev;
 		});
+		fx.add([&sbox, dev_id = id::device{msg.dev_id}] { ui::on_device_ports_changed(poll, sbox, dev_id); });
 		return m;
 	});
-	ui::on_device_ports_changed(poll, sbox, {msg.dev_id});
 }
 
 static
 auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_param_info& msg) -> void {
-	transact([msg, &sbox](model&& m, effects&) {
+	transact([msg, &sbox](model&& m, effects& fx) {
 		if (!is_current(m, sbox, {msg.dev_id})) {
 			return m;
 		}
@@ -671,9 +672,9 @@ auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_param
 			}
 			return dev;
 		});
+		fx.add([&sbox, dev_id = id::device{msg.dev_id}] { ui::on_device_params_changed(poll, sbox, dev_id); });
 		return m;
 	});
-	ui::on_device_params_changed(poll, sbox, {msg.dev_id});
 }
 
 static
@@ -1147,10 +1148,11 @@ auto connect(ez::nort_t, id::device dev_out_id, size_t port_out, id::device dev_
 
 [[nodiscard]] static
 // If there is more than one plugin with the ID (in different files) then a working one is preferred over a broken one.
-auto find(const model& m, ext::id::plugin plugin_id) -> id::plugin {
+// With a type, only plugins of that type count.
+auto find(const model& m, std::optional<plugin_type> type, ext::id::plugin plugin_id) -> id::plugin {
 	id::plugin broken;
 	for (const auto& plugin : m.plugins) {
-		if (plugin.ext_id == plugin_id) {
+		if (plugin.ext_id == plugin_id && (!type || plugin.type == *type)) {
 			if (plugin.error->empty()) {
 				return plugin.id;
 			}
@@ -1158,6 +1160,11 @@ auto find(const model& m, ext::id::plugin plugin_id) -> id::plugin {
 		}
 	}
 	return broken;
+}
+
+[[nodiscard]] static
+auto find(const model& m, ext::id::plugin plugin_id) -> id::plugin {
+	return find(m, std::nullopt, plugin_id);
 }
 
 [[nodiscard]] static
@@ -1246,7 +1253,7 @@ auto create_device_async(ez::nort_t, id::sandbox sbox_id, plugin_type type, ext:
 	const auto dev_id = id::device{scuff::id_gen_++};
 	transact([dev_id, sbox_id, type, plugin_ext_id, return_fn](model&& m, effects& fx){
 		const auto sbox      = m.sandboxes.at(sbox_id);
-		const auto plugin_id = find(m, plugin_ext_id);
+		const auto plugin_id = find(m, type, plugin_ext_id);
 		const auto wrapper   = make_ui_callback(sbox, return_fn);
 		if (!plugin_id) {
 			return create_unknown_plugin_device(std::move(m), dev_id, sbox, type, plugin_ext_id, wrapper);
@@ -1344,7 +1351,7 @@ auto get_type(ez::nort_t, id::plugin id) -> plugin_type {
 [[nodiscard]] static
 auto create_device(ez::nort_t, id::sandbox sbox_id, plugin_type type, ext::id::plugin plugin_ext_id) -> create_device_result {
 	auto m = DATA_->model.read(ez::nort);
-	const auto plugin_id = find(m, plugin_ext_id);
+	const auto plugin_id = find(m, type, plugin_ext_id);
 	if (!plugin_id) {
 		const auto dev_id = id::device{scuff::id_gen_++};
 		transact([dev_id, sbox_id, type, plugin_ext_id](model&& m, effects&) {
@@ -1353,7 +1360,6 @@ auto create_device(ez::nort_t, id::sandbox sbox_id, plugin_type type, ext::id::p
 		});
 		return create_failure(dev_id, request_error::plugin_not_found);
 	}
-	assert (get_type(ez::nort, plugin_id) == type);
 	return create_device(ez::nort, sbox_id, plugin_id);
 }
 
@@ -1435,8 +1441,8 @@ auto duplicate_async(ez::nort_t, id::device src_dev_id, id::sandbox dst_sbox_id,
 		const auto src_sbox      = m.sandboxes.at(src_dev.sbox);
 		const auto dst_sbox      = m.sandboxes.at({dst_sbox_id});
 		const auto plugin_ext_id = src_dev.plugin_ext_id;
-		const auto plugin        = src_dev.plugin ? src_dev.plugin : find(m, plugin_ext_id);
 		const auto type          = src_dev.type;
+		const auto plugin        = src_dev.plugin ? src_dev.plugin : find(m, type, plugin_ext_id);
 		auto fn                  = return_to_ui ? make_ui_callback(dst_sbox, return_fn) : return_fn;
 		if (!plugin || !m.plugins.find(plugin)) {
 			// Plugin isn't known yet.
@@ -1465,6 +1471,14 @@ auto duplicate_async(ez::nort_t, id::device src_dev_id, id::sandbox dst_sbox_id,
 		fx.add([=, src_service = src_sbox.service, src_state_size = src_dev.last_saved_state->size()] {
 			const auto on_saved = [=](const request_result<scuff::bytes>& saved) mutable {
 				if (!saved) {
+					// The device is left as one which couldn't be created, and says why.
+					transact([new_dev_id, error = saved.error()](model&& m, effects&) {
+						m.devices = m.devices.update_if_exists(new_dev_id, [](device dev) {
+							dev.flags.value &= ~client_device_flags::awaiting_source_state;
+							return dev;
+						});
+						return set_error(std::move(m), new_dev_id, std::format("The device couldn't be duplicated, because the source device's state couldn't be had: {}", to_string(error)));
+					});
 					fn(create_failure(new_dev_id, saved.error()));
 					return;
 				}
@@ -1490,6 +1504,7 @@ auto duplicate_async(ez::nort_t, id::device src_dev_id, id::sandbox dst_sbox_id,
 					// state it's given.
 					m.devices = m.devices.update_if_exists(new_dev_id, [&src_state](device dev) {
 						dev.last_saved_state = src_state;
+						dev.flags.value     &= ~client_device_flags::awaiting_source_state;
 						return dev;
 					});
 					return create_plugin_device_async(std::move(m), fx, new_dev_id, *dst, m.plugins.at(plugin), wrapper);
@@ -1509,6 +1524,7 @@ auto duplicate_async(ez::nort_t, id::device src_dev_id, id::sandbox dst_sbox_id,
 		dev.plugin        = plugin;
 		dev.type          = type;
 		dev.service       = std::make_shared<device_service>();
+		dev.flags.value  |= client_device_flags::awaiting_source_state;
 		m = scuff::add_device_to_sandbox(std::move(m), dst_sbox.id, dev.id);
 		m.devices = m.devices.insert(dev);
 		return m;
@@ -2161,7 +2177,10 @@ auto restart(ez::nort_t, id::sandbox sbox_id, const std::filesystem::path& sbox_
 				dev.flags.value &= ~(client_device_flags::has_remote | client_device_flags::create_sent);
 				dev.editor_window_native_handle = nullptr;
 				dev.service = std::make_shared<device_service>();
-				if (dev.plugin && m.plugins.find(dev.plugin) && m.plugfiles.find(m.plugins.at(dev.plugin).plugfile)) {
+				// (A duplicate which is waiting for its source's state is created when the state arrives, see
+				// duplicate_async. Creating it now as well would create it twice.)
+				const auto awaiting = dev.flags.value & client_device_flags::awaiting_source_state;
+				if (!awaiting && dev.plugin && m.plugins.find(dev.plugin) && m.plugfiles.find(m.plugins.at(dev.plugin).plugfile)) {
 					dev.flags.value |= client_device_flags::create_sent;
 					restorable.push_back(dev.id);
 				}
@@ -2412,7 +2431,9 @@ auto actually_erase(model&& m, effects& fx, id::device dev_id) -> model {
 			return sbox;
 		});
 		m.groups = m.groups.update_if_exists(sbox->group, [dev_id](scuff::group group) {
-			for (const auto& conn : group.cross_sbox_conns) {
+			// Iterated over a copy, because group.cross_sbox_conns is replaced on the way.
+			const auto conns = group.cross_sbox_conns;
+			for (const auto& conn : conns) {
 				if (conn.in_dev_id == dev_id || conn.out_dev_id == dev_id) {
 					group.cross_sbox_conns = group.cross_sbox_conns.erase(conn);
 				}

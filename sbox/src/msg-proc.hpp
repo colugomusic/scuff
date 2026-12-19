@@ -28,8 +28,13 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_cr
 	fu::debug_log("INFO: msg::in::device_create");
 	const auto dev_id  = id::device{msg.dev_id};
 	const auto in_model = [app, dev_id] { return app->model.read(ez::main).devices.find(dev_id) != nullptr; };
-	// (A device with this ID which is already there isn't this one, and mustn't be erased if this one fails.)
-	const auto existed = in_model();
+	// A device with this ID which is already there isn't this one, and is left alone. (Making the device would only fail
+	// later anyway, when its shared memory turned out to be there already, after the plugin had been loaded for nothing.)
+	if (in_model()) {
+		fu::debug_log("msg out -> device_create_fail");
+		app->msgs_out.lock()->push_back(scuff::msg::out::device_create_fail{msg.dev_id, std::format("There is already a device {} in the sandbox.", msg.dev_id), msg.callback});
+		return;
+	}
 	try {
 		const auto dev = op::device_create(ez::main, app, msg.type, dev_id, msg.plugfile_path, msg.plugin_id, msg.has_gui);
 		fu::debug_log("msg out -> device_flags");
@@ -48,7 +53,7 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_cr
 	catch (const std::exception& err) {
 		// The device may have got as far as the model (op::device_create does more once it's there, which can fail too.)
 		// The client is told that it couldn't be created, so it's never going to erase it.
-		if (!existed && in_model()) {
+		if (in_model()) {
 			// The client won't take over its shared memory either (see make_shm_device), so it goes with it.
 			app->model.read(ez::main).devices.at(dev_id).service->shm.seg.remove_when_done = true;
 			try                               { op::device_erase(ez::main, app, dev_id); }
@@ -127,9 +132,11 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_re
 		app->msgs_out.lock()->push_back(scuff::msg::out::return_requested_state_fail{msg.callback});
 		return;
 	}
-	// The client keeps what it's given as the device's saved state.
+	// The client doesn't always keep what it asked for as the device's saved state (it's asked for to duplicate the
+	// device, say, or the request timed out), so the sandbox no longer knows what the client has. The next autosave is
+	// sent whatever it is.
 	if (const auto dev = app->model.read(ez::main).devices.find(id::device{msg.dev_id})) {
-		dev->service->client_state_hash = hash_state(*state);
+		dev->service->client_state_hash.reset();
 	}
 	fu::debug_log("msg out -> return_requested_state");
 	app->msgs_out.lock()->push_back(scuff::msg::out::return_requested_state{std::move(*state), msg.callback});
@@ -147,6 +154,11 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::panic& ms
 static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::set_render_mode& msg) -> void {
 	fu::debug_log("INFO: msg::in::set_render_mode");
+	// It came from the client as raw bytes, so it can be any value.
+	if (msg.mode != render_mode::realtime && msg.mode != render_mode::offline) {
+		app->msgs_out.lock()->push_back(scuff::msg::out::report_error{std::format("Invalid render mode: {}", int(msg.mode))});
+		return;
+	}
 	app->render_mode = msg.mode;
 	const auto& devices = app->model.read(ez::main).devices;
 	for (const auto& dev : devices) {
