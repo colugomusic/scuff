@@ -625,6 +625,58 @@ auto send_device_create(sandbox_service& service, id::device dev_id, plugin_type
 	service.enqueue(msg::in::device_create{dev_id.value, type, path, ext_id.value, has_gui, callback});
 }
 
+static
+// Like the other send_device_create, followed by a device_load of `state` (unless it's empty.) The sandbox handles
+// messages in order, so the state is loaded straight after the device is created, before anything which is sent after
+// this (e.g. an activation): the device never processes anything with the plugin's default state.
+// `return_fn` is called once, when the state has been loaded, or with the reason the device wasn't created. If the
+// device was created but the state couldn't be loaded, the result is a failure with the device's ID in it
+// (request_error::state_load_failed, or the reason the sandbox didn't answer), although the device exists.
+auto send_device_create(sandbox_service& service, id::device dev_id, plugin_type type, const std::filesystem::path& path, ext::id::plugin ext_id, bool has_gui, const scuff::bytes& state, return_create_device_result return_fn) -> void {
+	if (state.empty()) {
+		send_device_create(service, dev_id, type, path, ext_id, has_gui, return_fn);
+		return;
+	}
+	// The creation's answer comes first (the sandbox answers in order), unless the sandbox has stopped, when both
+	// requests fail in either order. Whichever says it's over first is the one which is reported.
+	struct progress {
+		std::mutex mutex;
+		std::optional<create_device_result> created;
+		bool done = false;
+	};
+	const auto p          = std::make_shared<progress>();
+	const auto on_created = [p, return_fn](create_device_result result) {
+		{
+			const auto lock = std::lock_guard{p->mutex};
+			if (p->done) { return; }
+			if (result)  { p->created = result; return; }
+			p->done = true;
+		}
+		if (return_fn) { return_fn(result); }
+	};
+	const auto on_loaded = [p, dev_id, return_fn](load_device_result loaded) {
+		auto result = create_device_result{dev_id};
+		{
+			const auto lock = std::lock_guard{p->mutex};
+			if (p->done) { return; }
+			p->done = true;
+			if (loaded && p->created) {
+				result = *p->created;
+			}
+		}
+		if (!loaded) {
+			// The plugin said no. (If the sandbox didn't answer, that's what the error says instead.)
+			result = create_failure(dev_id, loaded.error() == request_error::failed ? request_error::state_load_failed : loaded.error());
+		}
+		if (return_fn) { return_fn(result); }
+	};
+	send_device_create(service, dev_id, type, path, ext_id, has_gui, on_created);
+	// The load is only handled once the creation has been, so its deadline is after the creation's.
+	const auto deadline = request_deadline(CREATE_REQUEST_TIMEOUT_MS) + (state_request_deadline(state.size()) - std::chrono::steady_clock::now());
+	const auto callback = service.return_buffers.device_load_results.put(on_loaded, deadline);
+	service.enqueue(msg::in::device_load{dev_id.value, state, callback});
+}
+
 [[nodiscard]] static
 // Whether the device's sandbox has it, or has been asked to make it (and messages about it can be sent there, since the
 // sandbox handles them in order.) Otherwise it only exists here: its plugin isn't known yet, it's a duplicate which is

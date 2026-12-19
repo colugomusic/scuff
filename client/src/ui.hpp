@@ -238,9 +238,9 @@ auto on_sbox_warning(ez::nort_t, const sandbox& sbox, std::string_view warning) 
 }
 
 static
-auto scan_complete(ez::nort_t) -> void {
-	enqueue(ez::nort, [](const general_ui& ui) {
-		invoke_if_not_null(ui, &general_ui::on_scan_complete);
+auto scan_complete(ez::nort_t, bool completed) -> void {
+	enqueue(ez::nort, [completed](const general_ui& ui) {
+		invoke_if_not_null(ui, &general_ui::on_scan_complete, completed);
 	});
 }
 

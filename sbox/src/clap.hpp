@@ -19,7 +19,7 @@
 
 namespace scuff::sbox::op {
 
-auto make_client_param_info(const sbox::device& dev) -> std::vector<client_param_info>;
+static auto make_client_param_info(const sbox::device& dev) -> std::vector<client_param_info>;
 
 } // namespace scuff::sbox::op
 
@@ -538,15 +538,18 @@ auto process_event_device(ez::audio_t, const sbox::app& app, const sbox::device&
 	convert_output_events(ez::audio, dev, clap_dev);
 }
 
+static
 auto is_scheduled_to_panic(ez::safe_t, const clap::device& device) -> bool {
 	return is_flag_set(*device.service.data->atomic_flags, device_atomic_flags::schedule_panic);
 }
 
+static
 auto panic(ez::audio_t, const clap::device& device) -> void {
 	device.iface->plugin.plugin->reset(device.iface->plugin.plugin);
 	unset_flags(device.service.data->atomic_flags, device_atomic_flags::schedule_panic);
 }
 
+static
 auto process(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void {
 	const auto& clap_dev = app.audio_model->clap_devices.at(dev.id);
 	const auto& iface    = clap_dev.iface->plugin;
@@ -1638,11 +1641,11 @@ auto get_param_value_text(ez::main_t, const sbox::app& app, id::device dev_id, i
 auto load(ez::main_t, sbox::app* app, id::device dev_id, const std::vector<std::byte>& state) -> bool {
 	const auto dev = app->model.read(ez::main).clap_devices.at(dev_id);
 	if (dev.iface->plugin.state) {
-		auto bytes = std::span{state};
+		auto bytes = std::span<const std::byte>{state};
 		clap_istream_t is;
-		is.ctx = (void*)(&bytes);
+		is.ctx = &bytes;
 		is.read = [](const clap_istream_t *stream, void *buffer, uint64_t size) -> int64_t {
-			const auto bytes = reinterpret_cast<std::span<std::byte>*>(stream->ctx);
+			const auto bytes = static_cast<std::span<const std::byte>*>(stream->ctx);
 			auto clap_bytes  = static_cast<std::byte*>(buffer);
 			const auto read_size = std::min(size, static_cast<uint64_t>(bytes->size()));
 			std::copy(bytes->data(), bytes->data() + read_size, clap_bytes);
@@ -1928,6 +1931,7 @@ auto on_scale_changed(ez::main_t, const sbox::app* app, const sbox::device& dev,
 	}
 }
 
+static
 auto panic(ez::main_t, sbox::app* app, id::device dev_id, double sr) -> void {
 	// A copy, not a reference: read() returns the model by value, so a reference into it wouldn't outlive this line.
 	const auto device = app->model.read(ez::main).clap_devices.at(dev_id);
@@ -1935,6 +1939,7 @@ auto panic(ez::main_t, sbox::app* app, id::device dev_id, double sr) -> void {
 }
 
 // CLAP's render mode can be changed at any time, active or not.
+static
 auto set_render_mode(ez::main_t, sbox::app* app, id::device dev_id, scuff::render_mode mode) -> void {
 	const auto m = app->model.read(ez::main);
 	const auto clap_dev = m.clap_devices.at(dev_id);
@@ -1942,6 +1947,7 @@ auto set_render_mode(ez::main_t, sbox::app* app, id::device dev_id, scuff::rende
 }
 
 // The host must tell the plugin when the track info changes, so that it asks again.
+static
 auto track_info_changed(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 	const auto m        = app->model.read(ez::main);
 	const auto clap_dev = m.clap_devices.find(dev_id);

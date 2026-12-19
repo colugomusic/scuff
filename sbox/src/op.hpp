@@ -538,6 +538,7 @@ auto destroy_all_devices(ez::main_t, sbox::app* app) -> void {
 	}
 }
 
+static
 auto panic(ez::main_t, sbox::app* app, id::device dev_id, double sr) -> void {
 	const auto m = app->model.read(ez::main);
 	const auto dev = m.devices.at(dev_id);
@@ -561,6 +562,7 @@ auto panic(ez::main_t, sbox::app* app, id::device dev_id, double sr) -> void {
 	}
 }
 
+static
 auto track_info_changed(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 	const auto m   = app->model.read(ez::main);
 	const auto dev = m.devices.find(dev_id);
@@ -576,6 +578,7 @@ auto track_info_changed(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 
 // Changes the render mode of a device, active or not. (A device which is activated gets the sandbox's render mode as part
 // of its activation anyway.) For some formats, changing it while the device is active will mean restarting it.
+static
 auto set_render_mode(ez::main_t, sbox::app* app, id::device dev_id, scuff::render_mode mode) -> void {
 	const auto m = app->model.read(ez::main);
 	const auto dev = m.devices.at(dev_id);
@@ -586,7 +589,7 @@ auto set_render_mode(ez::main_t, sbox::app* app, id::device dev_id, scuff::rende
 	}
 }
 
-[[nodiscard]]
+[[nodiscard]] static
 auto make_client_param_info(const sbox::device& dev) -> std::vector<client_param_info> {
 	std::vector<client_param_info> client_infos;
 	for (const auto& info : dev.param_info) {

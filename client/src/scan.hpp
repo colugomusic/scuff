@@ -430,10 +430,15 @@ auto compare_versions(std::string_view lhs, std::string_view rhs) -> int {
 	return 0;
 }
 
-// Devices which were created before their plugin was known are given another go now that it's known. Whoever asked for
-// them was told plugin_not_found at the time, so a creation (or a failure) is reported through on_device_late_create.
-// Whatever the host has set on such a device since, and the connections which were waiting for it, are given to it
-// after it's created.
+// Devices of the plugin which its sandbox doesn't have are given another go now that the plugin is known to work:
+// - devices which were created before the plugin was known. Whoever asked for them was told plugin_not_found at the
+//   time.
+// - devices whose creation failed (e.g. they were created from a copy of the plugin which was broken then.) Whoever
+//   asked for them was told so at the time. These are only retried in a sandbox which is running: a sandbox which has
+//   stopped makes them again when it's restarted.
+// A creation (or a failure) is reported through on_device_late_create. Whatever the host has set on such a device
+// since, the state it last loaded into it, and the connections which were waiting for it, are given to it when it's
+// created.
 static
 auto retry_failed_devices(effects& fx, model&& m, const scuff::plugin& plugin, scuff::scan_flags flags) -> model {
 	if (!(flags.value & scuff::scan_flags::retry_failed_devices)) {
@@ -442,11 +447,18 @@ auto retry_failed_devices(effects& fx, model&& m, const scuff::plugin& plugin, s
 	const auto plugfile = m.plugfiles.at(plugin.plugfile);
 	const auto devices  = m.devices;
 	for (auto dev : devices) {
-		if (dev.plugin || dev.plugin_ext_id != plugin.ext_id || dev.type != plugin.type) {
+		if (dev.plugin_ext_id != plugin.ext_id || dev.type != plugin.type) {
+			continue;
+		}
+		// (A duplicate which is waiting for its source's state is created when the state arrives, see duplicate_async.)
+		if (impl::exists_remotely(dev) || (dev.flags.value & client_device_flags::awaiting_source_state)) {
 			continue;
 		}
 		const auto sbox = m.sandboxes.find(dev.sbox);
 		if (!sbox) {
+			continue;
+		}
+		if (dev.plugin && !(sbox->flags.value & sandbox_flags::launched)) {
 			continue;
 		}
 		dev.plugin       = plugin.id;
@@ -460,7 +472,7 @@ auto retry_failed_devices(effects& fx, model&& m, const scuff::plugin& plugin, s
 			ui::on_device_late_create(ez::nort, group, result);
 		};
 		fx.add([service = sbox->service, dev, path = *plugfile.path, has_gui = plugin.has_gui, conns, fn] {
-			impl::send_device_create(*service, dev.id, dev.type, path, dev.plugin_ext_id, has_gui, fn);
+			impl::send_device_create(*service, dev.id, dev.type, path, dev.plugin_ext_id, has_gui, *dev.last_saved_state, fn);
 			impl::send_device_settings(*service, dev);
 			impl::send_connections(*service, conns);
 		});
@@ -689,6 +701,7 @@ auto thread(scuff::stop_token token, std::filesystem::path scan_exe_path, scan_f
 	scanner.flags                   = flags;
 	scanner.additional_search_paths = std::move(additional_search_paths);
 	ui::scan_started(ez::nort);
+	auto completed = false;
 	try {
 		basio::post(scanner.context, [&scanner] { scan_system_for_installed_plugins(&scanner); });
 		while (!token.stop_requested()) {
@@ -701,6 +714,7 @@ auto thread(scuff::stop_token token, std::filesystem::path scan_exe_path, scan_f
 				if (scanner.listing_ok) {
 					mark_missing_as_broken(&scanner);
 				}
+				completed = scanner.listing_ok;
 				break;
 			}
 		}
@@ -709,15 +723,17 @@ auto thread(scuff::stop_token token, std::filesystem::path scan_exe_path, scan_f
 		}
 	}
 	catch (const std::exception& err) {
+		completed = false;
 		ui::scan_error(ez::nort, std::format("Error in scan thread: {}", err.what()));
 	}
 	catch (...) {
+		completed = false;
 		ui::scan_error(ez::nort, "Unknown error in scan thread");
 	}
 	// Before the host hears that it's complete, so that is_scanning() says so in on_scan_complete. (A scan started from
 	// there joins this thread first, so the scope exit above can't undo the new scan's flag.)
 	DATA_->scanning = false;
-	ui::scan_complete(ez::nort);
+	ui::scan_complete(ez::nort, completed);
 }
 
 // The caller has to hold DATA_->scan_mutex.

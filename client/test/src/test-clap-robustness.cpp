@@ -25,7 +25,7 @@ using test::set_env;
 auto scan_and_wait() -> void {
 	bool complete = false;
 	auto ui = test::make_general_ui();
-	ui.on_scan_complete = [&complete] { complete = true; };
+	ui.on_scan_complete = [&complete](bool) { complete = true; };
 	REQUIRE_NOTHROW(scuff::scan(test::scan_exe_path(), {}));
 	REQUIRE(test::wait_until([&] { scuff::ui_update(ui); return complete; }, std::chrono::seconds(60)));
 }

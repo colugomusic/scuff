@@ -8,6 +8,18 @@
 
 namespace scuff::sbox {
 
+[[nodiscard]] static
+// Whether the device is here. The client can send a message about a device straight after asking for it to be made
+// (messages are handled in order), so a device whose creation failed can be asked about too. A request about it fails,
+// but that isn't worth an error of its own: the creation's failure has already been reported.
+auto has_device(ez::main_t, const sbox::app& app, id::device::type dev_id) -> bool {
+	if (app.model.read(ez::main).devices.find(id::device{dev_id})) {
+		return true;
+	}
+	fu::debug_log(std::format("INFO: Device {} doesn't exist here.", dev_id));
+	return false;
+}
+
 static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::close_all_editors& msg) -> void {
 	fu::debug_log("INFO: msg::in::close_all_editors");
@@ -97,13 +109,18 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_er
 static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_gui_hide& msg) -> void {
 	fu::debug_log("INFO: msg::in::device_gui_hide");
-	std::ignore = app->model.read(ez::main).devices.at({msg.dev_id}); // Throws if there's no such device.
+	if (!has_device(ez::main, *app, msg.dev_id)) {
+		return;
+	}
 	gui::hide(ez::main, app, {msg.dev_id});
 }
 
 static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_gui_show& msg) -> void {
 	fu::debug_log("INFO: msg::in::device_gui_show");
+	if (!has_device(ez::main, *app, msg.dev_id)) {
+		return;
+	}
 	gui::show(ez::main, app, {msg.dev_id}, {[]{}});
 }
 
@@ -111,7 +128,7 @@ static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_load& msg) -> void {
 	fu::debug_log("INFO: msg::in::device_load");
 	const auto dev_id = id::device{msg.dev_id};
-	if (op::load(ez::main, app, dev_id, msg.state)) {
+	if (has_device(ez::main, *app, msg.dev_id) && op::load(ez::main, app, dev_id, msg.state)) {
 		fu::debug_log("msg out -> device_load_success");
 		app->msgs_out.lock()->push_back(scuff::msg::out::device_load_success{dev_id.value, msg.callback});
 	}
@@ -124,6 +141,10 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_lo
 static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_request_state& msg) -> void {
 	fu::debug_log("INFO: msg::in::device_request_state");
+	if (!has_device(ez::main, *app, msg.dev_id)) {
+		app->msgs_out.lock()->push_back(scuff::msg::out::return_requested_state_fail{msg.callback});
+		return;
+	}
 	auto state = op::save(ez::main, app, id::device{msg.dev_id});
 	if (!state) {
 		// Whoever asked is waiting for an answer.
@@ -222,6 +243,10 @@ static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::get_param_value& msg) -> void {
 	fu::debug_log("INFO: msg::in::get_param_value");
 	const auto dev_id = id::device{msg.dev_id};
+	if (!has_device(ez::main, *app, msg.dev_id)) {
+		app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_fail{msg.callback});
+		return;
+	}
 	if (const auto value = op::get_param_value(ez::main, *app, dev_id, {msg.param_idx})) {
 		fu::debug_log("msg out -> return_param_value");
 		app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value{*value, msg.callback});
@@ -236,6 +261,10 @@ static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::get_param_value_text& msg) -> void {
 	fu::debug_log("INFO: msg::in::get_param_value_text");
 	const auto dev_id = id::device{msg.dev_id};
+	if (!has_device(ez::main, *app, msg.dev_id)) {
+		app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_text_fail{msg.callback});
+		return;
+	}
 	if (auto text = op::get_param_value_text(ez::main, *app, dev_id, {msg.param_idx}, msg.value)) {
 		fu::debug_log("msg out -> return_param_value_text");
 		app->msgs_out.lock()->push_back(scuff::msg::out::return_param_value_text{std::move(*text), msg.callback});

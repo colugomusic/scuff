@@ -31,7 +31,7 @@ auto scan(const std::vector<fs::path>& additional_search_paths) -> scan_result {
 	bool complete = false;
 	scan_result result;
 	auto ui = test::make_general_ui();
-	ui.on_scan_complete    = [&complete] { complete = true; };
+	ui.on_scan_complete    = [&complete](bool) { complete = true; };
 	ui.on_scan_warning     = [&result](std::string_view w) { result.warnings.emplace_back(w); };
 	ui.on_scan_error       = [&result](std::string_view e) { result.errors.emplace_back(e); };
 	ui.on_plugfile_scanned = [&result](scuff::id::plugfile pf) { result.plugfiles.push_back(scuff::get_path(pf)); };

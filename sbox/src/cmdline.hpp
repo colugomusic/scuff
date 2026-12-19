@@ -8,6 +8,7 @@ namespace po = boost::program_options;
 
 namespace scuff::sbox::cmdline {
 
+static
 auto get_options(const sbox::app& app, int argc, char** argv) -> sbox::options {
 	sbox::options options;
 	po::options_description desc("Allowed options");

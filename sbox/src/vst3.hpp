@@ -60,7 +60,7 @@
 
 namespace scuff::sbox::op {
 
-auto make_client_param_info(const sbox::device& dev) -> std::vector<client_param_info>;
+static auto make_client_param_info(const sbox::device& dev) -> std::vector<client_param_info>;
 
 } // namespace scuff::sbox::op
 

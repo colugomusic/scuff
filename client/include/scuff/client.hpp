@@ -70,10 +70,13 @@ struct runtime_error : public std::runtime_error {
 
 struct scan_flags {
 	enum e {
-		retry_failed_devices = 1 << 0, // If a plugin is scanned which wasn't previously known,
-		                               // and the user already tried to create a device with that
-		                               // plugin ID, try to create the device again now that the
-		                               // plugin is known.
+		retry_failed_devices = 1 << 0, // When a working plugin is scanned, try again to create the
+		                               // devices of that plugin which their sandbox doesn't have: ones
+		                               // which were asked for before the plugin was known, and, in a
+		                               // sandbox which is running, ones whose creation failed (e.g.
+		                               // because the copy of the plugin they were created from was
+		                               // broken then.) Each one is reported through
+		                               // group_ui::on_device_late_create.
 	};
 	int value = 0;
 };
@@ -154,7 +157,10 @@ using on_sbox_error                    = std::function<auto (id::sandbox sbox, s
 using on_sbox_info                     = std::function<auto (id::sandbox sbox, std::string_view info) -> void>;
 using on_sbox_started                  = std::function<auto (id::sandbox sbox) -> void>;
 using on_sbox_warning                  = std::function<auto (id::sandbox sbox, std::string_view warning) -> void>;
-using on_scan_complete                 = std::function<auto () -> void>;
+// `completed` is true if the scan ran to the end: every plugin file was listed, and scanned. It's false if the scan was
+// stopped before then (by another call to scan, which starts a new one straight after this is reported, or by shutdown),
+// or if the plugin files couldn't all be listed (which on_scan_error has said why.)
+using on_scan_complete                 = std::function<auto (bool completed) -> void>;
 using on_scan_error                    = std::function<auto (std::string_view error) -> void>;
 using on_scan_started                  = std::function<auto () -> void>;
 using on_scan_warning                  = std::function<auto (std::string_view warning) -> void>;
@@ -296,6 +302,7 @@ auto ui_update(const general_ui& ui) -> void;
 auto ui_update(scuff::id::group group, const group_ui& ui) -> void;
 
 // Activate audio processing for the sandbox group.
+// Throws if the sample rate isn't a positive, finite number.
 auto activate(id::group group, double sr) -> void;
 
 // Deactivate audio processing for the sandbox group.
@@ -321,7 +328,9 @@ auto connect(id::device dev_out, size_t port_out, id::device dev_in, size_t port
 //    request_error::plugin_not_found, but the device is created in an unloaded state and will remain
 //    that way until the plugin is found by a future scan where the retry_failed_devices flag is set.
 //    That creation is reported through group_ui::on_device_late_create. Whatever you set on the device
-//    in the meantime (its connections, track name and colour, autosave interval) is given to it then.
+//    in the meantime (its connections, track name and colour, autosave interval, and a state you loaded
+//    into it) is given to it then. If the state can't be loaded, the result is request_error::state_load_failed,
+//    although the device has been created (with the plugin's default state.)
 //  - If the sandbox doesn't answer within CREATE_REQUEST_TIMEOUT_MS, the result is request_error::timed_out. The
 //    device still exists (with the ID in the error) and the sandbox may still create it later. Erase it if you
 //    don't want it. If you keep it, the sandbox's answer when it does come (the device was created, or it failed to
@@ -369,7 +378,8 @@ auto disconnect(id::device dev_out, size_t port_out, id::device dev_in, size_t p
 // - The target device can belong to a different sandbox.
 // - The target device can belong to a different group.
 // - If the plugin hasn't been found by a scan, the result is request_error::plugin_not_found straight away. The new
-//   device still exists, in an unloaded state, like one made by create_device for a plugin which isn't known yet.
+//   device still exists, in an unloaded state, like one made by create_device for a plugin which isn't known yet. It
+//   has the original's last saved state (see save), which it's created with if the plugin is found later.
 // - Like create_device, a duplication which takes too long is request_error::timed_out, and the new device's ID is in
 //   the error.
 // - The result only arrives once the state of the original has been loaded into the duplicate. If the plugin rejects
@@ -482,7 +492,9 @@ auto get_plugfile(id::plugin plugin) -> id::plugfile;
 
 // Get the current value of the parameter, synchronously.
 //  - This involves a round-trip to the sandbox process.
-//  - Throws if there is no value (see request_error.)
+//  - Throws if there is no value (see request_error.) A device which its sandbox doesn't have (its plugin isn't known,
+//    or its creation failed, or the sandbox isn't running) has none, and that's known straight away. The same goes for
+//    the other functions which ask a sandbox about a device.
 [[nodiscard]]
 auto get_value(id::device dev, idx::param param) -> double;
 
@@ -586,6 +598,10 @@ auto is_scanning(void) -> bool;
 // Load the device state and block until the operation is complete.
 // Returns the reason why, if the state couldn't be loaded (request_error::timed_out if the sandbox didn't answer by
 // the request's deadline, which is STATE_REQUEST_TIMEOUT_MS plus 1 ms per KiB of state.)
+// A device which its running sandbox doesn't have (its plugin isn't known yet, or its creation failed) keeps the state
+// instead, and that's a success: save returns it, and the device is created with it if it's created later (see
+// scan_flags::retry_failed_devices, and restart.) If the plugin rejects it then, that's reported through
+// group_ui::on_device_late_create.
 [[nodiscard]]
 auto load(id::device dev, const scuff::bytes& bytes) -> load_device_result;
 
@@ -593,6 +609,7 @@ auto load(id::device dev, const scuff::bytes& bytes) -> load_device_result;
 //  - When the operation is complete, call the given function,
 //    on the next call to ui_update(group).
 //  - If the sandbox stops (or isn't running) before it answers, the result is a failure.
+//  - A device which its running sandbox doesn't have keeps the state, like it does for load.
 auto load_async(id::device dev, const scuff::bytes& bytes, return_load_device_result fn) -> void;
 
 // "Reset" all devices (kill reverb tails, etc.)
@@ -608,6 +625,8 @@ auto push_event(id::device dev, const scuff::event& event) -> void;
 auto restart(id::sandbox sbox, const std::filesystem::path& sbox_exe_path) -> void;
 
 // Save the device state.
+// For a device which its running sandbox doesn't have (its plugin isn't known yet, or its creation failed), this is the
+// state it last had: the one it last saved, or was given by load. Throws if there is no state.
 [[nodiscard]]
 auto save(id::device dev) -> scuff::bytes;
 
@@ -618,7 +637,8 @@ auto save(id::device dev) -> scuff::bytes;
 auto save_async(id::device dev, return_state fn) -> void;
 
 // Like save_async, except that the function is not held back until the next call to ui_update.
-// It is called as soon as the state is returned, by a thread which is internal to this library.
+// It is called as soon as the state is returned, by a thread which is internal to this library. (For a device which
+// its sandbox doesn't have, there's nothing to wait for, and it's called before this returns, by the calling thread.)
 // The function must be safe to call from any thread, and it must not call into this library.
 // If there is no state, the function is called with the reason why.
 auto save_async_direct(id::device dev, return_state fn) -> void;

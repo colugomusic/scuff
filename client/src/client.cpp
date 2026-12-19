@@ -959,10 +959,43 @@ auto update_saved_state_with_returned_bytes(ez::nort_t, id::device dev_id, const
 	});
 }
 
+[[nodiscard]] static
+// Why a request about the device can't be answered by its sandbox, when the sandbox doesn't have it and hasn't been asked
+// to make it (see exists_remotely): the sandbox isn't running, or the device's plugin isn't known, or else its creation
+// failed (or it's a duplicate which is still waiting for its source's state.)
+auto not_in_sandbox_error(const model& m, const device& dev) -> request_error {
+	const auto sbox = m.sandboxes.find(dev.sbox);
+	if (!sbox || !sbox->service || !launched(*sbox) || !sbox->service->is_alive()) {
+		return request_error::sandbox_not_running;
+	}
+	if (!dev.plugin) {
+		return request_error::plugin_not_found;
+	}
+	return request_error::failed;
+}
+
+[[nodiscard]] static
+// The state of a device which its sandbox doesn't have (see exists_remotely): the one it last saved, or was given by
+// load (see keep_state_for_later), if there is one. A sandbox which isn't running has none of its devices, and it's
+// reported as that (as it is for a request which was sent to it.)
+auto local_state(const model& m, const device& dev) -> request_result<scuff::bytes> {
+	const auto error = not_in_sandbox_error(m, dev);
+	if (error != request_error::sandbox_not_running && !dev.last_saved_state->empty()) {
+		return *dev.last_saved_state;
+	}
+	return std::unexpected{error};
+}
+
 static
 auto save_async(ez::nort_t, const scuff::device& dev, return_state return_state_fn, bool return_to_ui) -> void {
 	const auto m = DATA_->model.read(ez::nort);
 	const auto sbox = m.sandboxes.at(dev.sbox);
+	if (!exists_remotely(dev)) {
+		const auto state = local_state(m, dev);
+		if (return_to_ui) { ui::enqueue(ez::nort, sbox.group, [state, return_state_fn](const group_ui&){ return_state_fn(state); }); }
+		else              { return_state_fn(state); }
+		return;
+	}
 	auto wrapper_fn = [dev_id = dev.id, group = sbox.group, return_state_fn, return_to_ui](const request_result<scuff::bytes>& state){
 		// If there's no new state, the one we have is kept.
 		if (state) { update_saved_state_with_returned_bytes(ez::nort, dev_id, *state); }
@@ -1091,6 +1124,10 @@ auto queue_activation(model&& m, effects& fx, id::sandbox sbox_id, const scuff::
 
 static
 auto activate(ez::nort_t, id::group group_id, double sr) -> void {
+	// The plugins would be activated at it (and timing worked out from it.)
+	if (!std::isfinite(sr) || sr <= 0.0) {
+		throw std::runtime_error(std::format("Invalid sample rate: {}. It has to be a positive number.", sr));
+	}
 	transact([group_id, sr](model&& m, effects& fx){
 		auto group = m.groups.at(group_id);
 		group.flags.value |= group_flags::is_active;
@@ -1249,6 +1286,9 @@ auto find(ez::nort_t, ext::id::plugin plugin_id) -> id::plugin {
 
 [[nodiscard]] static
 // The plugin is taken by value: it's a copy which doesn't depend on `m` (which is moved and replaced on the way.)
+// A device which already exists here is created with its last saved state, if it has one (see send_device_create): a
+// duplicate is given its source's state that way, and a device which the host loaded a state into before its sandbox
+// had it gets that state.
 auto create_plugin_device_async(model&& m, effects& fx, id::device dev_id, const sandbox& sbox, scuff::plugin plugin, return_create_device_result return_fn) -> model {
 	// The device may already exist without a remote counterpart (e.g. a duplicate which was waiting for its source's
 	// state.) Anything the host has set on it in the meantime is kept.
@@ -1271,7 +1311,7 @@ auto create_plugin_device_async(model&& m, effects& fx, id::device dev_id, const
 	// waiting for it, go after the device_create.
 	const auto conns = connections_to_make(m, dev.id);
 	fx.add([service = sbox.service, dev, path = *plugfile.path, has_gui = plugin.has_gui, conns, return_fn] {
-		send_device_create(*service, dev.id, dev.type, path, dev.plugin_ext_id, has_gui, return_fn);
+		send_device_create(*service, dev.id, dev.type, path, dev.plugin_ext_id, has_gui, *dev.last_saved_state, return_fn);
 		send_device_settings(*service, dev);
 		send_connections(*service, conns);
 	});
@@ -1488,38 +1528,6 @@ auto device_disconnect(ez::nort_t, id::device dev_out_id, size_t port_out, id::d
 	});
 }
 
-static auto load_async(ez::nort_t, const model& m, const scuff::device& dev, const scuff::bytes& state, return_load_device_result fn) -> std::chrono::steady_clock::time_point;
-
-// Wraps a creation callback so that, once the device has been created, the given state is loaded into it. The
-// callback is called once the state has been loaded (or not.) A device whose state couldn't be loaded is a failure, even
-// though the device exists (its ID is in the error.)
-[[nodiscard]] static
-auto load_state_after_create(return_create_device_result fn, id::device new_dev_id, scuff::bytes state) -> return_create_device_result {
-	return [fn, new_dev_id, state](create_device_result result) {
-		if (!result) {
-			fn(result);
-			return;
-		}
-		const auto on_loaded = [fn, new_dev_id, result](load_device_result loaded) {
-			if (!loaded) {
-				// The plugin said no. (If the sandbox didn't answer, that's what the error says instead.)
-				const auto error = loaded.error() == request_error::failed ? request_error::state_load_failed : loaded.error();
-				fn(create_failure(new_dev_id, error));
-				return;
-			}
-			fn(result);
-		};
-		// The destination sandbox may have been restarted since, so look up its current service.
-		const auto m   = DATA_->model.read(ez::nort);
-		const auto dev = m.devices.find(new_dev_id);
-		if (!dev || !m.sandboxes.find(dev->sbox)) {
-			fn(create_failure(new_dev_id, request_error::sandbox_not_running));
-			return;
-		}
-		std::ignore = load_async(ez::nort, m, *dev, state, on_loaded);
-	};
-}
-
 // The source device is saved, then a new device is created in the destination sandbox and the saved state is loaded into it.
 static
 auto duplicate_async(ez::nort_t, id::device src_dev_id, id::sandbox dst_sbox_id, return_create_device_result return_fn, bool return_to_ui) -> id::device {
@@ -1535,27 +1543,28 @@ auto duplicate_async(ez::nort_t, id::device src_dev_id, id::sandbox dst_sbox_id,
 		if (!plugin || !m.plugins.find(plugin)) {
 			// Plugin isn't known yet. The new device exists, unloaded, but the request has failed (as it does for
 			// create_device_async.) If a later scan finds the plugin, the creation is reported through
-			// on_device_late_create. (The source's state isn't kept for that.)
+			// on_device_late_create, and the device is created with the source's last saved state. (The source isn't
+			// asked for a newer one.)
 			fx.add([fn, new_dev_id] { if (fn) { fn(create_failure(new_dev_id, request_error::plugin_not_found)); } });
-			return create_unknown_plugin_device(std::move(m), new_dev_id, dst_sbox, type, plugin_ext_id);
+			m = create_unknown_plugin_device(std::move(m), new_dev_id, dst_sbox, type, plugin_ext_id);
+			m.devices = m.devices.update_if_exists(new_dev_id, [state = src_dev.last_saved_state](device dev) {
+				dev.last_saved_state = state;
+				return dev;
+			});
+			return m;
 		}
 		if (!has_remote(src_dev)) {
 			// Plugin is known but the source device doesn't exist remotely (yet, or at the moment: e.g. its sandbox
 			// crashed and is being restarted), so it can't be asked for its state. The last state it saved is what it
 			// would be restored with, so the new device gets that.
-			const auto state = *src_dev.last_saved_state;
-			if (state.empty()) {
-				return create_plugin_device_async(std::move(m), fx, new_dev_id, dst_sbox, m.plugins.at(plugin), fn);
-			}
-			const auto plugin_info = m.plugins.at(plugin);
-			m = create_plugin_device_async(std::move(m), fx, new_dev_id, dst_sbox, plugin_info, load_state_after_create(fn, new_dev_id, state));
-			// If the destination sandbox has to be restarted before the new device has been saved, this is the state
-			// it's given.
-			m.devices = m.devices.update_if_exists(new_dev_id, [&state](device dev) {
-				dev.last_saved_state = state;
-				return dev;
-			});
-			return m;
+			// (It's created with it, see create_plugin_device_async. If the destination sandbox has to be restarted before the
+			// new device has been saved, it's what it's given then too.)
+			scuff::device dev;
+			dev.id               = new_dev_id;
+			dev.service          = std::make_shared<device_service>();
+			dev.last_saved_state = *src_dev.last_saved_state;
+			m.devices = m.devices.insert(dev);
+			return create_plugin_device_async(std::move(m), fx, new_dev_id, dst_sbox, m.plugins.at(plugin), fn);
 		}
 		// We're going to send a message to the source sandbox to save the source device.
 		// When the saved state is returned, create the new device with it.
@@ -1574,8 +1583,6 @@ auto duplicate_async(ez::nort_t, id::device src_dev_id, id::sandbox dst_sbox_id,
 					return;
 				}
 				const auto& src_state = *saved;
-				// When the new device is created, load the state into it.
-				auto wrapper = load_state_after_create(fn, new_dev_id, src_state);
 				auto not_created = std::optional<request_error>{};
 				// This is not running inside a transaction so it's fine to start one.
 				transact([=, &not_created](model&& m, effects& fx) {
@@ -1591,14 +1598,17 @@ auto duplicate_async(ez::nort_t, id::device src_dev_id, id::sandbox dst_sbox_id,
 						return m;
 					}
 					not_created.reset();
-					// If the destination sandbox has to be restarted before the new device has been saved, this is the
-					// state it's given.
+					// The new device is created with the source's state (see create_plugin_device_async), which is also
+					// what it's given if the destination sandbox has to be restarted before it has been saved. (Unless
+					// the host has loaded a state into it while it was waiting: that's the one it gets.)
 					m.devices = m.devices.update_if_exists(new_dev_id, [&src_state](device dev) {
-						dev.last_saved_state = src_state;
-						dev.flags.value     &= ~client_device_flags::awaiting_source_state;
+						if (dev.last_saved_state->empty()) {
+							dev.last_saved_state = src_state;
+						}
+						dev.flags.value &= ~client_device_flags::awaiting_source_state;
 						return dev;
 					});
-					return create_plugin_device_async(std::move(m), fx, new_dev_id, *dst, m.plugins.at(plugin), wrapper);
+					return create_plugin_device_async(std::move(m), fx, new_dev_id, *dst, m.plugins.at(plugin), fn);
 				});
 				if (not_created) {
 					fn(create_failure(new_dev_id, *not_created));
@@ -1964,6 +1974,9 @@ auto gui_hide(ez::nort_t, id::device dev) -> void {
 	const auto m       = DATA_->model.read(ez::nort);
 	const auto& device = m.devices.at(dev);
 	const auto& sbox   = m.sandboxes.at(device.sbox);
+	if (!exists_remotely(device)) {
+		return; // Its sandbox doesn't have it, so it has no editor to hide.
+	}
 	sbox.service->enqueue(scuff::msg::in::device_gui_hide{dev.value});
 }
 
@@ -1972,6 +1985,9 @@ auto gui_show(ez::nort_t, id::device dev) -> void {
 	const auto m       = DATA_->model.read(ez::nort);
 	const auto& device = m.devices.at(dev);
 	const auto& sbox   = m.sandboxes.at(device.sbox);
+	if (!exists_remotely(device)) {
+		return; // Its sandbox doesn't have it, so there's no editor to show.
+	}
 	sbox.service->enqueue(scuff::msg::in::device_gui_show{dev.value});
 }
 
@@ -2016,6 +2032,10 @@ auto get_value_async(ez::nort_t, id::device dev_id, idx::param param, return_dou
 	const auto wrapper = [group = sbox.group, fn](request_result<double> value) -> void {
 		ui::enqueue(ez::nort, group, [value, fn](const group_ui&){ fn(value); });
 	};
+	if (!exists_remotely(device)) {
+		wrapper(std::unexpected{not_in_sandbox_error(m, device)});
+		return;
+	}
 	const auto callback = sbox.service->return_buffers.doubles.put(wrapper, request_deadline(REQUEST_TIMEOUT_MS));
 	sbox.service->enqueue(scuff::msg::in::get_param_value{dev_id.value, param.value, callback});
 }
@@ -2035,6 +2055,9 @@ auto get_value(ez::nort_t, id::device dev_id, idx::param param) -> double {
 	const auto m        = DATA_->model.read(ez::nort);
 	const auto& device  = m.devices.at(dev_id);
 	const auto& sbox    = m.sandboxes.at(device.sbox);
+	if (!exists_remotely(device)) {
+		throw std::runtime_error(std::format("The device couldn't provide the value. {}", to_string(not_in_sandbox_error(m, device))));
+	}
 	const auto deadline = request_deadline(REQUEST_TIMEOUT_MS);
 	const auto callback = sbox.service->return_buffers.doubles.put(bso.make_fn(), deadline);
 	sbox.service->enqueue(scuff::msg::in::get_param_value{dev_id.value, param.value, callback});
@@ -2144,6 +2167,10 @@ auto get_value_text_async(ez::nort_t, id::device dev_id, idx::param param, doubl
 			fn(owned.transform([](const std::string& t) { return std::string_view{t}; }));
 		});
 	};
+	if (!exists_remotely(dev)) {
+		wrapper(std::unexpected{not_in_sandbox_error(m, dev)});
+		return;
+	}
 	const auto callback = sbox.service->return_buffers.strings.put(wrapper, request_deadline(REQUEST_TIMEOUT_MS));
 	sbox.service->enqueue(scuff::msg::in::get_param_value_text{dev_id.value, param.value, value, callback});
 }
@@ -2154,6 +2181,9 @@ auto get_value_text(ez::nort_t, id::device dev_id, idx::param param, double valu
 	const auto m        = DATA_->model.read(ez::nort);
 	const auto& dev     = m.devices.at(dev_id);
 	const auto& sbox    = m.sandboxes.at(dev.sbox);
+	if (!exists_remotely(dev)) {
+		throw std::runtime_error(std::format("The device couldn't provide the value text. {}", to_string(not_in_sandbox_error(m, dev))));
+	}
 	// The text is allowed to be empty. We know the reply arrived because the result is set.
 	const auto deadline = request_deadline(REQUEST_TIMEOUT_MS);
 	const auto callback = sbox.service->return_buffers.strings.put(bso.make_fn<request_result<std::string_view>>(), deadline);
@@ -2205,15 +2235,43 @@ auto check_state_size(const scuff::bytes& state) -> void {
 	}
 }
 
+[[nodiscard]] static
+// A device which its running sandbox doesn't have, and hasn't been asked to make (see exists_remotely), can't be given a
+// state now. The state is kept instead, as the device's saved state: it's what save returns, and the device is created
+// with it if it's created later (when a scan finds its plugin, or its sandbox is restarted.) Returns false, and keeps
+// nothing, for a device which its sandbox has (or has been asked to make), which the state has to be sent to, and for a
+// sandbox which isn't running, which fails the request as usual.
+auto keep_state_for_later(ez::nort_t, id::device dev_id, const scuff::bytes& state) -> bool {
+	auto kept = false;
+	transact([dev_id, &state, &kept](model&& m, effects&) {
+		auto dev = m.devices.at(dev_id);
+		if (exists_remotely(dev) || not_in_sandbox_error(m, dev) == request_error::sandbox_not_running) {
+			return m;
+		}
+		dev.last_saved_state = state;
+		m.devices = m.devices.insert(dev);
+		kept      = true;
+		return m;
+	});
+	return kept;
+}
+
 static
 auto load_async(ez::nort_t, id::device dev_id, const scuff::bytes& state, return_load_device_result fn) -> void {
 	check_state_size(state);
+	const auto group = [dev_id] {
+		const auto m = DATA_->model.read(ez::nort);
+		return m.sandboxes.at(m.devices.at(dev_id).sbox).group;
+	}();
+	if (keep_state_for_later(ez::nort, dev_id, state)) {
+		ui::enqueue(ez::nort, group, [fn](const group_ui&){ fn(load_device_result{}); });
+		return;
+	}
 	const auto m    = DATA_->model.read(ez::nort);
 	const auto& dev = m.devices.at(dev_id);
 	// The return callback will be called in the poll thread so this wrapper
 	// is to pass it back to the UI thread to be called there instead.
-	const auto sbox    = m.sandboxes.at(dev.sbox);
-	const auto wrapper = [group = sbox.group, fn](load_device_result result) {
+	const auto wrapper = [group, fn](load_device_result result) {
 		ui::enqueue(ez::nort, group, [result, fn](const group_ui&){ fn(result); });
 	};
 	load_async(ez::nort, m, dev, state, wrapper);
@@ -2302,6 +2360,9 @@ auto restart(ez::nort_t, id::sandbox sbox_id, const std::filesystem::path& sbox_
 			const auto dev      = m.devices.at(dev_id);
 			const auto plugin   = m.plugins.at(dev.plugin);
 			const auto plugfile = m.plugfiles.at(plugin.plugfile);
+			// The device is created with the state it last saved, before the sandbox is activated (see queue_activation
+			// below), so it never processes anything with the plugin's default state. Its creation is reported once the
+			// state has been loaded.
 			const auto with_created_device = [dev_id](create_device_result result) {
 				if (!result && result.error().error == request_error::sandbox_not_running) {
 					// The new process has stopped too (or it has been restarted again.) That's reported some other way.
@@ -2313,28 +2374,22 @@ auto restart(ez::nort_t, id::sandbox sbox_id, const std::filesystem::path& sbox_
 					return;
 				}
 				const auto sbox = m.sandboxes.at(dev->sbox);
-				ui::on_device_late_create(ez::nort, sbox, result);
-				if (!result) {
+				// A device which was created, but whose state couldn't be loaded, has still been restored, with the
+				// plugin's default state.
+				const auto created = result || has_remote(*dev);
+				ui::on_device_late_create(ez::nort, sbox, created ? create_device_result{dev_id} : result);
+				if (!created) {
 					ui::error(ez::nort, sbox, std::format("Failed to restore device {} after sandbox restart.", dev_id.value));
 					return;
 				}
-				// A device which has never been saved has nothing to load. Most plugins consider an empty state to be an error.
-				if (!dev->last_saved_state->empty()) {
-					const auto on_loaded = [dev_id, sbox_id = sbox.id](load_device_result loaded) {
-						if (loaded || loaded.error() == request_error::sandbox_not_running) {
-							// A process which has stopped (or has been restarted again) is reported some other way.
-							return;
-						}
-						const auto m = DATA_->model.read(ez::nort);
-						if (const auto sbox = m.sandboxes.find(sbox_id)) {
-							ui::error(ez::nort, *sbox, std::format("Failed to restore the state of device {} after sandbox restart: {}", dev_id.value, to_string(loaded.error())));
-						}
-					};
-					std::ignore = load_async(ez::nort, m, *dev, *dev->last_saved_state, on_loaded);
+				if (!result) {
+					ui::error(ez::nort, sbox, std::format("Failed to restore the state of device {} after sandbox restart: {}", dev_id.value, to_string(result.error().error)));
 				}
 			};
 			fx.add([service = new_service, gs = group.service, dev, path = *plugfile.path, has_gui = plugin.has_gui, with_created_device] {
-				send_device_create(*service, dev.id, dev.type, path, dev.plugin_ext_id, has_gui, with_created_device);
+				// (A device which has never been saved has nothing to load. Most plugins consider an empty state to be an
+				// error.)
+				send_device_create(*service, dev.id, dev.type, path, dev.plugin_ext_id, has_gui, *dev.last_saved_state, with_created_device);
 				// Whatever the host told the old device, the new one is told too.
 				send_device_settings(*service, dev);
 				// And it's where the transport is now, as if it had been there all along. (The sandbox moves the
@@ -2385,6 +2440,9 @@ auto restart(ez::nort_t, id::sandbox sbox_id, const std::filesystem::path& sbox_
 [[nodiscard]] static
 auto load(ez::nort_t, id::device dev_id, const scuff::bytes& bytes) -> load_device_result {
 	check_state_size(bytes);
+	if (keep_state_for_later(ez::nort, dev_id, bytes)) {
+		return {};
+	}
 	blocking_sandbox_operation<load_device_result> bso;
 	// The callback is called by the poll thread. Nobody would be calling ui_update while we wait.
 	const auto m       = DATA_->model.read(ez::nort);
@@ -2404,6 +2462,13 @@ auto save(ez::nort_t, id::device dev_id) -> scuff::bytes {
 	const auto m    = DATA_->model.read(ez::nort);
 	const auto& dev = m.devices.at(dev_id);
 	const auto sbox = m.sandboxes.at(dev.sbox);
+	if (!exists_remotely(dev)) {
+		const auto state = local_state(m, dev);
+		if (!state) {
+			throw std::runtime_error(std::format("The device couldn't be saved. {}", to_string(state.error())));
+		}
+		return *state;
+	}
 	auto fn         = bso.make_fn<const request_result<scuff::bytes>&>();
 	auto wrapper_fn = [dev_id = dev.id, fn](const request_result<scuff::bytes>& state){
 		// If there's no new state, the one we have is kept.

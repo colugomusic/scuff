@@ -1,7 +1,9 @@
 // Tests which start real sandbox processes and run the test plugin (client/test/plugin) in them.
 
 #include "test-utils.hpp"
+#include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <tuple>
 
@@ -661,7 +663,7 @@ TEST_CASE("scanning again doesn't make a second copy of everything") {
 	// Scan the same files again.
 	bool complete = false;
 	auto ui = test::make_general_ui();
-	ui.on_scan_complete = [&complete] { complete = true; };
+	ui.on_scan_complete = [&complete](bool) { complete = true; };
 	REQUIRE_NOTHROW(scuff::scan(test::scan_exe_path(), {}));
 	REQUIRE(test::wait_until([&] { scuff::ui_update(ui); return complete; }, std::chrono::seconds(60)));
 	CHECK(scuff::get_working_plugins().size() == count_before);
@@ -678,7 +680,7 @@ TEST_CASE("a plugin which is found after a device asked for it is created late")
 	CHECK(!dev.has_value());
 	bool complete = false;
 	auto ui = test::make_general_ui();
-	ui.on_scan_complete = [&complete] { complete = true; };
+	ui.on_scan_complete = [&complete](bool) { complete = true; };
 	REQUIRE_NOTHROW(scuff::scan(test::scan_exe_path(), {scuff::scan_flags::retry_failed_devices}));
 	REQUIRE(test::wait_until([&] { scuff::ui_update(ui); return complete; }, std::chrono::seconds(60)));
 	CHECK(!scuff::was_created_successfully(scuff::device_id(dev)));
@@ -694,4 +696,166 @@ TEST_CASE("the host is told when a sandbox has started") {
 	scuff::ui_update(rig.group.id(), ui);
 	REQUIRE(started.size() == 1);
 	CHECK(started[0] == sbox);
+}
+
+namespace {
+
+// Processes until the device's output settles at `expected`. Says whether any cycle on the way had the output which the
+// test plugin makes with its default state (a gain of 1, with an input of 1.)
+[[nodiscard]]
+auto settles_without_default_state(test::host* host, scuff::id::device dev, float expected, bool* saw_default) -> bool {
+	return host->process_until([&] {
+		const auto& out = host->output(dev);
+		if (std::ranges::any_of(out, [](float f) { return f == doctest::Approx(1.0f); })) {
+			*saw_default = true;
+		}
+		return !out.empty() && std::ranges::all_of(out, [expected](float f) { return f == doctest::Approx(expected); });
+	});
+}
+
+} // namespace
+
+TEST_CASE("a device which a restarted sandbox makes again never plays with the plugin's default state") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	set_gain(&host, dev.id(), 0.5);
+	REQUIRE(settles_at(&host, dev.id(), 0.5f));
+	// So that it's restored with this state.
+	std::ignore = scuff::save(dev.id());
+	test::kill_all_sandboxes();
+	REQUIRE(test::wait_until([&] { return !scuff::is_running(sbox); }));
+	bool restored = false;
+	auto ui = test::make_group_ui();
+	ui.on_device_late_create = [&](scuff::create_device_result r) { restored = r.has_value(); };
+	REQUIRE_NOTHROW(scuff::restart(sbox, test::sbox_exe_path()));
+	bool saw_default = false;
+	REQUIRE(settles_without_default_state(&host, dev.id(), 0.5f, &saw_default));
+	CHECK(!saw_default);
+	REQUIRE(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return restored; }));
+}
+
+TEST_CASE("a duplicate never plays with the plugin's default state") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto src  = scuff::managed_device{make_device(sbox)};
+	test::host host{rig.group.id()};
+	host.add(src.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	set_gain(&host, src.id(), 0.5);
+	REQUIRE(settles_at(&host, src.id(), 0.5f));
+	std::optional<scuff::create_device_result> result;
+	const auto dup = scuff::managed_device{scuff::duplicate_async(src.id(), sbox, [&](scuff::create_device_result r) { result = r; })};
+	host.add(dup.id(), 1.0f);
+	bool saw_default = false;
+	REQUIRE(settles_without_default_state(&host, dup.id(), 0.5f, &saw_default));
+	CHECK(!saw_default);
+	const auto ui = test::make_group_ui();
+	REQUIRE(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return result.has_value(); }));
+	CHECK(result->has_value());
+}
+
+TEST_CASE("a group can't be activated at a sample rate which isn't a positive number") {
+	rig rig;
+	CHECK_THROWS(scuff::activate(rig.group.id(), 0.0));
+	CHECK_THROWS(scuff::activate(rig.group.id(), -44100.0));
+	CHECK_THROWS(scuff::activate(rig.group.id(), std::numeric_limits<double>::quiet_NaN()));
+	CHECK_THROWS(scuff::activate(rig.group.id(), std::numeric_limits<double>::infinity()));
+	CHECK_NOTHROW(scuff::activate(rig.group.id(), test::SAMPLE_RATE));
+}
+
+TEST_CASE("asking about a device which its sandbox doesn't have fails straight away, and doesn't bother the sandbox") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{scuff::device_id(scuff::create_device(sbox, scuff::plugin_type::clap, {"no.such.plugin"}))};
+	std::vector<std::string> errors;
+	auto ui = test::make_group_ui();
+	ui.on_sbox_error = [&errors](scuff::id::sandbox, std::string_view error) { errors.emplace_back(error); };
+	CHECK_THROWS(std::ignore = scuff::get_value(dev.id(), {0}));
+	CHECK_THROWS(std::ignore = scuff::get_value_text(dev.id(), {0}, 0.5));
+	CHECK_THROWS(std::ignore = scuff::save(dev.id()));
+	CHECK_NOTHROW(scuff::gui_show(dev.id()));
+	CHECK_NOTHROW(scuff::gui_hide(dev.id()));
+	std::optional<scuff::request_result<double>> value;
+	std::optional<scuff::request_result<std::string>> text;
+	std::optional<scuff::request_result<scuff::bytes>> state;
+	scuff::get_value_async(dev.id(), {0}, [&](scuff::request_result<double> r) { value = r; });
+	scuff::get_value_text_async(dev.id(), {0}, 0.5, [&](scuff::request_result<std::string_view> r) { text = r.transform([](std::string_view t) { return std::string{t}; }); });
+	scuff::save_async(dev.id(), [&](const scuff::request_result<scuff::bytes>& r) { state = r; });
+	REQUIRE(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return value && text && state; }));
+	CHECK(value->error() == scuff::request_error::plugin_not_found);
+	CHECK(text->error() == scuff::request_error::plugin_not_found);
+	CHECK(state->error() == scuff::request_error::plugin_not_found);
+	// A round trip: the sandbox handles messages in order, so any error it had has arrived by the time this returns.
+	const auto other = scuff::managed_device{make_device(sbox)};
+	std::ignore = scuff::save(other.id());
+	scuff::ui_update(rig.group.id(), ui);
+	CHECK(errors.empty());
+}
+
+TEST_CASE("a scan which is stopped by another one says that it didn't complete, and the other one says it did") {
+	test::ensure_scanned();
+	std::vector<bool> completions;
+	int started = 0;
+	auto ui = test::make_general_ui();
+	ui.on_scan_started  = [&started] { started++; };
+	ui.on_scan_complete = [&completions](bool completed) { completions.push_back(completed); };
+	REQUIRE_NOTHROW(scuff::scan(test::scan_exe_path(), {}));
+	REQUIRE_NOTHROW(scuff::scan(test::scan_exe_path(), {}));
+	REQUIRE(test::wait_until([&] { scuff::ui_update(ui); return completions.size() == 2; }, std::chrono::seconds(60)));
+	CHECK(started == 2);
+	CHECK(completions[0] == false);
+	CHECK(completions[1] == true);
+}
+
+// This one starts the library again, which forgets every plugin which was scanned, so it can have a device whose plugin
+// isn't known yet, and then find it.
+TEST_CASE("a state loaded into a device whose plugin isn't known yet is kept, and the device is created with it when the plugin is found") {
+	scuff::bytes state;
+	{
+		rig rig;
+		const auto sbox = rig.add_sandbox();
+		const auto dev  = scuff::managed_device{make_device(sbox)};
+		test::host host{rig.group.id()};
+		host.add(dev.id(), 1.0f);
+		scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+		set_gain(&host, dev.id(), 0.5);
+		REQUIRE(settles_at(&host, dev.id(), 0.5f));
+		state = scuff::save(dev.id());
+	}
+	scuff::shutdown();
+	scuff::init();
+	REQUIRE(!scuff::find(scuff::ext::id::plugin{test::GAIN_PLUGIN}));
+	const auto group   = scuff::managed_group{scuff::create_group(nullptr)};
+	const auto sbox    = scuff::managed_sandbox{scuff::create_sandbox(group.id(), test::sbox_exe_path())};
+	const auto created = scuff::create_device(sbox.id(), scuff::plugin_type::clap, {test::GAIN_PLUGIN});
+	REQUIRE(!created.has_value());
+	REQUIRE(created.error().error == scuff::request_error::plugin_not_found);
+	const auto dev = scuff::managed_device{scuff::device_id(created)};
+	// It has no state yet.
+	CHECK_THROWS(std::ignore = scuff::save(dev.id()));
+	REQUIRE(scuff::load(dev.id(), state).has_value());
+	CHECK(scuff::save(dev.id()) == state);
+	std::vector<std::string> errors;
+	std::optional<scuff::create_device_result> late;
+	auto group_ui = test::make_group_ui();
+	group_ui.on_sbox_error         = [&errors](scuff::id::sandbox, std::string_view error) { errors.emplace_back(error); };
+	group_ui.on_device_late_create = [&late](scuff::create_device_result r) { late = r; };
+	std::optional<bool> completed;
+	auto general_ui = test::make_general_ui();
+	general_ui.on_scan_complete = [&completed](bool c) { completed = c; };
+	REQUIRE_NOTHROW(scuff::scan(test::scan_exe_path(), {scuff::scan_flags::retry_failed_devices}));
+	REQUIRE(test::wait_until([&] { scuff::ui_update(general_ui); return completed.has_value(); }, std::chrono::seconds(60)));
+	CHECK(*completed);
+	REQUIRE(test::wait_until([&] { scuff::ui_update(group.id(), group_ui); return late.has_value(); }));
+	REQUIRE(late->has_value());
+	test::host host{group.id()};
+	host.add(dev.id(), 1.0f);
+	scuff::activate(group.id(), test::SAMPLE_RATE);
+	CHECK(settles_at(&host, dev.id(), 0.5f));
+	scuff::ui_update(group.id(), group_ui);
+	CHECK(errors.empty());
 }

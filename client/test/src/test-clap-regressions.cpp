@@ -246,7 +246,7 @@ TEST_CASE("a scan with a scanner which doesn't exist still finishes") {
 	bool complete = false;
 	bool error    = false;
 	auto ui = test::make_general_ui();
-	ui.on_scan_complete = [&] { complete = true; };
+	ui.on_scan_complete = [&](bool) { complete = true; };
 	ui.on_scan_error    = [&](std::string_view) { error = true; };
 	REQUIRE_NOTHROW(scuff::scan("/this/scanner/does/not/exist", {}));
 	REQUIRE(test::wait_until([&] { scuff::ui_update(ui); return complete; }));

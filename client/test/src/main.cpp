@@ -83,7 +83,7 @@ auto make_empty_ui_reporter() -> scuff::general_ui {
 	ui.on_plugfile_scanned = [](scuff::id::plugfile pf) {};
 	ui.on_plugin_broken = [](scuff::id::plugin plugin) {};
 	ui.on_plugin_scanned = [](scuff::id::plugin plugin) {};
-	ui.on_scan_complete = [] {};
+	ui.on_scan_complete = [](bool) {};
 	ui.on_scan_error = [](std::string_view err) {};
 	ui.on_scan_started = [] {};
 	ui.on_scan_warning = [](std::string_view warning) {};
@@ -104,7 +104,7 @@ TEST_CASE("reload failed device" * doctest::skip(!test::external_plugins_enabled
 	bool scanning_done = false;
 	bool device_late_created = false;
 	auto ui = make_empty_ui_reporter();
-	ui.on_scan_complete = [&scanning_done] { scanning_done = true; };
+	ui.on_scan_complete = [&scanning_done](bool) { scanning_done = true; };
 	while (!scanning_done) {
 		REQUIRE_NOTHROW(scuff::ui_update(ui));
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -148,7 +148,7 @@ TEST_CASE("synchronous device duplication" * doctest::skip(!test::external_plugi
 //TEST_CASE("finish scanning") {
 //	bool done = false;
 //	auto ui = make_empty_ui_reporter();
-//	ui.on_scan_complete = [&done] { done = true; };
+//	ui.on_scan_complete = [&done](bool) { done = true; };
 //	while (!done) {
 //		scuff::ui_update(ui);
 //		std::this_thread::sleep_for(std::chrono::milliseconds(100));

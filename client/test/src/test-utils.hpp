@@ -53,7 +53,7 @@ auto make_general_ui() -> scuff::general_ui {
 	ui.on_plugfile_scanned = [](scuff::id::plugfile) {};
 	ui.on_plugin_broken   = [](scuff::id::plugin) {};
 	ui.on_plugin_scanned  = [](scuff::id::plugin) {};
-	ui.on_scan_complete   = [] {};
+	ui.on_scan_complete   = [](bool) {};
 	ui.on_scan_error      = [](std::string_view) {};
 	ui.on_scan_started    = [] {};
 	ui.on_scan_warning    = [](std::string_view) {};
@@ -69,7 +69,7 @@ auto ensure_scanned() -> void {
 	}
 	bool complete = false;
 	auto ui = make_general_ui();
-	ui.on_scan_complete = [&complete] { complete = true; };
+	ui.on_scan_complete = [&complete](bool) { complete = true; };
 	REQUIRE_NOTHROW(scuff::scan(scan_exe_path(), {}));
 	const auto deadline = clock::now() + std::chrono::seconds(60);
 	while (!complete && clock::now() < deadline) {
@@ -93,7 +93,7 @@ inline
 auto scan_vst3() -> void {
 	bool complete = false;
 	auto ui = make_general_ui();
-	ui.on_scan_complete = [&complete] { complete = true; };
+	ui.on_scan_complete = [&complete](bool) { complete = true; };
 	REQUIRE_NOTHROW(scuff::scan(scan_exe_path(), {}, {TEST_VST3_PLUGIN_DIR}));
 	const auto deadline = clock::now() + std::chrono::seconds(60);
 	while (!complete && clock::now() < deadline) {
