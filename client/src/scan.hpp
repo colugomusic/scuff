@@ -449,10 +449,10 @@ auto retry_failed_devices(effects& fx, model&& m, const scuff::plugin& plugin, s
 		dev.creation_callback = {};
 		dev.flags.value      |= client_device_flags::create_sent;
 		m.devices = m.devices.insert(dev);
-		fx.add([service = sbox->service, dev_id = dev.id, type = dev.type, path = *plugfile.path, ext_id = plugin.ext_id, fn] {
+		fx.add([service = sbox->service, dev_id = dev.id, type = dev.type, path = *plugfile.path, ext_id = plugin.ext_id, has_gui = plugin.has_gui, fn] {
 			const auto on_fail  = [fn, dev_id](request_error error) { fn(std::unexpected{create_device_error{dev_id, error}}); };
 			const auto callback = service->return_buffers.device_create_results.put({fn, on_fail}, request_deadline(CREATE_REQUEST_TIMEOUT_MS));
-			service->enqueue(msg::in::device_create{dev_id.value, type, path, ext_id.value, callback});
+			service->enqueue(msg::in::device_create{dev_id.value, type, path, ext_id.value, has_gui, callback});
 		});
 	}
 	return std::move(m);

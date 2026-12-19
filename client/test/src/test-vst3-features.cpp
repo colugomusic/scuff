@@ -191,3 +191,31 @@ TEST_CASE("vst3 features: the transport's positions wrap around the loop, and th
 	}
 	CHECK(r.value(PARAM_VIOLATIONS) == 0.0);
 }
+
+// The plugin's buffers are made again when its buses change (kIoChanged) and when it's reloaded (kReloadComponent.) The
+// transport the client sent last time still holds afterwards: the client doesn't have to send it again.
+TEST_CASE("vst3 features: the transport carries on when the plugin's buses change, or it's reloaded") {
+	using namespace scuff::events;
+	static constexpr auto PARAM_PORTS   = scuff::idx::param{4};
+	static constexpr auto PARAM_RELOAD  = scuff::idx::param{19};
+	static constexpr auto PARAM_CREATED = scuff::idx::param{20};
+	running_rig r;
+	r.send(make_transport(transport_flags_has_tempo | transport_flags_has_beats_timeline | transport_flags_is_playing, 120.0, 4.0));
+	REQUIRE(r.sees([&] { return r.tempo() == doctest::Approx(120.0) && r.transport() == 1; }));
+	SUBCASE("the buses change") {
+		r.send(test::make_param_event(r.dev.id(), PARAM_PORTS.value, 2.0).event);
+		REQUIRE(r.sees([&] { return scuff::get_port_info(r.dev.id()).audio_output_port_count == 2; }));
+	}
+	SUBCASE("it's reloaded") {
+		const auto created = [&] { return r.value(PARAM_CREATED); };
+		const auto before  = created();
+		r.send(test::make_param_event(r.dev.id(), PARAM_RELOAD.value, 1.0).event);
+		REQUIRE(r.sees([&] { return created() > before; }));
+	}
+	// The new buffers have been processed a few times, and the plugin still sees the transport playing.
+	const auto beats_before = r.beats();
+	CHECK(r.sees([&] { return r.beats() > beats_before + 0.1; }));
+	CHECK(r.tempo() == doctest::Approx(120.0));
+	CHECK(r.transport() == 1);
+	CHECK(r.value(PARAM_VIOLATIONS) == 0.0);
+}

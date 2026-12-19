@@ -558,6 +558,29 @@ TEST_CASE("note routing: MIDI 2.0 to a port which doesn't support it") {
 	CHECK(route({note_dialects::midi2}, native));
 }
 
+TEST_CASE("vst3 parameters: a stepped parameter's normalized value is the step VST3 makes of it") {
+	scuff::param_info stepped{};
+	stepped.step_count = 3;
+	// Each step has an equal share of 0..1 (ToDiscrete in the VST3 SDK.)
+	CHECK(vst3::from_normalized(stepped, 0.0) == 0.0);
+	CHECK(vst3::from_normalized(stepped, 0.24) == 0.0);
+	CHECK(vst3::from_normalized(stepped, 0.25) == 1.0);
+	CHECK(vst3::from_normalized(stepped, 0.5) == 2.0);
+	CHECK(vst3::from_normalized(stepped, 0.99) == 3.0);
+	CHECK(vst3::from_normalized(stepped, 1.0) == 3.0);
+	// Nonsense is the first step.
+	CHECK(vst3::from_normalized(stepped, std::nan("")) == 0.0);
+	// A step goes to the plugin as step / step_count, and comes back as the same step.
+	for (uint32_t steps : {1u, 2u, 3u, 7u, 1000u}) {
+		stepped.step_count = steps;
+		for (uint32_t step = 0; step <= steps; step++) {
+			CHECK(vst3::from_normalized(stepped, vst3::to_normalized(stepped, double(step))) == double(step));
+		}
+	}
+	scuff::param_info continuous{};
+	CHECK(vst3::from_normalized(continuous, 0.3) == doctest::Approx(0.3));
+}
+
 // This needs a specific commercial plugin to be installed in a specific place. It's skipped if it isn't there.
 static const auto SATURN_PATH = std::filesystem::path{"C:\\Program Files\\Common Files\\CLAP\\FabFilter Saturn 2.clap"};
 

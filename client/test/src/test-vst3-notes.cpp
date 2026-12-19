@@ -383,3 +383,62 @@ TEST_CASE("vst3 notes: pressure is a poly pressure event") {
 	CHECK(r.settles_at(0.875f));
 	CHECK(r.violations() == 0.0);
 }
+
+// VST3 plugins don't get MIDI channel mode messages (they aren't events, and plugins don't map them to parameters), so
+// the host ends the notes itself.
+TEST_CASE("vst3 notes: MIDI All Notes Off and All Sound Off end the notes on their channel") {
+	synth_rig r;
+	r.send(note_on(60, 0.5, -1, 0, 0));
+	r.send(note_on(62, 0.25, 5, 0, 0));
+	r.send(midi(0x91, 64, 127));
+	CHECK(r.settles_at(1.75f));
+	REQUIRE(r.holds(3));
+	SUBCASE("All Notes Off (CC 123)") {
+		r.send(midi(0xB0, 123, 0));
+	}
+	SUBCASE("All Sound Off (CC 120)") {
+		r.send(midi(0xB0, 120, 0));
+	}
+	SUBCASE("All Notes Off in MIDI 2.0 (UMP message type 4)") {
+		scuff::events::midi2 e{};
+		e.header.event_type = scuff::events::type::midi2;
+		e.data[0]           = (0x4u << 28) | (0xB0u << 16) | (123u << 8);
+		r.send(e);
+	}
+	// Only the note on channel 1 is left.
+	CHECK(r.settles_at(1.0f));
+	CHECK(r.holds(1));
+	r.send(midi(0xB1, 123, 0));
+	CHECK(r.settles_at(0.0f));
+	CHECK(r.holds(0));
+	CHECK(r.violations() == 0.0);
+}
+
+// The host gives a note which comes without an ID one of its own. The client's IDs can be anything, including one the
+// host has given a note.
+TEST_CASE("vst3 notes: a note ID of the client's which the host has also given a note only means the client's note") {
+	synth_rig r;
+	// The host gives this one the first of its IDs.
+	r.send(note_on(60, 0.5));
+	CHECK(r.settles_at(0.5f));
+	// The client's note with the same ID.
+	static constexpr auto FIRST_HOST_NOTE_ID = 0x40000000;
+	r.send(note_on(62, 0.25, FIRST_HOST_NOTE_ID));
+	CHECK(r.settles_at(0.75f));
+	// Its note off ends the client's note, not the host's.
+	r.send(note_off(62, FIRST_HOST_NOTE_ID));
+	CHECK(r.settles_at(0.5f));
+	CHECK(r.holds(1));
+	r.send(note_off(60));
+	CHECK(r.settles_at(0.0f));
+	SUBCASE("and the host doesn't give a note an ID which one of the client's notes has") {
+		r.send(note_on(64, 0.25, FIRST_HOST_NOTE_ID + 1));
+		r.send(note_on(65, 0.5)); // The host would have given it FIRST_HOST_NOTE_ID + 1.
+		CHECK(r.settles_at(0.75f));
+		r.send(note_off(64, FIRST_HOST_NOTE_ID + 1));
+		CHECK(r.settles_at(0.5f));
+		r.send(note_off(65));
+		CHECK(r.settles_at(0.0f));
+	}
+	CHECK(r.violations() == 0.0);
+}

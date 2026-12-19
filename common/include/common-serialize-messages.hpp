@@ -43,6 +43,7 @@ auto deserialize<scuff::msg::in::device_create>(std::span<const std::byte>* byte
 	deserialize(bytes, &msg->type);
 	deserialize(bytes, &msg->plugfile_path);
 	deserialize(bytes, &msg->plugin_id);
+	deserialize(bytes, &msg->has_gui);
 	deserialize(bytes, &msg->callback);
 }
 
@@ -169,6 +170,7 @@ auto serialize<scuff::msg::in::device_create>(const scuff::msg::in::device_creat
 	serialize(msg.type, bytes);
 	serialize(msg.plugfile_path, bytes);
 	serialize(std::string_view{msg.plugin_id}, bytes);
+	serialize(msg.has_gui, bytes);
 	serialize(msg.callback, bytes);
 }
 

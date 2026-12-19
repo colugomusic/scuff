@@ -236,17 +236,25 @@ struct midi_mapping {
 // A note which the plugin is holding, as far as the host knows. VST3 addresses a note's expressions (and its note off)
 // by its note ID, but scuff's events can address a note by its port, channel and key instead, so the host has to know
 // the ID of each note it has started.
+//
+// The host gives every note it starts an ID of its own, which is the one the plugin knows it by, whether or not the
+// client gave it one. The client's IDs can be anything, so if they went to the plugin as they are, one could be the same
+// as an ID the host gave a note which came without one, and the plugin would have two notes with the same ID. The client
+// never hears of the host's IDs: an event about the note which comes out of the plugin goes back to the client with
+// the client's ID, or if it didn't give it one, without an ID (see from_vst3.)
 struct active_note {
 	int16_t port;
 	int16_t channel;
 	int16_t key;
-	int32_t note_id;
-	// The client didn't give the note an ID, so the host gave it one. The client never hears of that ID: an event about
-	// the note which comes out of the plugin goes back to the client without it (see from_vst3.)
-	bool host_id = false;
+	int32_t note_id;   // The host's, which the plugin knows the note by.
+	int32_t client_id; // The client's, or -1 if it didn't give it one.
 };
 
 static constexpr size_t MAX_ACTIVE_NOTES = 1024;
+// The note IDs which the host gives notes start here, and go back here after the largest int32_t. (They're out of the
+// way of the ones clients usually use, which makes the plugin's output, and a plugin's log, easier to follow. It isn't
+// needed to keep them apart: the plugin never sees the client's IDs, see active_note.)
+static constexpr int32_t FIRST_HOST_NOTE_ID = 0x40000000;
 // The most VST3 events which the plugin is given in a cycle. (One of the host's events can become many: a note off with
 // wildcards is one for each note it's about.)
 static constexpr size_t CONVERTED_EVENTS = EVENT_PORT_SIZE * 2;
@@ -292,11 +300,11 @@ struct device_service_audio {
 	// The input events of this cycle, made into VST3 events, before they're sorted.
 	boost::container::static_vector<Steinberg::Vst::Event, CONVERTED_EVENTS> converted_events;
 	boost::container::static_vector<active_note, MAX_ACTIVE_NOTES> active_notes;
-	// The notes with IDs the host gave them which ended this cycle. What the plugin outputs about them in the same
-	// cycle (its note offs, if it passes notes through) still has to be given back to the client without those IDs.
-	boost::container::static_vector<active_note, MAX_ACTIVE_NOTES> ended_host_notes;
-	// The note IDs which the host gives the notes which come without one. (Out of the way of the ones the client gives.)
-	int32_t next_note_id = 0x40000000;
+	// The notes which ended this cycle. What the plugin outputs about them in the same cycle (its note offs, if it passes
+	// notes through) still has to be given back to the client with the client's IDs.
+	boost::container::static_vector<active_note, MAX_ACTIVE_NOTES> ended_notes;
+	// The next note ID for the host to give a note (see make_host_note_id.)
+	int32_t next_note_id = FIRST_HOST_NOTE_ID;
 	// The last transport event the client sent, and how many samples have been processed since the start of the cycle
 	// it came in (see make_process_context.)
 	std::optional<scuff::events::transport> transport;

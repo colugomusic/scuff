@@ -31,7 +31,7 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_cr
 	// (A device with this ID which is already there isn't this one, and mustn't be erased if this one fails.)
 	const auto existed = in_model();
 	try {
-		const auto dev = op::device_create(ez::main, app, msg.type, dev_id, msg.plugfile_path, msg.plugin_id);
+		const auto dev = op::device_create(ez::main, app, msg.type, dev_id, msg.plugfile_path, msg.plugin_id, msg.has_gui);
 		fu::debug_log("msg out -> device_flags");
 		fu::debug_log("msg out -> device_port_info");
 		fu::debug_log("msg out -> device_param_info");

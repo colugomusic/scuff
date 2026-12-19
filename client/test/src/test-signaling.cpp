@@ -96,12 +96,13 @@ TEST_CASE("slot_buffer: once closed, everything pending and everything put in la
 	CHECK(calls == std::vector<int>{1, 2});
 }
 
-TEST_CASE("serialization: device_create keeps its callback and its path") {
+TEST_CASE("serialization: device_create keeps its callback, its path and whether it has a GUI") {
 	scuff::msg::in::device_create in;
 	in.dev_id        = 7;
 	in.type          = scuff::plugin_type::clap;
 	in.plugfile_path = std::filesystem::path{u8"/some/K\u00f6nig/\u97f3.clap"};
 	in.plugin_id     = "some.plugin";
+	in.has_gui       = true;
 	in.callback      = 12;
 	const auto bytes = serialize(scuff::msg::in::msg{in});
 	scuff::msg::in::msg out;
@@ -110,6 +111,7 @@ TEST_CASE("serialization: device_create keeps its callback and its path") {
 	CHECK(result.dev_id == 7);
 	CHECK(result.plugfile_path == in.plugfile_path);
 	CHECK(result.plugin_id == "some.plugin");
+	CHECK(result.has_gui);
 	CHECK(result.callback == 12);
 }
 

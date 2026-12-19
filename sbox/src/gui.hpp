@@ -179,10 +179,12 @@ auto show(ez::main_t, sbox::app* app, scuff::id::device dev_id, edwin::fn::on_wi
 	// resized is kept at.)
 	edwin::set(wnd, edwin::size{static_cast<int>(result.width), static_cast<int>(result.height)});
 	edwin::set(wnd, edwin::resizable{result.resizable});
-	device.ui.window = wnd;
-	app->model.update(ez::main, [dev_id, wnd](model&& m){
-		m.devices = m.devices.update_if_exists(dev_id, [wnd](sbox::device dev) {
-			dev.ui.window = wnd;
+	device.ui.window    = wnd;
+	device.ui.on_closed = on_closed;
+	app->model.update(ez::main, [dev_id, wnd, on_closed](model&& m){
+		m.devices = m.devices.update_if_exists(dev_id, [wnd, on_closed](sbox::device dev) {
+			dev.ui.window    = wnd;
+			dev.ui.on_closed = on_closed;
 			return dev;
 		});
 		return m;

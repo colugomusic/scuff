@@ -1172,11 +1172,12 @@ auto create_failure(id::device dev_id, request_error error) -> create_device_res
 
 static
 // The device has to be marked as create_sent (in the same transaction which sends this.)
-auto send_device_create(sandbox_service& service, id::device dev_id, plugin_type type, const std::filesystem::path& path, ext::id::plugin ext_id, return_create_device_result return_fn) -> void {
+// `has_gui` is what the scanner found out about the plugin (scuff::plugin::has_gui.)
+auto send_device_create(sandbox_service& service, id::device dev_id, plugin_type type, const std::filesystem::path& path, ext::id::plugin ext_id, bool has_gui, return_create_device_result return_fn) -> void {
 	const auto on_fail  = [dev_id, return_fn](request_error error) { if (return_fn) { return_fn(create_failure(dev_id, error)); } };
 	// The request is given up on at its deadline. A blocking create_device waits for exactly as long (see create_deadline.)
 	const auto callback = service.return_buffers.device_create_results.put({return_fn, on_fail}, request_deadline(CREATE_REQUEST_TIMEOUT_MS));
-	service.enqueue(msg::in::device_create{dev_id.value, type, path, ext_id.value, callback});
+	service.enqueue(msg::in::device_create{dev_id.value, type, path, ext_id.value, has_gui, callback});
 }
 
 [[nodiscard]] static
@@ -1198,8 +1199,8 @@ auto create_plugin_device_async(model&& m, effects& fx, id::device dev_id, const
 	dev.flags.value |= client_device_flags::create_sent;
 	m = scuff::add_device_to_sandbox(std::move(m), {sbox.id}, dev.id);
 	m.devices = m.devices.insert(dev);
-	fx.add([service = sbox.service, dev_id = dev.id, type = plugin.type, path = *plugfile.path, ext_id = plugin.ext_id, return_fn] {
-		send_device_create(*service, dev_id, type, path, ext_id, return_fn);
+	fx.add([service = sbox.service, dev_id = dev.id, type = plugin.type, path = *plugfile.path, ext_id = plugin.ext_id, has_gui = plugin.has_gui, return_fn] {
+		send_device_create(*service, dev_id, type, path, ext_id, has_gui, return_fn);
 	});
 	return m;
 }
@@ -2208,8 +2209,8 @@ auto restart(ez::nort_t, id::sandbox sbox_id, const std::filesystem::path& sbox_
 					std::ignore = load_async(ez::nort, m, *dev, *dev->last_saved_state, on_loaded);
 				}
 			};
-			fx.add([service = new_service, dev, path = *plugfile.path, with_created_device] {
-				send_device_create(*service, dev.id, dev.type, path, dev.plugin_ext_id, with_created_device);
+			fx.add([service = new_service, dev, path = *plugfile.path, has_gui = plugin.has_gui, with_created_device] {
+				send_device_create(*service, dev.id, dev.type, path, dev.plugin_ext_id, has_gui, with_created_device);
 				// The sandbox handles messages in order, so these arrive after the device has been created (or failed to be.)
 				// Whatever the host told the old device, the new one is told too.
 				// Always, because the new process starts with the default, and zero (as often as possible) is an interval too.

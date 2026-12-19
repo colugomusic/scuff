@@ -167,10 +167,15 @@ auto restart(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 
 static
 // The plugin asked to be unloaded completely and loaded again (VST3's kReloadComponent.) Its editor has to be closed
-// first, because the plugin which made it is going. It's opened again afterwards, for the new plugin.
+// first, because the plugin which made it is going. It's opened again afterwards, for the new plugin, with what it was
+// opened with.
 auto reload(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 	const auto dev         = app->model.read(ez::main).devices.at(dev_id);
 	const auto editor_open = dev.ui.window != nullptr;
+	auto on_closed         = dev.ui.on_closed;
+	if (!on_closed.fn) {
+		on_closed.fn = []{};
+	}
 	gui::hide(ez::main, app, dev_id);
 	try {
 		vst3::reload(ez::main, app, dev_id);
@@ -179,7 +184,7 @@ auto reload(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 		app->msgs_out.lock()->push_back(scuff::msg::out::report_error{std::format("Device '{}' couldn't be reloaded: {}", *dev.name, err.what())});
 	}
 	if (editor_open && (app->model.read(ez::main).devices.at(dev_id).flags.value & device_flags::has_gui)) {
-		gui::show(ez::main, app, dev_id, {[]{}});
+		gui::show(ez::main, app, dev_id, on_closed);
 	}
 }
 
@@ -387,10 +392,12 @@ auto device_disconnect(ez::main_t, sbox::app* app, id::device out_dev_id, size_t
 }
 
 static
-auto device_create(ez::main_t, sbox::app* app, plugin_type type, id::device dev_id, const std::filesystem::path& plugfile_path, std::string_view plugin_id) -> sbox::device {
+// `has_gui` is what the scanner found out about the plugin, if there was a scan (there isn't in the test modes.) A VST3
+// device's GUI goes by it (see vst3::create_device.) A CLAP device finds out itself, which is quick.
+auto device_create(ez::main_t, sbox::app* app, plugin_type type, id::device dev_id, const std::filesystem::path& plugfile_path, std::string_view plugin_id, std::optional<bool> has_gui = std::nullopt) -> sbox::device {
 	if (type == plugin_type::clap || type == plugin_type::vst3) {
 		if (type == plugin_type::clap) { clap::create_device(ez::main, app, dev_id, plugfile_path, plugin_id); }
-		else                           { vst3::create_device(ez::main, app, dev_id, plugfile_path, plugin_id); }
+		else                           { vst3::create_device(ez::main, app, dev_id, plugfile_path, plugin_id, has_gui); }
 		app->model.update_publish(ez::main, [dev_id](model&& m){
 			m.device_processing_order = make_device_processing_order(m.devices);
 			return m;

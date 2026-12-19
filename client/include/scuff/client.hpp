@@ -220,6 +220,7 @@ struct group_ui {
 	scuff::on_device_flags_changed on_device_flags_changed;
 	scuff::on_device_ports_changed on_device_ports_changed;
 	// The device's latency (get_latency) has changed. It can change whenever the device is activated or restarted.
+	// Optional: unlike the other callbacks, this one can be left empty.
 	scuff::on_device_latency_changed on_device_latency_changed;
 	scuff::on_device_params_changed on_device_params_changed;
 	scuff::on_device_late_create on_device_late_create;

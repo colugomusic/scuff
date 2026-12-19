@@ -43,6 +43,9 @@ struct create_gui_result {
 
 struct device_ui {
 	edwin::window* window = nullptr;
+	// What gui::show was asked to call when the user closes the editor's window, kept so that the editor can be opened
+	// again the same way (see op::reload.)
+	edwin::fn::on_window_closed on_closed;
 };
 
 struct port_conn {
