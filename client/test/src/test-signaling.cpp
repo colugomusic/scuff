@@ -423,6 +423,33 @@ TEST_CASE("message queue: a message which makes no sense is dropped, and the one
 	CHECK(receiver.take_errors().empty());
 }
 
+TEST_CASE("message queue: the type of a dropped message is remembered, if it's a real one") {
+	static scuff::shm::msg_buffer ring;
+	const auto send    = [](const std::byte* bytes, size_t count) { return ring.write(bytes, count); };
+	const auto receive = [](std::byte* bytes, size_t count) { return ring.read(bytes, count); };
+	scuff::msg::sender<scuff::msg::in::msg> sender;
+	scuff::msg::receiver<scuff::msg::in::msg> receiver;
+	// An event message whose event is invalid (a midi event whose header says note_on.) The sender doesn't check.
+	scuff::events::midi midi{};
+	sender.enqueue(scuff::msg::in::event{1, midi});
+	sender.send(send);
+	// A message whose type doesn't exist.
+	const std::vector<std::byte> garbage(16, std::byte{0xFF});
+	const size_t garbage_size = garbage.size();
+	REQUIRE(ring.write(reinterpret_cast<const std::byte*>(&garbage_size), sizeof(garbage_size)) == sizeof(garbage_size));
+	REQUIRE(ring.write(garbage.data(), garbage.size()) == garbage.size());
+	sender.enqueue(scuff::msg::in::device_erase{2});
+	sender.send(send);
+	const auto received = receiver.receive(receive);
+	REQUIRE(received.size() == 1);
+	CHECK(std::get<scuff::msg::in::device_erase>(received[0]).dev_id == 2);
+	CHECK(receiver.take_errors().size() == 2);
+	const auto dropped = receiver.take_dropped_types();
+	REQUIRE(dropped.size() == 1);
+	CHECK(dropped[0] == scuff::msg::in::msg{scuff::msg::in::event{}}.index());
+	CHECK(receiver.take_dropped_types().empty());
+}
+
 TEST_CASE("serialization: a bool is one byte, and only 0 or 1") {
 	const auto msg = scuff::msg::out::msg{scuff::msg::out::device_editor_visible_changed{7, true, 1234}};
 	auto bytes = serialize(msg);

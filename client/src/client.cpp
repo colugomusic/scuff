@@ -238,6 +238,10 @@ auto write_input_events(ez::audio_t, const scuff::model& m, const scuff::group& 
 	// The events are written before the cycle starts, so they're in the next one.
 	const auto epoch = group.service->signaler.local->epoch + 1;
 	for (auto event : event_buffer) {
+		if (!scuff::is_valid(event.event)) {
+			// Dropped. The sandbox couldn't do anything with it, whichever way it went (see push_event.)
+			continue;
+		}
 		if (const auto t = std::get_if<scuff::events::transport>(&event.event)) {
 			// Remembered (by the poll thread), so that it can be given to the device again if its sandbox is restarted.
 			std::ignore = group.service->sent_transports.try_enqueue(sent_transport{event.device_id, *t, epoch, t->header.time});
@@ -505,10 +509,22 @@ auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_autos
 }
 
 static
+// Gives the result of a device creation to whoever asked for it. If nobody is waiting for it any more (the request timed
+// out, and they were told so), the device still exists, and its creation is reported through on_device_late_create.
+auto return_create_result(poll_t, const sandbox& sbox, size_t callback, create_device_result result) -> void {
+	if (call(sbox.service->return_buffers.device_create_results, callback, result)) {
+		return;
+	}
+	ui::on_device_late_create(poll, sbox, std::move(result));
+}
+
+static
 auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_create_fail& msg) -> void {
 	// The sandbox failed to create the remote device.
-	transact([&msg, &sbox](model&& m, effects&){
-		if (!is_current(m, sbox, {msg.dev_id})) {
+	auto still_wanted = false;
+	transact([&msg, &sbox, &still_wanted](model&& m, effects&){
+		still_wanted = is_current(m, sbox, {msg.dev_id});
+		if (!still_wanted) {
 			return m;
 		}
 		m.devices = m.devices.update_if_exists({msg.dev_id}, [](device dev) {
@@ -517,7 +533,12 @@ auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_creat
 		});
 		return set_error(std::move(m), {msg.dev_id}, msg.error.empty() ? "Failed to create remote device." : msg.error);
 	});
-	call(sbox.service->return_buffers.device_create_results, msg.callback, create_device_result{std::unexpect, create_device_error{{msg.dev_id}, request_error::failed}});
+	const auto result = create_device_result{std::unexpect, create_device_error{{msg.dev_id}, request_error::failed}};
+	if (!still_wanted) {
+		call(sbox.service->return_buffers.device_create_results, msg.callback, result);
+		return;
+	}
+	return_create_result(poll, sbox, msg.callback, result);
 }
 
 static
@@ -541,8 +562,10 @@ auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_creat
 	catch (const std::exception& err) {
 		// The device can't be used. The sandbox did make it though, so it has to be told to get rid of it. (The shared
 		// memory, if it was opened, is removed when `service` goes.)
-		transact([&msg, &sbox, &err](model&& m, effects&) {
-			if (!is_current(m, sbox, {msg.dev_id})) {
+		auto still_wanted = false;
+		transact([&msg, &sbox, &err, &still_wanted](model&& m, effects&) {
+			still_wanted = is_current(m, sbox, {msg.dev_id});
+			if (!still_wanted) {
 				return m;
 			}
 			m.devices = m.devices.update_if_exists({msg.dev_id}, [](device dev) {
@@ -553,7 +576,12 @@ auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_creat
 		});
 		sbox.service->enqueue(msg::in::device_erase{msg.dev_id});
 		ui::error(poll, sbox, std::format("Device {} couldn't be used: {}", msg.dev_id, err.what()));
-		call(sbox.service->return_buffers.device_create_results, msg.callback, create_device_result{std::unexpect, create_device_error{{msg.dev_id}, request_error::failed}});
+		const auto result = create_device_result{std::unexpect, create_device_error{{msg.dev_id}, request_error::failed}};
+		if (!still_wanted) {
+			call(sbox.service->return_buffers.device_create_results, msg.callback, result);
+			return;
+		}
+		return_create_result(poll, sbox, msg.callback, result);
 		return;
 	}
 	auto still_wanted = false;
@@ -577,7 +605,7 @@ auto msg_from_sandbox_(poll_t, const sandbox& sbox, const msg::out::device_creat
 		call(sbox.service->return_buffers.device_create_results, msg.callback, create_device_result{std::unexpect, create_device_error{{msg.dev_id}, request_error::failed}});
 		return;
 	}
-	call(sbox.service->return_buffers.device_create_results, msg.callback, create_device_result{id::device{msg.dev_id}});
+	return_create_result(poll, sbox, msg.callback, create_device_result{id::device{msg.dev_id}});
 }
 
 static
@@ -1053,8 +1081,10 @@ auto queue_activation(model&& m, effects& fx, id::sandbox sbox_id, const scuff::
 		return sbox;
 	});
 	fx.add([service = m.sandboxes.at(sbox_id).service, sr = group.sample_rate, mode = group.render_mode, activation] {
-		service->enqueue(scuff::msg::in::activate{sr, activation});
+		// The render mode first, so that the devices are activated in it. (The other way round, a VST3 device would be
+		// activated in the sandbox's default mode, then deactivated and activated again to change it.)
 		service->enqueue(scuff::msg::in::set_render_mode{mode});
+		service->enqueue(scuff::msg::in::activate{sr, activation});
 	});
 	return std::move(m);
 }
@@ -2035,6 +2065,10 @@ auto get_info(ez::nort_t, id::device dev_id, idx::param param) -> client_param_i
 
 static
 auto push_event(ez::nort_t, id::device dev, const scuff::event& event) -> void {
+	if (!scuff::is_valid(event)) {
+		// The sandbox would drop it (it can't do anything with it), so it's an error here and now, where the host can see it.
+		throw std::runtime_error("Invalid event: its header's event_type isn't its type's, or it's a sysex event bigger than MAX_SYSEX_SIZE.");
+	}
 	const auto m       = DATA_->model.read(ez::nort);
 	const auto& device = m.devices.at({dev});
 	if (!exists_remotely(device)) {

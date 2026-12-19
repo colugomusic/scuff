@@ -101,13 +101,39 @@ auto send_msgs_out(sbox::app* app) -> void {
 	}
 }
 
+// The longest the time between autosaves gets while they're failing, unless the device's own interval is longer.
+static constexpr auto MAX_AUTOSAVE_BACKOFF = std::chrono::minutes{5};
+// While they're failing, the time between autosaves is never less than this. (Doubling an interval of zero, which
+// means every frame, would leave it at zero.)
+static constexpr auto MIN_AUTOSAVE_BACKOFF = std::chrono::seconds{1};
+
+static
+// An autosave failed (the plugin couldn't save its state, or saving it threw.) It's tried again while the state is still
+// dirty, but each failure doubles the time until the next try (up to MAX_AUTOSAVE_BACKOFF), so a plugin which can never
+// save isn't made to try (and maybe serialize a huge state) at every interval. Back to the device's own interval when
+// one succeeds, or the client sets the interval. The failure is only reported the first time, so the log isn't filled
+// with it either.
+auto autosave_failed(ez::main_t, sbox::app* app, const sbox::device& dev, std::chrono::steady_clock::time_point now, scuff::msg::out::msg report) -> void {
+	using duration       = std::chrono::steady_clock::duration;
+	const auto previous  = dev.service->autosave_backoff > duration::zero() ? dev.service->autosave_backoff : dev.autosave_interval;
+	const auto max       = std::max<duration>(MAX_AUTOSAVE_BACKOFF, dev.autosave_interval);
+	const auto doubled   = std::max<duration>(previous, MIN_AUTOSAVE_BACKOFF) * 2;
+	dev.service->autosave_backoff = std::min<duration>(doubled, max);
+	dev.service->next_save        = now + dev.service->autosave_backoff;
+	if (!dev.service->autosave_failure_reported) {
+		dev.service->autosave_failure_reported = true;
+		app->msgs_out.lock()->push_back(std::move(report));
+	}
+}
+
 static
 auto autosave(ez::main_t, sbox::app* app, const sbox::device& dev) -> void {
 	const auto now = std::chrono::steady_clock::now();
 	if (now < dev.service->next_save) {
 		return;
 	}
-	dev.service->next_save = now + dev.autosave_interval;
+	const auto backing_off = dev.service->autosave_backoff > std::chrono::steady_clock::duration::zero();
+	dev.service->next_save = now + (backing_off ? dev.service->autosave_backoff : dev.autosave_interval);
 	const auto dirty_marker    = dev.service->dirty_marker.load();
 	const auto autosave_marker = dev.service->autosave_marker.load();
 	if (dirty_marker == autosave_marker) {
@@ -118,13 +144,14 @@ auto autosave(ez::main_t, sbox::app* app, const sbox::device& dev) -> void {
 		state = op::save(ez::main, app, dev.id);
 	}
 	catch (const std::exception& err) {
-		app->msgs_out.lock()->push_back(scuff::msg::out::report_error{std::format("Autosave of device {} failed: {}", dev.id.value, err.what())});
+		autosave_failed(ez::main, app, dev, now, scuff::msg::out::report_error{std::format("Autosave of device {} failed: {}", dev.id.value, err.what())});
 		return;
 	}
 	if (state) {
 		dev.service->autosave_marker = dirty_marker;
-		// If it fails again later, that's reported again.
+		// If it fails again later, that's reported again, and it's back to the device's own interval.
 		dev.service->autosave_failure_reported = false;
+		dev.service->autosave_backoff          = {};
 		// A plugin which says it has changed when it hasn't (some say kParamValuesChanged whenever their GUI redraws)
 		// would otherwise have its whole state sent to the client at every interval.
 		const auto hash = hash_state(*state);
@@ -136,12 +163,7 @@ auto autosave(ez::main_t, sbox::app* app, const sbox::device& dev) -> void {
 		app->msgs_out.lock()->push_back(scuff::msg::out::device_autosave{dev.id.value, std::move(*state)});
 		return;
 	}
-	// The plugin couldn't save. It's tried again at the next interval, since the state is still dirty. It is only
-	// reported once, so a plugin which can never save doesn't fill the log.
-	if (!dev.service->autosave_failure_reported) {
-		dev.service->autosave_failure_reported = true;
-		app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("Device {} failed to save its state for an autosave.", dev.id.value)});
-	}
+	autosave_failed(ez::main, app, dev, now, scuff::msg::out::report_warning{std::format("Device {} failed to save its state for an autosave.", dev.id.value)});
 }
 
 static

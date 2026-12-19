@@ -186,6 +186,61 @@ TEST_CASE("a state which is too big to send is refused straight away") {
 	CHECK(scuff::get_value(dev.id(), PARAM_INSTANCES) == 1.0);
 }
 
+// An event whose header doesn't match its type can't be used by the sandbox. If one were sent by message, the sandbox
+// would drop it without counting it, and the client would hold back every later event to that sandbox for ever, waiting
+// for it to be counted.
+TEST_CASE("an invalid event doesn't hold up the events after it") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	// A value-initialized header says note_on, which isn't a param_value's type.
+	auto invalid = test::make_param_event(dev.id(), 0, 3.0);
+	std::get<scuff::events::param_value>(invalid.event).header.event_type = scuff::events::type::note_on;
+	CHECK_THROWS(scuff::push_event(dev.id(), invalid.event));
+	// A sysex event which is bigger than it can be is invalid too.
+	scuff::events::midi_sysex sysex{};
+	sysex.header.event_type = scuff::events::type::midi_sysex;
+	sysex.size              = scuff::events::MAX_SYSEX_SIZE + 1;
+	CHECK_THROWS(scuff::push_event(dev.id(), sysex));
+	// Given to audio_process while the sandbox isn't processing, these would go by message.
+	host.events.push_back(invalid);
+	host.events.push_back({dev.id(), sysex});
+	host.process();
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	REQUIRE(test::settles_at(&host, dev.id(), 1.0f));
+	// Written straight to the shared memory, unless they're being held back.
+	test::set_gain(&host, dev.id(), 2.0);
+	CHECK(test::settles_at(&host, dev.id(), 2.0f));
+}
+
+// Saving a state which is too big throws in the sandbox. Each autosave which fails makes it wait twice as long before
+// the next one, and only the first failure is reported, so it isn't reported (or tried) at every interval.
+TEST_CASE("an autosave which fails because the state is too big is reported once") {
+	rig rig;
+	set_env("SCUFF_TEST_PLUGIN_HUGE_STATE", "1");
+	const auto sbox = rig.add_sandbox();
+	set_env("SCUFF_TEST_PLUGIN_HUGE_STATE", nullptr);
+	const auto dev = scuff::managed_device{make_device(sbox)};
+	auto errors = 0;
+	auto ui = test::make_group_ui();
+	ui.on_sbox_error = [&errors](scuff::id::sandbox, std::string_view error) { if (contains(error, "too big")) { errors++; } };
+	REQUIRE_NOTHROW(scuff::set_autosave_interval(dev.id(), std::chrono::milliseconds(0)));
+	// Something which has to be saved.
+	scuff::push_event(dev.id(), test::make_param_event(dev.id(), 0, 0.5).event);
+	REQUIRE(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return errors > 0; }));
+	// With an interval of zero it would be tried every frame (every SBOX_FRAME_INTERVAL_MS.)
+	const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+	while (std::chrono::steady_clock::now() < until) {
+		scuff::ui_update(rig.group.id(), ui);
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	CHECK(errors == 1);
+	// The sandbox is still fine.
+	CHECK(scuff::get_value(dev.id(), PARAM_INSTANCES) == 1.0);
+}
+
 TEST_CASE("a restarted sandbox is reported as started") {
 	rig rig;
 	const auto sbox = rig.add_sandbox();

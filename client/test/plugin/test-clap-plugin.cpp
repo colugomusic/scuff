@@ -60,6 +60,8 @@
 // starts a child process (POSIX only) which inherits the process's stdout and stderr, and keeps them open for a while
 // after the process which loaded the plugin has gone. (Like a plugin which starts a helper process.)
 // If SCUFF_TEST_PLUGIN_REJECT_STATE is set, every state load fails.
+// If SCUFF_TEST_PLUGIN_HUGE_STATE is set, every state save tries to write a state of 1 GiB in one go (and fails, since
+// the host refuses anything that big before it reads any of it.)
 // If SCUFF_TEST_PLUGIN_TALK_DURING_INIT is set, the plugin logs "init" (info) and asks for a main thread callback during
 // init, before the host has finished making the device. The first callback logs "callback after init" (info.)
 //
@@ -505,6 +507,11 @@ const clap_plugin_params_t EXT_PARAMS = {params_count, params_get_info, params_g
 // State
 auto state_save(const clap_plugin_t* p, const clap_ostream_t* stream) -> bool {
 	const auto t = self(p);
+	if (std::getenv("SCUFF_TEST_PLUGIN_HUGE_STATE")) {
+		// Claims far more bytes than there are. The host has to refuse it by its size alone.
+		static const std::byte byte{};
+		return stream->write(stream, &byte, uint64_t(1) << 30) == int64_t(uint64_t(1) << 30);
+	}
 	const auto extra = t->extra_params.load();
 	std::vector<double> values = {t->gain, t->stall_ms, double(t->ports), double(t->channels), double(extra)};
 	for (uint32_t i = 0; i < extra; i++) { values.push_back(t->extra_values[i]); }

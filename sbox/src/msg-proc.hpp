@@ -128,8 +128,9 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_re
 	if (!state) {
 		// Whoever asked is waiting for an answer.
 		fu::debug_log("msg out -> report_error");
-		app->msgs_out.lock()->push_back(scuff::msg::out::report_error{"Failed to save device state"});
-		app->msgs_out.lock()->push_back(scuff::msg::out::return_requested_state_fail{msg.callback});
+		const auto msgs_out = app->msgs_out.lock();
+		msgs_out->push_back(scuff::msg::out::report_error{"Failed to save device state"});
+		msgs_out->push_back(scuff::msg::out::return_requested_state_fail{msg.callback});
 		return;
 	}
 	// The client doesn't always keep what it asked for as the device's saved state (it's asked for to duplicate the
@@ -162,7 +163,15 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::set_rende
 	app->render_mode = msg.mode;
 	const auto& devices = app->model.read(ez::main).devices;
 	for (const auto& dev : devices) {
-		op::set_render_mode(ez::main, app, dev.id, msg.mode);
+		// One device which fails to change (a VST3 device which can't be activated again) mustn't stop the rest.
+		try {
+			op::set_render_mode(ez::main, app, dev.id, msg.mode);
+		}
+		catch (const std::exception& err) {
+			const auto error = std::format("Device {} couldn't change its render mode: {}", dev.id.value, err.what());
+			fu::log(std::format("ERROR: {}", error), std::source_location::current());
+			app->msgs_out.lock()->push_back(scuff::msg::out::report_error{error});
+		}
 	}
 }
 
@@ -264,6 +273,12 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::set_autos
 		});
 		return m;
 	});
+	// If its autosaves were failing, and being tried less often because of it (see autosave_failed), the new interval
+	// starts over.
+	if (const auto dev = app->model.read(ez::main).devices.find(dev_id); dev && dev->service->autosave_backoff > std::chrono::steady_clock::duration::zero()) {
+		dev->service->autosave_backoff = {};
+		dev->service->next_save        = std::min(dev->service->next_save, std::chrono::steady_clock::now() + dev->autosave_interval);
+	}
 }
 
 static
@@ -352,6 +367,13 @@ auto report_bad_client_message(ez::main_t, sbox::app* app, std::string_view erro
 	app->msgs_out.lock()->push_back(scuff::msg::out::report_error{std::string{error}});
 }
 
+// The variant index of msg::in::event in msg::in::msg.
+[[nodiscard]] static
+auto event_msg_index() -> size_t {
+	static const auto index = scuff::msg::in::msg{scuff::msg::in::event{}}.index();
+	return index;
+}
+
 static
 auto process_client_messages(ez::main_t, sbox::app* app) -> void {
 	const auto receive = [app](std::byte* bytes, size_t count) -> size_t {
@@ -372,6 +394,13 @@ auto process_client_messages(ez::main_t, sbox::app* app) -> void {
 	// Messages which arrived but didn't make sense were dropped. The ones around them were handled.
 	for (const auto& error : app->client_msg_receiver.take_errors()) {
 		report_bad_client_message(ez::main, app, error);
+	}
+	// An event message which was dropped still has to be counted, like the ones which were handled (see the
+	// msg::in::event handler), or the client would hold back its events to this sandbox for ever.
+	for (const auto type : app->client_msg_receiver.take_dropped_types()) {
+		if (type == event_msg_index() && app->shm_sbox.data) {
+			app->shm_sbox.data->msg_events_received.fetch_add(1, std::memory_order_release);
+		}
 	}
 	// Whatever happened, the replies still go out.
 	send_queued_msgs_to_client(ez::main, app);
