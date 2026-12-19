@@ -227,6 +227,27 @@ TEST_CASE("a note which is on and off in the same cycle doesn't get stuck") {
 	CHECK(r.violations() == 0.0);
 }
 
+TEST_CASE("notes sent while a group is being activated arrive in order") {
+	// Until the client hears that the sandbox is processing, events go by message. After that they're written straight
+	// to the shared memory. A note-on which went by message used to be able to arrive after a later note-off which went
+	// the other way, and get stuck. The race needs the timing to be just so, so this goes round several times.
+	synth_rig r;
+	for (int round = 0; round < 8; round++) {
+		CAPTURE(round);
+		scuff::deactivate(r.rig.group.id());
+		scuff::activate(r.rig.group.id(), test::SAMPLE_RATE);
+		for (int i = 0; i < 40; i++) {
+			r.send(i % 2 == 0 ? note_on(60, 1.0) : note_off(60));
+			r.host.process();
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		// The last one was a note-off.
+		REQUIRE(r.settles_at(0.0f));
+		CHECK(r.voices() == 0.0);
+	}
+	CHECK(r.violations() == 0.0);
+}
+
 TEST_CASE("panic silences an instrument") {
 	synth_rig r;
 	r.send(note_on(60, 1.0));

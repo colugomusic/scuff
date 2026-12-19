@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <tuple>
@@ -168,13 +169,43 @@ struct sandbox_service {
 		}
 		alive_.store(false, std::memory_order_release);
 	}
+	// Poll thread only. Looks at the sandbox's heartbeat (see sandbox_data::sandbox_heartbeat), and returns true if it
+	// hasn't moved for SANDBOX_HEARTBEAT_TIMEOUT_MS. The time starts when the service is made, which is before the
+	// process is started, so a process which never gets as far as its main loop is caught too.
+	[[nodiscard]]
+	auto sandbox_heartbeat_has_stopped(std::chrono::steady_clock::time_point now) -> bool {
+		const auto value = shm.data->sandbox_heartbeat.load(std::memory_order_acquire);
+		if (value != last_sandbox_heartbeat_value_) {
+			last_sandbox_heartbeat_value_ = value;
+			last_sandbox_heartbeat_       = now;
+			return false;
+		}
+		return now - last_sandbox_heartbeat_ > std::chrono::milliseconds{SANDBOX_HEARTBEAT_TIMEOUT_MS};
+	}
+	// The process was terminated because it had stopped responding. (When it's seen to have stopped, that's what the
+	// host is told, rather than just its exit code.)
+	auto terminate_unresponsive() -> void {
+		unresponsive_.store(true, std::memory_order_release);
+		terminate();
+	}
+	[[nodiscard]]
+	auto was_unresponsive() const -> bool {
+		return unresponsive_.load(std::memory_order_acquire);
+	}
 	// A message for a process which has stopped, or has been retired, is dropped. Nobody would ever take it. (Whoever
 	// is waiting for an answer to it gets told that the sandbox isn't running.)
-	auto enqueue(msg::in::msg msg) -> void {
+	// Returns whether it was queued.
+	auto enqueue(msg::in::msg msg) -> bool {
 		if (!is_alive() || retired_.load(std::memory_order_acquire)) {
-			return;
+			return false;
+		}
+		// Every event message is counted, whoever sends it (the sandbox counts every one it receives.) It's counted before
+		// it's queued, so the count is never behind what the sandbox could have received.
+		if (std::holds_alternative<msg::in::event>(msg)) {
+			msg_events_sent.fetch_add(1, std::memory_order_release);
 		}
 		msg_sender_.enqueue(std::move(msg));
+		return true;
 	}
 	// The process is no longer wanted. It is asked to quit, and nothing more is sent to it after that. Every request
 	// which is waiting for it, or is made to it from now on, fails.
@@ -215,6 +246,14 @@ private:
 	bp::v1::child proc_;
 	std::atomic_bool alive_ = false;
 	std::atomic_bool retired_ = false;
+	std::atomic_bool unresponsive_ = false;
+public:
+	// How many event messages (msg::in::event) have been queued for the process (see enqueue.) Compared with how many it
+	// says it has received (sandbox_data::msg_events_received), see get_event_route.
+	std::atomic<uint64_t> msg_events_sent = 0;
+private:
+	uint64_t last_sandbox_heartbeat_value_ = 0;
+	std::chrono::steady_clock::time_point last_sandbox_heartbeat_ = std::chrono::steady_clock::now();
 	msg::sender<msg::in::msg> msg_sender_;
 	msg::receiver<msg::out::msg> msg_receiver_;
 };
@@ -227,6 +266,15 @@ struct group_flags {
 	int value = 0;
 };
 
+// The last transport event the host sent to a device, and when: in the client's cycle `epoch` (see common-signaling.hpp),
+// at `time` samples from its start. Kept so that a device which a restarted sandbox makes again can be given it.
+struct sent_transport {
+	id::device dev_id;
+	scuff::events::transport event;
+	uint64_t epoch = 0;
+	uint32_t time  = 0;
+};
+
 struct group_service {
 	ui::group_q ui;
 	shm::group shm;
@@ -235,6 +283,11 @@ struct group_service {
 	// Events for devices whose sandbox isn't running audio. The audio thread can't send messages (that allocates)
 	// so it leaves them here for the poll thread to send. Only the audio thread adds to this, and only the poll thread takes from it.
 	moodycamel::ReaderWriterQueue<scuff::input_event> deferred_events{1024};
+	// How many events have been put in deferred_events (audio thread only), and how many the poll thread has taken out
+	// and sent on (or dropped.) While they differ, there are events on their way by message, and new events for the group
+	// mustn't be written straight to the shared memory, or they could get there first. (See get_event_route.)
+	uint64_t deferred_enqueued = 0;
+	std::atomic<uint64_t> deferred_taken = 0;
 	// Events for devices whose sandbox is running audio, but which the audio thread couldn't write yet (the sandbox was
 	// still busy with an earlier cycle, or the device's event buffer was full.) They're written at the next cycle which
 	// can take them, in order, and ahead of any newer events for the same devices. (If they were sent another way, newer
@@ -246,6 +299,34 @@ struct group_service {
 	// the host. Only the poll thread adds to this, and only the audio thread takes from it. If nobody is taking them
 	// (the host isn't calling audio_process for the group) then once it's full, new ones are dropped.
 	moodycamel::ReaderWriterQueue<scuff::output_event> main_output_events{1024};
+	// The transport events which the host gave audio_process. The audio thread can't take a lock, so it leaves them here,
+	// and the poll thread keeps the last one for each device in last_transports. Only the audio thread adds to this, and
+	// only the poll thread takes from it. If it's full, new ones are dropped (the poll thread takes them every few ms.)
+	moodycamel::ReaderWriterQueue<sent_transport> sent_transports{256};
+	// The epoch of the cycle the audio thread last started (a copy of the signaler's, for the other threads.)
+	std::atomic<uint64_t> last_epoch = 0;
+	// The last transport sent to each device of the group (see sent_transport.) A newer one (by epoch) replaces an older
+	// one. Entries for erased devices are removed.
+	auto record_transport(const sent_transport& t) -> void {
+		const auto lock = std::lock_guard{transports_mutex_};
+		auto& slot = last_transports_[t.dev_id.value];
+		if (!slot || slot->epoch <= t.epoch) {
+			slot = t;
+		}
+	}
+	[[nodiscard]]
+	auto get_last_transport(id::device dev_id) -> std::optional<sent_transport> {
+		const auto lock = std::lock_guard{transports_mutex_};
+		const auto pos  = last_transports_.find(dev_id.value);
+		return pos == last_transports_.end() ? std::nullopt : pos->second;
+	}
+	auto forget_transport(id::device dev_id) -> void {
+		const auto lock = std::lock_guard{transports_mutex_};
+		last_transports_.erase(dev_id.value);
+	}
+private:
+	std::mutex transports_mutex_;
+	std::map<id::device::type, std::optional<sent_transport>> last_transports_;
 };
 
 struct client_device_flags {
@@ -278,7 +359,6 @@ struct device {
 	client_device_flags flags;
 	int ref_count = 0;
 	plugin_type type;
-	return_create_device_result creation_callback;
 	uint32_t latency = 0;
 	std::chrono::steady_clock::duration autosave_interval = std::chrono::milliseconds{DEFAULT_AUTOSAVE_MS};
 	return_bytes autosave_callback;
@@ -516,5 +596,93 @@ auto set_error(model&& m, id::device id, std::string_view error) -> model {
 	});
 	return m;
 }
+
+// Used both by the client and by the scanner (when devices which were waiting for their plugin are created.)
+namespace impl {
+
+[[nodiscard]] static
+auto has_remote(const device& dev) -> bool {
+	return dev.flags.value & client_device_flags::has_remote;
+}
+
+[[nodiscard]] static
+auto create_sent(const device& dev) -> bool {
+	return dev.flags.value & client_device_flags::create_sent;
+}
+
+[[nodiscard]] static
+auto create_failure(id::device dev_id, request_error error) -> create_device_result {
+	return std::unexpected{create_device_error{dev_id, error}};
+}
+
+static
+// The device has to be marked as create_sent (in the same transaction which sends this.)
+// `has_gui` is what the scanner found out about the plugin (scuff::plugin::has_gui.)
+auto send_device_create(sandbox_service& service, id::device dev_id, plugin_type type, const std::filesystem::path& path, ext::id::plugin ext_id, bool has_gui, return_create_device_result return_fn) -> void {
+	const auto on_fail  = [dev_id, return_fn](request_error error) { if (return_fn) { return_fn(create_failure(dev_id, error)); } };
+	// The request is given up on at its deadline. A blocking create_device waits for exactly as long (see create_deadline.)
+	const auto callback = service.return_buffers.device_create_results.put({return_fn, on_fail}, request_deadline(CREATE_REQUEST_TIMEOUT_MS));
+	service.enqueue(msg::in::device_create{dev_id.value, type, path, ext_id.value, has_gui, callback});
+}
+
+[[nodiscard]] static
+// Whether the device's sandbox has it, or has been asked to make it (and messages about it can be sent there, since the
+// sandbox handles them in order.) Otherwise it only exists here: its plugin isn't known yet, it's a duplicate which is
+// waiting for its source's state, or its creation failed. What the host sets on such a device is kept, and given to it
+// when it's created (see send_device_settings and connections_to_make.)
+auto exists_remotely(const device& dev) -> bool {
+	return has_remote(dev) || create_sent(dev);
+}
+
+static
+// Whatever the host has set on the device, for a device whose device_create has just been sent. (The sandbox handles
+// messages in order, so these arrive after the device has been created, or failed to be.) Always the autosave interval,
+// because the sandbox starts with the default, and zero (as often as possible) is an interval too.
+auto send_device_settings(sandbox_service& service, const device& dev) -> void {
+	const auto ms = std::chrono::duration<double, std::milli>{dev.autosave_interval}.count();
+	service.enqueue(scuff::msg::in::set_autosave_interval{dev.id.value, ms});
+	if (!dev.track_name->empty()) {
+		service.enqueue(scuff::msg::in::set_track_name{dev.id.value, *dev.track_name});
+	}
+	if (dev.track_color) {
+		service.enqueue(scuff::msg::in::set_track_color{dev.id.value, dev.track_color});
+	}
+}
+
+[[nodiscard]] static
+// The connections in the device's sandbox which the sandbox can be told about now that the device exists there (or is
+// about to): the ones which the device is part of, whose other end exists there too. A connection which was made before
+// both of its devices existed in the sandbox is only remembered here until then (see connect.) `m` has to have the
+// device marked as create_sent already. When several devices are created at once, calling this after each of them is
+// marked sends each connection once, after both of its devices' device_creates.
+auto connections_to_make(const model& m, id::device dev_id) -> std::vector<connection> {
+	std::vector<connection> out;
+	const auto dev = m.devices.find(dev_id);
+	if (!dev) {
+		return out;
+	}
+	const auto sbox = m.sandboxes.find(dev->sbox);
+	if (!sbox) {
+		return out;
+	}
+	const auto other_exists = [&m](id::device other_id) {
+		const auto other = m.devices.find(other_id);
+		return other && exists_remotely(*other);
+	};
+	for (const auto& conn : sbox->conns) {
+		if (conn.out_dev_id == dev_id && other_exists(conn.in_dev_id))      { out.push_back(conn); continue; }
+		if (conn.in_dev_id == dev_id && other_exists(conn.out_dev_id))      { out.push_back(conn); continue; }
+	}
+	return out;
+}
+
+static
+auto send_connections(sandbox_service& service, const std::vector<connection>& conns) -> void {
+	for (const auto& conn : conns) {
+		service.enqueue(scuff::msg::in::device_connect{conn.out_dev_id.value, conn.out_port, conn.in_dev_id.value, conn.in_port});
+	}
+}
+
+} // impl
 
 } // scuff

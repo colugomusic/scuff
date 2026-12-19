@@ -248,6 +248,8 @@ struct group_ui {
 //
 // This may not be "strictly" realtime-safe depending on the OS (see README.md)
 //
+// Different groups can be processed at the same time, on different threads, but a single group can't.
+//
 // The buffers it reads and writes are floats_per_buffer(audio_config) floats, which is vector_size frames
 // of channel_count channels laid out one channel after another. (See create_group.)
 auto audio_process(const group_process& process) -> void;
@@ -272,6 +274,8 @@ auto init() -> void;
 //    the ones made by the destructors of managed handles, which do nothing.)
 //  - Calls which are already under way on other threads are waited for. Blocking calls which are waiting for a sandbox
 //    give up straight away (with request_error::sandbox_not_running.)
+//  - The callbacks of asynchronous operations which haven't completed yet, and anything which hasn't been delivered
+//    by ui_update yet, are dropped without being called.
 //  - It can't be called from inside a call into the library, e.g. from a callback which ui_update is calling.
 auto shutdown(void) -> void;
 
@@ -285,6 +289,8 @@ auto ui_update(const general_ui& ui) -> void;
 // - If you are doing offline processing in a background thread then maybe you could call
 //   this once per audio buffer.
 // - If you don't call this then messages will pile up and consume memory.
+// - For a group which has been erased, this does nothing. Anything which was still waiting to be reported for it is
+//   dropped.
 auto ui_update(scuff::id::group group, const group_ui& ui) -> void;
 
 // Activate audio processing for the sandbox group.
@@ -309,9 +315,11 @@ auto connect(id::device dev_out, size_t port_out, id::device dev_in, size_t port
 //  - This involves a round-trip to the sandbox process.
 //  - If the device fails to load, it will still be created, but it will be in an unloaded
 //    state. The error in the result carries its ID.
-//  - You can create a device with an ext::id that hasn't been scanned yet. It will be
-//    created in an unloaded state and will remain that way until the plugin is found by
-//    a future scan where the retry_failed_devices flag is set.
+//  - You can create a device with an ext::id that hasn't been scanned yet. The result is
+//    request_error::plugin_not_found, but the device is created in an unloaded state and will remain
+//    that way until the plugin is found by a future scan where the retry_failed_devices flag is set.
+//    That creation is reported through group_ui::on_device_late_create. Whatever you set on the device
+//    in the meantime (its connections, track name and colour, autosave interval) is given to it then.
 //  - If the sandbox doesn't answer within CREATE_REQUEST_TIMEOUT_MS, the result is request_error::timed_out. The
 //    device still exists (with the ID in the error) and the sandbox may still create it later. Erase it if you
 //    don't want it.
@@ -324,6 +332,8 @@ auto create_device(id::sandbox sbox, plugin_type type, ext::id::plugin plugin_id
 //  - When the operation is complete, the callback will be called on the next call to ui_update(group).
 //  - If the sandbox stops before it answers, the result is a failure.
 //  - Before the operation is complete, the returned device ID will be valid, but the device will be in an unloaded state.
+//  - For an ext::id that hasn't been scanned yet, the result is request_error::plugin_not_found, straight away (on the
+//    next call to ui_update), as it is for create_device.
 [[nodiscard]]
 auto create_device_async(id::sandbox sbox, id::plugin plugin_id, return_create_device_result fn) -> id::device;
 [[nodiscard]]
@@ -367,6 +377,8 @@ auto duplicate(id::device dev, id::sandbox sbox) -> create_device_result;
 // - When the operation is complete, the callback will be called on the next call to ui_update(group).
 // - Before the operation is complete, the returned device ID will be valid, but the device will be in an unloaded state.
 // - The result is the same as duplicate's, request_error::state_load_failed included.
+// - Whatever you set on the duplicate before the operation is complete (its connections, track name and colour,
+//   autosave interval) is given to it when it's created.
 [[nodiscard]]
 auto duplicate_async(id::device dev, id::sandbox sbox, return_create_device_result fn) -> id::device;
 

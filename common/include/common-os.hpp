@@ -16,6 +16,16 @@
 
 namespace scuff::os {
 
+// The kind of string to give Boost.Interprocess as the name of a shared memory object (see shm::native_id.) On Windows
+// shared memory is emulated with files in a folder under the user's profile (see get_shared_dir), and a narrow name
+// makes Boost use the narrow version of that folder's path, which goes through the ANSI code page: a profile path with
+// characters outside it would break all shared memory. A wide name makes it use the wide path.
+#if defined(_WIN32)
+using shm_name = std::wstring;
+#else
+using shm_name = std::string;
+#endif
+
 // A lock which this process holds for as long as it is alive. The OS lets go of it when the process ends, however it
 // ends (a crash included), so another process can tell whether the holder is still around without going by its process
 // ID (which can be reused, or belong to a different PID namespace.) It is a file, which is gone or unlocked once the
@@ -117,7 +127,7 @@ auto restore_stream(FILE* stream, int old) -> void;
 // points.
 [[nodiscard]] auto get_utf8_command_line() -> std::vector<std::string>;
 // The names of the named shared memory segments which exist, where the system can list them (Linux: /dev/shm.) Where it
-// can't, nothing. They can be removed with boost::interprocess::shared_memory_object::remove.
+// can't, nothing. They can be removed with shm::remove.
 [[nodiscard]] auto get_shared_memory_names() -> std::vector<std::string>;
 // Sets an environment variable of this process (which processes it starts from then on inherit.) nullptr removes it.
 auto set_env(const char* name, const char* value) -> void;

@@ -136,6 +136,16 @@ auto is_active(ez::main_t, const sbox::app& app, const sbox::device& dev) -> boo
 	}
 }
 
+// See msg::in::device_transport. Returns false if the device couldn't be given it (it doesn't exist, or it's active.)
+static
+auto set_transport(ez::main_t, const sbox::app& app, const sbox::device& dev, const sbox::transport::last_event& last) -> bool {
+	switch (dev.type) {
+		case plugin_type::clap: { return clap::set_transport(ez::main, app, dev.id, last); }
+		case plugin_type::vst3: { return vst3::set_transport(ez::main, app, dev.id, last); }
+		default:                { return false; }
+	}
+}
+
 [[nodiscard]] static auto get_latency(ez::main_t, const app& app, const device& dev) -> uint32_t;
 [[nodiscard]] static auto activate(ez::main_t, sbox::app* app, const sbox::device& dev, double sr) -> bool;
 static auto deactivate(ez::main_t, sbox::app* app, const sbox::device& dev) -> void;

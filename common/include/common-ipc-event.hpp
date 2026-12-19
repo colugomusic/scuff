@@ -212,7 +212,11 @@ struct shared_event {
 	std::atomic<uint32_t> word;
 };
 
-static auto init(shared_event_create create) -> void {} 
+// Only the side which creates the event calls this, before the other side has the shared memory. (Fresh shared memory is
+// zero-filled anyway, but the event shouldn't depend on that.)
+static auto init(shared_event_create create) -> void {
+	create.shared->word.store(0, std::memory_order_relaxed);
+}
 
 // See set_record_file at the top. Nothing outlasts a process here.
 inline auto set_record_file(const std::filesystem::path&) -> void {}

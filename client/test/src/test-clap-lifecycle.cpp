@@ -334,6 +334,62 @@ TEST_CASE("duplicate a device") {
 	CHECK(std::abs(scuff::get_value(dst.id(), {0}) - 0.5) < 1e-9);
 }
 
+TEST_CASE("a duplicate is connected and named before its source's state has arrived") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto src  = scuff::managed_device{make_device(sbox)};
+	std::optional<scuff::create_device_result> created;
+	const auto dup = scuff::managed_device{scuff::duplicate_async(src.id(), sbox, [&created](scuff::create_device_result r) { created = r; })};
+	// The duplicate doesn't exist in the sandbox yet: it's waiting for the source's state. These used to be sent to the
+	// sandbox straight away, which didn't have the device, and were lost.
+	REQUIRE_NOTHROW(scuff::connect(src.id(), 0, dup.id(), 0));
+	REQUIRE_NOTHROW(scuff::set_track_name(dup.id(), "dup"));
+	REQUIRE_NOTHROW(scuff::set_autosave_interval(dup.id(), std::chrono::seconds(5)));
+	std::vector<std::string> errors;
+	auto ui = test::make_group_ui();
+	ui.on_sbox_error = [&errors](scuff::id::sandbox, std::string_view error) { errors.emplace_back(error); };
+	REQUIRE(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return created.has_value(); }));
+	REQUIRE(created->has_value());
+	test::host host{rig.group.id()};
+	host.add(src.id(), 1.0f);
+	host.add_output_only(dup.id());
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	set_gain(&host, src.id(), 0.5);
+	set_gain(&host, dup.id(), 0.5);
+	REQUIRE(settles_at(&host, dup.id(), 0.25f));
+	scuff::ui_update(rig.group.id(), ui);
+	CHECK(errors.empty());
+	// Disconnecting works too, now that the sandbox knows about the connection.
+	CHECK_NOTHROW(scuff::disconnect(src.id(), 0, dup.id(), 0));
+	REQUIRE(settles_at(&host, dup.id(), 0.0f));
+	scuff::ui_update(rig.group.id(), ui);
+	CHECK(errors.empty());
+}
+
+TEST_CASE("asking for a plugin which isn't known fails straight away, async too") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	std::optional<scuff::create_device_result> created;
+	const auto dev = scuff::create_device_async(sbox, scuff::plugin_type::clap, {"no.such.plugin"}, [&created](scuff::create_device_result r) { created = r; });
+	auto ui = test::make_group_ui();
+	REQUIRE(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return created.has_value(); }));
+	REQUIRE(!created->has_value());
+	CHECK(created->error().error == scuff::request_error::plugin_not_found);
+	CHECK(created->error().id == dev);
+	// Things set on it are kept for if it's ever created, and aren't sent to a sandbox which doesn't have it.
+	const auto other = scuff::managed_device{make_device(sbox)};
+	std::vector<std::string> errors;
+	ui.on_sbox_error = [&errors](scuff::id::sandbox, std::string_view error) { errors.emplace_back(error); };
+	CHECK_NOTHROW(scuff::connect(other.id(), 0, dev, 0));
+	CHECK_NOTHROW(scuff::set_track_name(dev, "x"));
+	CHECK_NOTHROW(scuff::disconnect(other.id(), 0, dev, 0));
+	// A round trip: the sandbox handles messages in order, so any error it had about them has arrived by the time this returns.
+	std::ignore = scuff::save(other.id());
+	scuff::ui_update(rig.group.id(), ui);
+	CHECK(errors.empty());
+	scuff::erase(dev);
+}
+
 TEST_CASE("a duplicate whose plugin rejects the state says so, and still exists") {
 	rig rig;
 	const auto sbox1 = rig.add_sandbox();
@@ -406,6 +462,8 @@ TEST_CASE("using handles after the group is gone is an error, not a crash") {
 	scuff::erase(group);
 	CHECK_THROWS(std::ignore = scuff::create_sandbox(group, test::sbox_exe_path()));
 	CHECK_THROWS(scuff::activate(group, 44100.0));
+	// Except this one, which a host may keep calling until its own teardown.
+	CHECK_NOTHROW(scuff::ui_update(group, test::make_group_ui()));
 }
 
 TEST_CASE("a sandbox can be restarted with several devices") {

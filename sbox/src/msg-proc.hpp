@@ -169,6 +169,17 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::set_rende
 static
 auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::event& msg) -> void {
 	fu::debug_log("INFO: msg::in::event");
+	// Counted whatever happens to it. Until the count reaches the number of events the client has sent this way, the
+	// client holds back the events which it would write straight to the shared memory, or they could overtake these.
+	// Once the event is in input_events_from_main, the audio thread gives it to the plugin ahead of those.
+	struct count_guard {
+		sbox::app* app;
+		~count_guard() {
+			if (app->shm_sbox.data) {
+				app->shm_sbox.data->msg_events_received.fetch_add(1, std::memory_order_release);
+			}
+		}
+	} const counted{app};
 	const auto dev_id  = id::device{msg.dev_id};
 	const auto devices = app->model.read(ez::main).devices;
 	// The client can send events to a device which doesn't exist here: one which failed to be created, or has just
@@ -180,6 +191,21 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::event& ms
 	}
 	if (!dev->service->input_events_from_main.try_enqueue(msg.event)) {
 		fu::debug_log("WARNING: Dropping an event from the client because the device's queue is full.");
+	}
+}
+
+static
+auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_transport& msg) -> void {
+	fu::debug_log("INFO: msg::in::device_transport");
+	const auto dev = app->model.read(ez::main).devices.find(id::device{msg.dev_id});
+	if (!dev) {
+		return; // Its creation failed, or it has been erased since.
+	}
+	// The client only sends this straight after it has asked for the device to be made, in a sandbox which it hasn't
+	// activated yet, so the device is inactive. (An active device's transport belongs to the audio thread. If it were
+	// active, the transport would be dropped, and it would have to wait for the client's next one.)
+	if (!op::set_transport(ez::main, *app, *dev, sbox::transport::last_event{msg.event, msg.epoch, msg.time})) {
+		fu::debug_log("INFO: Dropping a transport for a device which is active.");
 	}
 }
 

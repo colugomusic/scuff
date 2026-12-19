@@ -196,6 +196,8 @@ auto sandbox(sbox::app* app) -> int {
 		throw std::runtime_error(std::format("Bad client PID '{}': {}", app->options.client_pid, err.what()));
 	}
 	auto frame = [app]{
+		// The client can see that this loop is still going round (see SANDBOX_HEARTBEAT_TIMEOUT_MS.)
+		app->shm_sbox.data->sandbox_heartbeat.fetch_add(1, std::memory_order_release);
 		frame_step(app, "Processing client messages", [app] { process_client_messages(ez::main, app); });
 		frame_step(app, "Destroying closed windows",  [app] { gui::destroy_closed_windows(ez::main, app); });
 		frame_step(app, "Resizing windows",           [app] { do_scheduled_window_resizes(app); });
@@ -232,7 +234,7 @@ auto use_own_shm_ids(sbox::app* app, int pid, std::string_view mode) -> void {
 	app->options.client_pid = std::to_string(pid);
 	app->options.sbox_shmid = std::format("scuff+{}+{}", pid, mode);
 	std::filesystem::create_directories(shm::get_shm_emulation_process_dir(fu::detail::os::get_data_home_dir(), app->options.client_pid));
-	bip::shared_memory_object::remove(shm::make_device_id(app->options.sbox_shmid, id::device{1}).c_str());
+	shm::remove(shm::make_device_id(app->options.sbox_shmid, id::device{1}));
 }
 
 static

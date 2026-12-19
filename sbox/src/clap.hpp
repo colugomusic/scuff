@@ -1171,6 +1171,18 @@ auto is_active(ez::main_t, const sbox::app& app, id::device dev_id) -> bool {
 	return dev && is_active(ez::main, *dev);
 }
 
+// Gives an inactive device the transport (see msg::in::device_transport.) Returns false for an active one, whose
+// transport belongs to the audio thread.
+static
+auto set_transport(ez::main_t, const sbox::app& app, id::device dev_id, const sbox::transport::last_event& last) -> bool {
+	const auto dev = app.model.read(ez::main).clap_devices.find(dev_id);
+	if (!dev || is_active(ez::main, *dev)) {
+		return false;
+	}
+	dev->service.data->transport = last;
+	return true;
+}
+
 static
 // Called once a frame for each CLAP device (see op::update, which reports anything this throws.)
 auto update(ez::main_t, sbox::app* app, const sbox::device& sbox_dev) -> void {

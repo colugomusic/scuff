@@ -474,6 +474,30 @@ TEST_CASE("a CLAP plugin is given the transport in clap_process::transport, ever
 	CHECK(scuff::get_value(sleepy.id(), PARAM_VIOLATIONS) == 0.0);
 }
 
+TEST_CASE("a device which a restarted sandbox makes again is given the transport, where it is now") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	REQUIRE(host.process_until([&] { return scuff::is_running(sbox) && !host.output(dev.id()).empty(); }));
+	host.events.push_back({dev.id(), make_playing_transport(120.0, 4.0)});
+	REQUIRE(host.process_until([&] { return scuff::get_value(dev.id(), PARAM_PLAYING) == 1.0; }));
+	for (int i = 0; i < 50; i++) { host.process(); }
+	const auto before = scuff::get_value(dev.id(), PARAM_BEATS);
+	REQUIRE(before > 4.0);
+	test::restart_and_wait(rig, sbox, 1);
+	// The host doesn't send the transport again. The new device has it, and isn't behind where the old one was. (It used
+	// to be stopped until the host's next transport event.)
+	REQUIRE(host.process_until([&] { return scuff::get_value(dev.id(), PARAM_PLAYING) == 1.0; }));
+	CHECK(scuff::get_value(dev.id(), PARAM_TEMPO) == doctest::Approx(120.0));
+	CHECK(scuff::get_value(dev.id(), PARAM_BEATS) >= before);
+	const auto after = scuff::get_value(dev.id(), PARAM_BEATS);
+	CHECK(host.process_until([&] { return scuff::get_value(dev.id(), PARAM_BEATS) > after + 0.1; }));
+	CHECK(scuff::get_value(dev.id(), PARAM_VIOLATIONS) == 0.0);
+}
+
 // The transport moves on by the client's cycles, not by the ones the sandbox processed: a sandbox which is late isn't
 // given the next cycle, but the time still passes, and the plugin's transport mustn't fall behind the client's.
 TEST_CASE("the transport doesn't fall behind when a sandbox misses cycles") {

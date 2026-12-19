@@ -1406,6 +1406,19 @@ auto is_active(ez::main_t, const sbox::app& app, id::device dev_id) -> bool {
 	return dev && is_active(ez::main, *dev);
 }
 
+// Gives an inactive device the transport (see msg::in::device_transport.) Returns false for an active one, whose
+// audio belongs to the audio thread. (The audio is made again when the buses change, and keeps it, see
+// keep_state_of_audio.)
+static
+auto set_transport(ez::main_t, const sbox::app& app, id::device dev_id, const sbox::transport::last_event& last) -> bool {
+	const auto dev = find(ez::main, app, dev_id);
+	if (!dev || is_active(ez::main, *dev) || !dev->service.audio) {
+		return false;
+	}
+	dev->service.audio->transport = last;
+	return true;
+}
+
 static auto deactivate(ez::main_t, sbox::app* app, id::device dev_id) -> void;
 
 [[nodiscard]] static
@@ -1776,6 +1789,16 @@ auto flush_inactive_device_events(ez::main_t, sbox::app* app, const sbox::device
 	}
 	auto& data = *vst3_dev.service.data;
 	for (const auto& e : events) {
+		if (const auto t = std::get_if<scuff::events::transport>(&e)) {
+			// Kept for when it's active again (a client doesn't have to send the transport every cycle), as it would have
+			// been if the device had been processing. The audio thread doesn't touch an inactive device's audio. (Its
+			// audio is made again when its buses change, and keeps this, see keep_state_of_audio.)
+			if (vst3_dev.service.audio) {
+				const auto epoch = app->audio_epoch.load(std::memory_order_relaxed);
+				vst3_dev.service.audio->transport = sbox::transport::last_event{*t, epoch, 0};
+			}
+			continue;
+		}
 		const auto pv = std::get_if<scuff::events::param_value>(&e);
 		if (!pv || pv->param >= dev.param_info.size()) {
 			continue;

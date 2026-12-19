@@ -308,16 +308,15 @@ auto report_warning(std::string_view warning) -> void {
 }
 
 static
-auto report_plugin(const plugfile& pf, const plugin_desc& desc, bool has_gui, bool has_params) -> void {
+auto report_plugin(const plugfile& pf, const plugin_desc& desc, bool has_gui) -> void {
 	// The client gives the ID back to the sandbox to find the plugin with, so it has to arrive as it is.
 	if (!scuff::util::is_valid_utf8(desc.id)) {
 		report_broken_plugin(pf, desc, "The plugin's ID isn't valid UTF-8.");
 		return;
 	}
 	nlohmann::json j;
-	j["type"]       = "plugin";
-	j["has-gui"]    = has_gui;
-	j["has-params"] = has_params;
+	j["type"]    = "plugin";
+	j["has-gui"] = has_gui;
 	add(&j, desc);
 	add(&j, pf);
 	write(stdout, j);
@@ -389,9 +388,9 @@ auto scan_clap_plugin(const plugfile& pf, const clap_plugin_factory_t& factory, 
 		return;
 	}
 	guard.activated = true;
-	const auto has_gui    = stream_redirector::call([device] { return scuff::has_gui(*device); });
-	const auto has_params = stream_redirector::call([device] { return scuff::has_params(*device); });
-	report_plugin(pf, to_plugin_desc(*desc), has_gui, has_params);
+	// (Whether it has parameters isn't reported: a device says so itself when it's created, see device_flags.)
+	const auto has_gui = stream_redirector::call([device] { return scuff::has_gui(*device); });
+	report_plugin(pf, to_plugin_desc(*desc), has_gui);
 }	
 
 static
@@ -531,14 +530,13 @@ auto scan_vst3_plugin(const plugfile& pf, const VST3::Hosting::PluginFactory& fa
 		return;
 	}
 	g.active = true;
-	const auto has_params = stream_redirector::call([&] { return g.controller->getParameterCount() > 0; });
 	// It has a GUI if it makes an editor view which can go in this platform's windows. (The view is only made to find
 	// out, and let go of straight away.)
 	const auto has_gui = stream_redirector::call([&] {
 		const auto view = owned(g.controller->createView(ViewType::kEditor));
 		return view && view->isPlatformTypeSupported(scuff::os::get_vst3_platform_type()) == kResultTrue;
 	});
-	report_plugin(pf, desc, has_gui, has_params);
+	report_plugin(pf, desc, has_gui);
 }
 
 static

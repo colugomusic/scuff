@@ -34,6 +34,11 @@ struct device_gui_hide        { id::device::type dev_id; };
 struct device_gui_show        { id::device::type dev_id; };
 struct device_load            { id::device::type dev_id; std::vector<std::byte> state; size_t callback; };
 struct device_request_state   { id::device::type dev_id; size_t callback; };
+// The last transport the client sent to the device, for a device which a restarted sandbox has just made again (a client
+// doesn't have to send the transport every cycle, so the new device would otherwise be stopped until the next one.)
+// `epoch` is the client's cycle it was sent in, and `time` its time in that cycle, so that the sandbox can move it on to
+// the present (see sbox/src/transport.hpp.)
+struct device_transport       { id::device::type dev_id; scuff::events::transport event; uint64_t epoch; uint32_t time; };
 struct event                  { id::device::type dev_id; scuff::event event; };
 struct get_param_value        { id::device::type dev_id; size_t param_idx; size_t callback; };
 struct get_param_value_text   { id::device::type dev_id; size_t param_idx; double value; size_t callback; };
@@ -57,6 +62,7 @@ using msg = std::variant<
 	device_gui_show,
 	device_load,
 	device_request_state,
+	device_transport,
 	event,
 	get_param_value,
 	get_param_value_text,

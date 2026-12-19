@@ -175,6 +175,8 @@ struct app {
 	// thread at the start of each cycle.
 	std::atomic<uint64_t>             audio_epoch = 0;
 	std::atomic<std::thread::id>      audio_thread_id;
+	// Set by the audio thread when it's about to return (see stop_audio.)
+	std::atomic_bool                  audio_thread_finished = false;
 	// The main thread asks the audio thread to call stop_processing on devices which have been deactivated, because
 	// that has to happen on the audio thread, and the client might not be running processing cycles at the time.
 	std::atomic<uint64_t>             stop_processing_requests = 0;

@@ -3,6 +3,7 @@
 #include <cstring>
 #include <filesystem>
 #include "common-event-buffer.hpp"
+#include "common-os.hpp"
 #include "common-param-info.hpp"
 #include "common-signaling.hpp"
 #include "common-messages.hpp"
@@ -33,6 +34,18 @@ namespace scuff::shm {
 static constexpr auto SEGMENT_OVERHEAD = 2048;
 static constexpr auto OBJECT_DATA      = "+data";
 
+// The name to give Boost.Interprocess for a shared memory ID (see os::shm_name.) The IDs themselves are always ASCII.
+[[nodiscard]] inline
+auto native_id(std::string_view id) -> os::shm_name {
+	return os::shm_name(id.begin(), id.end());
+}
+
+// Removes the shared memory object with the ID, if there is one.
+inline
+auto remove(std::string_view id) -> bool {
+	return bip::shared_memory_object::remove(native_id(id).c_str());
+}
+
 struct segment_raii {
 	bip::managed_shared_memory seg;
 	std::string id;
@@ -51,7 +64,7 @@ struct segment_raii {
 		if (this != &rhs) {
 			// Whatever we already had is going to be replaced, so it's the end of it.
 			if (remove_when_done) {
-				bip::shared_memory_object::remove(id.c_str());
+				shm::remove(id);
 			}
 			seg              = std::move(rhs.seg);
 			id               = std::move(rhs.id);
@@ -62,7 +75,7 @@ struct segment_raii {
 	}
 	~segment_raii() {
 		if (remove_when_done) {
-			bip::shared_memory_object::remove(id.c_str());
+			shm::remove(id);
 		}
 	}
 };
@@ -87,7 +100,7 @@ struct region_raii {
 	region_raii& operator=(region_raii&& rhs) noexcept {
 		if (this != &rhs) {
 			if (remove_when_done) {
-				bip::shared_memory_object::remove(id.c_str());
+				shm::remove(id);
 			}
 			region           = std::move(rhs.region);
 			id               = std::move(rhs.id);
@@ -98,7 +111,7 @@ struct region_raii {
 	}
 	~region_raii() {
 		if (remove_when_done) {
-			bip::shared_memory_object::remove(id.c_str());
+			shm::remove(id);
 		}
 	}
 };
@@ -113,11 +126,11 @@ auto is_valid(const segment_raii& seg) -> bool {
 // removed, or nobody would ever remove it. A segment which was already there isn't ours, so it's left alone.
 auto create_segment(std::string_view id, size_t segment_size) -> bip::managed_shared_memory {
 	try {
-		return bip::managed_shared_memory{bip::create_only, std::string{id}.c_str(), segment_size};
+		return bip::managed_shared_memory{bip::create_only, native_id(id).c_str(), segment_size};
 	}
 	catch (const bip::interprocess_exception& err) {
 		if (err.get_error_code() != bip::already_exists_error) {
-			bip::shared_memory_object::remove(std::string{id}.c_str());
+			shm::remove(id);
 		}
 		throw;
 	}
@@ -227,6 +240,13 @@ struct sandbox_data {
 	// The client increments this regularly to show that it is still alive. This is out of
 	// band (not a message) so that it can't get stuck behind a big message in the queue.
 	std::atomic<uint64_t> client_heartbeat;
+	// The other way round: the sandbox increments this on every frame of its main loop, so that the client can tell a
+	// sandbox which is stuck (still running, but not answering anything) from one which is only busy. A process which is
+	// stuck is still running as far as the system is concerned. See SANDBOX_HEARTBEAT_TIMEOUT_MS.
+	std::atomic<uint64_t> sandbox_heartbeat;
+	// How many event messages (msg::in::event) the sandbox has received. The client compares it with how many it has
+	// sent, so that events it writes straight to the shared memory can't overtake the ones it sent as messages.
+	std::atomic<uint64_t> msg_events_received;
 };
 
 struct group_data {
@@ -321,7 +341,7 @@ auto create_group(std::string_view shmid, bool remove_when_done, const audio_con
 [[nodiscard]] static
 auto open_group(std::string_view shmid) -> group {
 	group shm;
-	shm.seg.seg             = bip::managed_shared_memory{bip::open_only, std::string{shmid}.c_str()};
+	shm.seg.seg             = bip::managed_shared_memory{bip::open_only, native_id(shmid).c_str()};
 	shm.seg.id              = shmid;
 	require_shm_obj<group_data>(&shm.seg.seg, OBJECT_DATA, 1, &shm.data);
 	signaling::init(signaling::sandboxside_group_init{shmid, {&shm.signaling, &shm.data->signaling}});
@@ -347,7 +367,7 @@ auto create_sandbox(std::string_view shmid, bool remove_when_done) -> sandbox {
 [[nodiscard]] static
 auto open_sandbox(std::string_view shmid) -> sandbox {
 	sandbox shm;
-	shm.seg.seg             = bip::managed_shared_memory{bip::open_only, std::string{shmid}.c_str()};
+	shm.seg.seg             = bip::managed_shared_memory{bip::open_only, native_id(shmid).c_str()};
 	shm.seg.id              = shmid;
 	require_shm_obj<sandbox_data>(&shm.seg.seg, OBJECT_DATA, 1, &shm.data);
 	signaling::init(signaling::sandboxside_sandbox_init{shmid, {&shm.signaling, &shm.data->signaling}});
@@ -394,7 +414,7 @@ auto set_device_pointers(device* shm, const audio_config& config) -> void {
 auto create_device(std::string_view id, bool remove_when_done, const audio_config& config) -> device {
 	device shm;
 	const auto size = get_device_segment_size(config);
-	auto obj = bip::shared_memory_object{bip::create_only, std::string{id}.c_str(), bip::read_write};
+	auto obj = bip::shared_memory_object{bip::create_only, native_id(id).c_str(), bip::read_write};
 	// From here on, if anything goes wrong then seg removes what was made, or nobody would ever remove it. (It isn't
 	// set up before the object is made, because an object which was already there isn't ours.)
 	shm.seg.id               = id;
@@ -423,7 +443,7 @@ auto open_device(std::string_view id, bool remove_when_done, const audio_config&
 		throw std::runtime_error{"Invalid audio config."};
 	}
 	device shm;
-	auto obj = bip::shared_memory_object{bip::open_only, std::string{id}.c_str(), bip::read_write};
+	auto obj = bip::shared_memory_object{bip::open_only, native_id(id).c_str(), bip::read_write};
 	shm.seg.id               = id;
 	shm.seg.remove_when_done = remove_when_done;
 	bip::offset_t obj_size = 0;

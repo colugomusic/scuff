@@ -59,9 +59,14 @@ auto process(ez::ui_t, const general_ui& ui) -> void {
 static
 auto process(ez::ui_t, scuff::id::group group_id, const group_ui& ui) -> void {
 	check_complete(ui);
-	const auto m      = DATA_->model.read(ez::ui);
-	const auto& group = m.groups.at(group_id);
-	while (const auto task = pop_task(&group.service->ui)) {
+	const auto m     = DATA_->model.read(ez::ui);
+	const auto group = m.groups.find(group_id);
+	if (!group) {
+		// The group has been erased. (A host may keep calling this until its own teardown.) Anything which was waiting to
+		// be reported for it went with it: the host has said it doesn't care about the group any more.
+		return;
+	}
+	while (const auto task = pop_task(&group->service->ui)) {
 		task(ui);
 	}
 }

@@ -6,7 +6,10 @@
 #include "op.hpp"
 #include <fulog.hpp>
 #include <array>
+#include <chrono>
+#include <cstdlib>
 #include <format>
+#include <thread>
 
 namespace scuff::sbox {
 
@@ -145,6 +148,10 @@ auto on_audio_thread_stopping(ez::audio_t, sbox::app* app) -> void {
 
 static
 auto thread_proc(scuff::stop_token stop_token, ez::audio_t, sbox::app* app) -> void {
+	struct finished_guard {
+		sbox::app* app;
+		~finished_guard() { app->audio_thread_finished.store(true, std::memory_order_release); }
+	} const finished{app};
 	app->audio_thread_id = std::this_thread::get_id();
 	try {
 		fu::debug_log("INFO: Audio thread has started.");
@@ -204,6 +211,7 @@ static
 auto start_audio(ez::main_t, sbox::app* app, double sr) -> void {
 	fu::debug_log("INFO: start_audio()");
 	if (!app->audio_thread.joinable()) {
+		app->audio_thread_finished = false;
 		app->audio_thread = scuff::jthread{thread_proc, ez::audio, app};
 	}
 	if (!scuff::os::set_realtime_priority(&app->audio_thread, get_audio_period(*app, sr))) {
@@ -211,14 +219,27 @@ auto start_audio(ez::main_t, sbox::app* app, double sr) -> void {
 	}
 }
 
+// Stops the audio thread, waiting for at most AUDIO_STOP_TIMEOUT_MS. If it doesn't stop in time, a plugin is stuck in
+// its process function (or the thread is stuck some other way.) The thread can't be stopped from outside, and this
+// thread can't carry on as if it had stopped (the plugins it's using would be destroyed under it), so the process
+// exits, without running any destructors. The client sees the process stop, and reports a crash.
 static
 auto stop_audio(ez::main_t, sbox::app* app) -> void {
 	fu::debug_log("INFO: stop_audio()");
-	if (app->audio_thread.joinable()) {
-		app->audio_thread.request_stop();
-		signaling::unblock_self(app->sandbox_signaler);
-		app->audio_thread.join();
+	if (!app->audio_thread.joinable()) {
+		return;
 	}
+	app->audio_thread.request_stop();
+	signaling::unblock_self(app->sandbox_signaler);
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{AUDIO_STOP_TIMEOUT_MS};
+	while (!app->audio_thread_finished.load(std::memory_order_acquire)) {
+		if (std::chrono::steady_clock::now() > deadline) {
+			fu::log(std::format("ERROR: The audio thread didn't stop within {} ms (a plugin is probably stuck in its process function.) Exiting.", AUDIO_STOP_TIMEOUT_MS));
+			std::_Exit(EXIT_FAILURE);
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds{1});
+	}
+	app->audio_thread.join();
 }
 
 } // scuff::sbox

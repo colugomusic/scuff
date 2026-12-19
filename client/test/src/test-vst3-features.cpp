@@ -124,6 +124,37 @@ TEST_CASE("vst3 features: the plugin is told about the transport") {
 	CHECK(r.value(PARAM_VIOLATIONS) == 0.0);
 }
 
+TEST_CASE("vst3 features: a transport sent while the device is inactive is kept for when it's active") {
+	using namespace scuff::events;
+	test::rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_vst3_device(sbox, test::VST3_GAIN_PLUGIN)};
+	// The group isn't active. This used to be dropped, and the plugin saw a stopped transport until the next one.
+	scuff::push_event(dev.id(), make_transport(transport_flags_has_tempo | transport_flags_has_beats_timeline | transport_flags_has_time_signature, 140.0, 2.0));
+	// A round trip, so that the sandbox has had the event before the group is activated.
+	std::ignore = scuff::save(dev.id());
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	const auto tempo = [&] { return scuff::get_value(dev.id(), PARAM_TEMPO) * MAX_TEMPO; };
+	const auto beats = [&] { return scuff::get_value(dev.id(), PARAM_BEATS) * MAX_BEATS; };
+	CHECK(host.process_until([&] { return tempo() == doctest::Approx(140.0) && beats() == doctest::Approx(2.0); }));
+	CHECK(scuff::get_value(dev.id(), PARAM_VIOLATIONS) == 0.0);
+}
+
+TEST_CASE("vst3 features: a device which a restarted sandbox makes again is given the transport, where it is now") {
+	using namespace scuff::events;
+	running_rig r;
+	r.send(make_transport(transport_flags_has_tempo | transport_flags_has_beats_timeline | transport_flags_is_playing, 120.0, 4.0));
+	REQUIRE(r.sees([&] { return r.tempo() == doctest::Approx(120.0) && r.transport() == 1; }));
+	for (int i = 0; i < 50; i++) { r.host.process(); }
+	const auto before = r.beats();
+	REQUIRE(before > 4.0);
+	test::restart_and_wait(r.rig, r.sbox, 1);
+	CHECK(r.sees([&] { return r.tempo() == doctest::Approx(120.0) && r.transport() == 1 && r.beats() >= before; }));
+	CHECK(r.value(PARAM_VIOLATIONS) == 0.0);
+}
+
 // The client says where the transport is only once. While it plays, the positions move on (see above), and when they pass
 // the end of the loop they go back to its start. The bar position moves on with them.
 TEST_CASE("vst3 features: the transport's positions wrap around the loop, and the bar moves on") {

@@ -32,6 +32,10 @@ namespace scan_ {
 // So a scan of one file is limited in how long it can take, and only a few of them are done at once.
 static constexpr auto MAX_CONCURRENT_SCANS  = 4;
 static constexpr auto SCAN_TIMEOUT          = std::chrono::seconds{60};
+// Listing the plugin files doesn't run any plugin code, but it walks the search paths, and one of them can be on a mount
+// which never answers. Normally the listing takes well under a second, so this is only there so that it can't hang the
+// scan for ever.
+static constexpr auto LISTING_TIMEOUT       = std::chrono::minutes{5};
 // How long the pipes of a scanner which has exited are given to reach the end. Something the plugin started (a helper
 // process) can inherit them and keep them open for ever, and the scan would never finish.
 static constexpr auto PIPE_GRACE_PERIOD     = std::chrono::seconds{2};
@@ -179,7 +183,6 @@ auto read_broken_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> voi
 		const std::string url     = j.at("url");
 		const std::string vendor  = j.at("vendor");
 		const std::string version = j.at("version");
-		const auto path           = json_path(j);
 		scuff::plugin plugin;
 		plugin.id       = id::plugin{id_gen_++};
 		plugin.ext_id   = ext::id::plugin{id};
@@ -241,8 +244,13 @@ auto on_finished(scan_::scanner* scanner, scan_proc* proc) -> void {
 	const auto exit_code = proc->proc.exit_code();
 	if (proc == scanner->listing) {
 		scanner->listing    = nullptr;
-		scanner->listing_ok = exit_code == 0;
-		if (exit_code != 0) {
+		scanner->listing_ok = exit_code == 0 && !proc->timed_out;
+		if (proc->timed_out) {
+			// The files which were listed before it stopped are still scanned. Nothing is marked as missing, since the
+			// listing didn't get to the end.
+			ui::scan_error(ez::nort, "Timed out while listing the plugin files.");
+		}
+		else if (exit_code != 0) {
 			ui::scan_error(ez::nort, std::format("The plugin file listing stopped unexpectedly (exit code {}.)", exit_code));
 		}
 		return;
@@ -422,7 +430,10 @@ auto compare_versions(std::string_view lhs, std::string_view rhs) -> int {
 	return 0;
 }
 
-// Devices which were created before their plugin was known are given another go now that it's known.
+// Devices which were created before their plugin was known are given another go now that it's known. Whoever asked for
+// them was told plugin_not_found at the time, so a creation (or a failure) is reported through on_device_late_create.
+// Whatever the host has set on such a device since, and the connections which were waiting for it, are given to it
+// after it's created.
 static
 auto retry_failed_devices(effects& fx, model&& m, const scuff::plugin& plugin, scuff::scan_flags flags) -> model {
 	if (!(flags.value & scuff::scan_flags::retry_failed_devices)) {
@@ -438,21 +449,20 @@ auto retry_failed_devices(effects& fx, model&& m, const scuff::plugin& plugin, s
 		if (!sbox) {
 			continue;
 		}
-		const auto fn = [group = sbox->group, cb = dev.creation_callback](scuff::create_device_result result) {
-			if (cb) {
-				cb(result);
-			}
+		dev.plugin       = plugin.id;
+		dev.error        = {};
+		dev.flags.value |= client_device_flags::create_sent;
+		m.devices = m.devices.insert(dev);
+		// Each device is marked before its connections are collected, so a connection between two of these devices is
+		// sent once, with the second of them (after both device_creates.)
+		const auto conns = impl::connections_to_make(m, dev.id);
+		const auto fn    = [group = sbox->group](scuff::create_device_result result) {
 			ui::on_device_late_create(ez::nort, group, result);
 		};
-		dev.plugin            = plugin.id;
-		dev.error             = {};
-		dev.creation_callback = {};
-		dev.flags.value      |= client_device_flags::create_sent;
-		m.devices = m.devices.insert(dev);
-		fx.add([service = sbox->service, dev_id = dev.id, type = dev.type, path = *plugfile.path, ext_id = plugin.ext_id, has_gui = plugin.has_gui, fn] {
-			const auto on_fail  = [fn, dev_id](request_error error) { fn(std::unexpected{create_device_error{dev_id, error}}); };
-			const auto callback = service->return_buffers.device_create_results.put({fn, on_fail}, request_deadline(CREATE_REQUEST_TIMEOUT_MS));
-			service->enqueue(msg::in::device_create{dev_id.value, type, path, ext_id.value, has_gui, callback});
+		fx.add([service = sbox->service, dev, path = *plugfile.path, has_gui = plugin.has_gui, conns, fn] {
+			impl::send_device_create(*service, dev.id, dev.type, path, dev.plugin_ext_id, has_gui, fn);
+			impl::send_device_settings(*service, dev);
+			impl::send_connections(*service, conns);
 		});
 	}
 	return std::move(m);
@@ -664,6 +674,7 @@ auto scan_system_for_installed_plugins(scan_::scanner* scanner) -> void {
 	}
 	try {
 		scanner->listing = start_scanner_process(scanner, make_exe_args_for_plugin_listing(scanner->additional_search_paths), {});
+		scanner->listing->deadline = std::chrono::steady_clock::now() + LISTING_TIMEOUT;
 	}
 	catch (const std::exception& err) {
 		ui::scan_error(ez::nort, std::format("Failed to start the scanner: {}", err.what()));

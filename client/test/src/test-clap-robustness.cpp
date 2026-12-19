@@ -300,3 +300,30 @@ TEST_CASE("events for a device which the sandbox doesn't have aren't reported as
 	}
 	CHECK(errors.empty());
 }
+
+TEST_CASE("a sandbox whose plugin is stuck in process() when it's deactivated exits, and is reported as crashed") {
+	// Without the time limit on stopping the audio thread, the sandbox's main thread waited for ever, and the host was
+	// never told anything was wrong. (This takes AUDIO_STOP_TIMEOUT_MS.)
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox, test::STALL_PLUGIN)};
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	REQUIRE(settles_at(&host, dev.id(), 1.0f));
+	// As good as stuck: 100 seconds in each process() call.
+	host.events.push_back(test::make_param_event(dev.id(), PARAM_STALL_MS.value, 100000.0));
+	host.process();
+	host.process();
+	std::string crash;
+	auto ui = test::make_group_ui();
+	ui.on_sbox_crashed = [&crash](scuff::id::sandbox, std::string_view error) { crash = error; };
+	const auto started = test::clock::now();
+	scuff::deactivate(rig.group.id());
+	REQUIRE(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return !crash.empty(); }, std::chrono::milliseconds(scuff::AUDIO_STOP_TIMEOUT_MS + 15000)));
+	CHECK(test::clock::now() - started >= std::chrono::milliseconds(scuff::AUDIO_STOP_TIMEOUT_MS));
+	CHECK(!scuff::is_running(sbox));
+	// And it can be brought back.
+	REQUIRE_NOTHROW(scuff::restart(sbox, test::sbox_exe_path()));
+	CHECK(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); return scuff::was_created_successfully(dev.id()); }));
+}
