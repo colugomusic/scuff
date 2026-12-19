@@ -310,8 +310,16 @@ auto activate(ez::main_t, sbox::app* app, double sr, uint64_t activation) -> voi
 	start_audio(ez::main, app, sr);
 	const auto m = app->model.read(ez::main);
 	for (const auto& dev : m.devices) {
-		if (activate(ez::main, app, dev, sr)) {
-			report_latency(ez::main, app, dev);
+		// A device which can't be activated doesn't stop the others. (Activating a device which is already running at
+		// another sample rate deactivates it first, which throws if the audio thread doesn't let go of it in time.)
+		try {
+			if (activate(ez::main, app, dev, sr)) {
+				report_latency(ez::main, app, dev);
+			}
+		}
+		catch (const std::exception& err) {
+			fu::log(std::format("ERROR: Failed to activate device {}: {}", dev.id.value, err.what()));
+			app->msgs_out.lock()->push_back(scuff::msg::out::report_error{std::format("Failed to activate device {}: {}", dev.id.value, err.what())});
 		}
 	}
 	fu::debug_log("msg out -> confirm_activated");

@@ -1708,11 +1708,14 @@ auto do_restart(ez::main_t, sbox::app* app, id::device dev_id, int32_t flags) ->
 		}
 		return;
 	}
+	// Whether the kIoChanged branch has just deactivated and activated the device again (which reads its latency again.)
+	auto restarted = false;
 	if (flags & sv::kIoChanged) {
 		// Its buses have changed. It has to be deactivated while they're read again, and then activated again.
 		const auto dev        = app->model.read(ez::main).devices.at(dev_id);
 		const auto vst3_dev   = app->model.read(ez::main).vst3_devices.at(dev_id);
 		const auto was_active = is_active(ez::main, vst3_dev);
+		restarted             = was_active;
 		if (was_active) {
 			deactivate(ez::main, app, dev_id);
 		}
@@ -1729,8 +1732,9 @@ auto do_restart(ez::main_t, sbox::app* app, id::device dev_id, int32_t flags) ->
 			}
 		}
 	}
-	if (flags & sv::kLatencyChanged) {
-		// The latency is read again when it's activated again (see op::restart, which reports it.)
+	if ((flags & sv::kLatencyChanged) && !restarted) {
+		// The latency is read again when it's activated again (see op::restart, which reports it.) If the kIoChanged
+		// branch has just done that, its latency report is already scheduled.
 		const auto dev = app->model.read(ez::main).devices.at(dev_id);
 		set_flags(&dev.service->atomic_flags, device_atomic_flags::schedule_restart);
 	}

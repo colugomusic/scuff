@@ -357,14 +357,20 @@ auto scan_clap_plugin(const plugfile& pf, const clap_plugin_factory_t& factory, 
 	host.url              = "https://github.com/colugomusic/scuff";
 	host.vendor           = "Moron Enterprises";
 	host.version          = "0.0.0";
+	// A plugin made for a version of CLAP which isn't compatible doesn't agree with us about what the structs look like.
+	// Only the version and the ID (the first two fields, which have always been) are read, so that the host can tell
+	// which plugin it is. Nothing else in the descriptor is.
+	if (!clap_version_is_compatible(desc->clap_version)) {
+		auto id_only = plugin_desc{};
+		if (desc->id && has_null_within_allowed_size(desc->id, CLAP_NAME_SIZE)) {
+			id_only.id = desc->id;
+		}
+		report_broken_plugin(pf, id_only, std::format("The plugin was made for CLAP {}.{}.{}, which isn't compatible.", desc->clap_version.major, desc->clap_version.minor, desc->clap_version.revision));
+		return;
+	}
 	if (!desc->id || !has_null_within_allowed_size(desc->id, CLAP_NAME_SIZE)) {
 		// Without an ID the plugin can't be created, or found again.
 		report_broken_plugin(pf, to_plugin_desc(*desc), "The plugin's descriptor has no ID.");
-		return;
-	}
-	// A plugin made for a version of CLAP which isn't compatible doesn't agree with us about what the structs look like.
-	if (!clap_version_is_compatible(desc->clap_version)) {
-		report_broken_plugin(pf, to_plugin_desc(*desc), std::format("The plugin was made for CLAP {}.{}.{}, which isn't compatible.", desc->clap_version.major, desc->clap_version.minor, desc->clap_version.revision));
 		return;
 	}
 	const auto device = stream_redirector::invoke(factory, &clap_plugin_factory_t::create_plugin, &factory, &host, desc->id);

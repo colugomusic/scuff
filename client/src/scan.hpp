@@ -458,11 +458,18 @@ auto retry_failed_devices(effects& fx, model&& m, const scuff::plugin& plugin, s
 		if (!sbox) {
 			continue;
 		}
-		if (dev.plugin && !(sbox->flags.value & sandbox_flags::launched)) {
+		const auto launched = sbox->flags.value & sandbox_flags::launched;
+		if (dev.plugin && !launched) {
 			continue;
 		}
-		dev.plugin       = plugin.id;
-		dev.error        = {};
+		dev.plugin = plugin.id;
+		dev.error  = {};
+		if (!launched) {
+			// The sandbox has stopped, so there's nobody to send it to. Now that the device has a plugin, it's created
+			// when the sandbox is restarted (see restart, which only creates devices which have one.)
+			m.devices = m.devices.insert(dev);
+			continue;
+		}
 		dev.flags.value |= client_device_flags::create_sent;
 		m.devices = m.devices.insert(dev);
 		// Each device is marked before its connections are collected, so a connection between two of these devices is

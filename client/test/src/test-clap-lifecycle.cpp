@@ -909,3 +909,42 @@ TEST_CASE("a state loaded into a device whose plugin isn't known yet is kept, an
 	scuff::ui_update(group.id(), group_ui);
 	CHECK(errors.empty());
 }
+
+// Like the one above, but the device's sandbox has stopped when the plugin is found. There's nobody to create it then:
+// it's created when the sandbox is restarted, and that's the only thing the host hears about its creation.
+TEST_CASE("a device whose plugin is found while its sandbox is stopped is created when the sandbox is restarted") {
+	scuff::shutdown();
+	scuff::init();
+	REQUIRE(!scuff::find(scuff::ext::id::plugin{test::GAIN_PLUGIN}));
+	const auto group   = scuff::managed_group{scuff::create_group(nullptr)};
+	const auto sbox    = scuff::managed_sandbox{scuff::create_sandbox(group.id(), test::sbox_exe_path())};
+	const auto created = scuff::create_device(sbox.id(), scuff::plugin_type::clap, {test::GAIN_PLUGIN});
+	REQUIRE(!created.has_value());
+	REQUIRE(created.error().error == scuff::request_error::plugin_not_found);
+	const auto dev = scuff::managed_device{scuff::device_id(created)};
+	std::vector<scuff::create_device_result> late;
+	bool crashed = false;
+	auto group_ui = test::make_group_ui();
+	group_ui.on_device_late_create = [&late](scuff::create_device_result r) { late.push_back(r); };
+	group_ui.on_sbox_crashed       = [&crashed](scuff::id::sandbox, std::string_view) { crashed = true; };
+	// (The crash is reported once the client has dealt with the process stopping.)
+	test::kill_all_sandboxes();
+	REQUIRE(test::wait_until([&] { scuff::ui_update(group.id(), group_ui); return crashed; }));
+	std::optional<bool> completed;
+	auto general_ui = test::make_general_ui();
+	general_ui.on_scan_complete = [&completed](bool c) { completed = c; };
+	REQUIRE_NOTHROW(scuff::scan(test::scan_exe_path(), {scuff::scan_flags::retry_failed_devices}));
+	REQUIRE(test::wait_until([&] { scuff::ui_update(general_ui); return completed.has_value(); }, std::chrono::seconds(60)));
+	CHECK(*completed);
+	scuff::ui_update(group.id(), group_ui);
+	CHECK(late.empty());
+	CHECK(!scuff::was_created_successfully(dev.id()));
+	REQUIRE_NOTHROW(scuff::restart(sbox.id(), test::sbox_exe_path()));
+	REQUIRE(test::wait_until([&] { scuff::ui_update(group.id(), group_ui); return !late.empty(); }));
+	// A round trip, so that anything else which was going to be reported about it has been.
+	std::ignore = scuff::save(dev.id());
+	scuff::ui_update(group.id(), group_ui);
+	REQUIRE(late.size() == 1);
+	CHECK(late[0].has_value());
+	CHECK(scuff::was_created_successfully(dev.id()));
+}
