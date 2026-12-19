@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <thread>
+#include <optional>
 #include <vector>
 #include <immer/box.hpp>
 #include <immer/flex_vector.hpp>
@@ -73,6 +74,10 @@ struct device_service {
 	std::atomic<uint64_t> dirty_marker    = 0;
 	std::atomic<uint64_t> autosave_marker = 0;
 	bool autosave_failure_reported = false; // Main thread only.
+	// A hash of the state the client has for the device, as far as the sandbox knows: the bytes it last sent it (an
+	// autosave, or a state the client asked for.) Nothing if it doesn't know (the client has loaded a state since.) An
+	// autosave of the same bytes isn't sent (see autosave.) Main thread only.
+	std::optional<size_t> client_state_hash;
 	std::atomic_bool audio_error_reported = false; // Whether an error while processing this device has been reported.
 	device_atomic_flags atomic_flags;
 	// What the device (or the host, about the device) logged, for the main thread, which reports it to the client. It can

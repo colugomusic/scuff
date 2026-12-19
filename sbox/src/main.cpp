@@ -124,6 +124,13 @@ auto autosave(ez::main_t, sbox::app* app, const sbox::device& dev) -> void {
 		dev.service->autosave_marker = dirty_marker;
 		// If it fails again later, that's reported again.
 		dev.service->autosave_failure_reported = false;
+		// A plugin which says it has changed when it hasn't (some say kParamValuesChanged whenever their GUI redraws)
+		// would otherwise have its whole state sent to the client at every interval.
+		const auto hash = hash_state(*state);
+		if (dev.service->client_state_hash == hash) {
+			return;
+		}
+		dev.service->client_state_hash = hash;
 		fu::debug_log("msg out -> device_autosave");
 		app->msgs_out.lock()->push_back(scuff::msg::out::device_autosave{dev.id.value, std::move(*state)});
 		return;

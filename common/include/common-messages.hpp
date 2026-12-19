@@ -25,7 +25,7 @@ struct close_all_editors      {};
 struct crash                  {}; // Tell the sandbox process to crash. Important for testing.
 struct deactivate             {};
 struct device_connect         { int64_t out_dev_id; size_t out_port; int64_t in_dev_id; size_t in_port; };
-// has_gui is what the scanner found out about the plugin. A VST3 device's GUI goes by it, because finding out again
+// has_gui is what the scanner found out about the plugin. A VST3 device takes a yes as it is, because finding out again
 // would mean making an editor view, which can be slow (see vst3::create_device.)
 struct device_create          { id::device::type dev_id; plugin_type type; std::filesystem::path plugfile_path; std::string plugin_id; bool has_gui; size_t callback; };
 struct device_disconnect      { int64_t out_dev_id; size_t out_port; int64_t in_dev_id; size_t in_port; };

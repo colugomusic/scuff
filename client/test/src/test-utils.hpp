@@ -88,6 +88,21 @@ static constexpr auto VST3_SYNTH_PLUGIN = "5C0FF0017E5700000000000000000005";
 // Make sure the scanner has found the VST3 test plugins, in the place they're built. VST3 has no environment variable
 // like CLAP_PATH, so they're found through the scan's additional search paths. (Another test may have scanned without
 // them, or found a copy of them somewhere else, so this checks where the one it would use is.)
+// Scans the test VST3 plugins (again, if they've been scanned already), and waits for it to finish.
+inline
+auto scan_vst3() -> void {
+	bool complete = false;
+	auto ui = make_general_ui();
+	ui.on_scan_complete = [&complete] { complete = true; };
+	REQUIRE_NOTHROW(scuff::scan(scan_exe_path(), {}, {TEST_VST3_PLUGIN_DIR}));
+	const auto deadline = clock::now() + std::chrono::seconds(60);
+	while (!complete && clock::now() < deadline) {
+		scuff::ui_update(ui);
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
+	REQUIRE(complete);
+}
+
 inline
 auto ensure_vst3_scanned() -> void {
 	ensure_scanned();
@@ -99,16 +114,7 @@ auto ensure_vst3_scanned() -> void {
 	if (is_ready()) {
 		return;
 	}
-	bool complete = false;
-	auto ui = make_general_ui();
-	ui.on_scan_complete = [&complete] { complete = true; };
-	REQUIRE_NOTHROW(scuff::scan(scan_exe_path(), {}, {TEST_VST3_PLUGIN_DIR}));
-	const auto deadline = clock::now() + std::chrono::seconds(60);
-	while (!complete && clock::now() < deadline) {
-		scuff::ui_update(ui);
-		std::this_thread::sleep_for(std::chrono::milliseconds(20));
-	}
-	REQUIRE(complete);
+	scan_vst3();
 	REQUIRE(is_ready());
 }
 

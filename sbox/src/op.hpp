@@ -244,6 +244,9 @@ auto load(ez::main_t, sbox::app* app, id::device dev_id, const std::vector<std::
 		// sent what the plugin made of the state (which isn't always the same bytes), for when the sandbox is restarted.
 		if (const auto dev = app->model.read(ez::main).devices.find(dev_id)) {
 			dev->service->dirty_marker++;
+			// The client keeps the bytes it loaded as the device's saved state until the next autosave, which has to be
+			// sent even if it's the same as the last one.
+			dev->service->client_state_hash.reset();
 		}
 	}
 	return loaded;
@@ -393,7 +396,7 @@ auto device_disconnect(ez::main_t, sbox::app* app, id::device out_dev_id, size_t
 
 static
 // `has_gui` is what the scanner found out about the plugin, if there was a scan (there isn't in the test modes.) A VST3
-// device's GUI goes by it (see vst3::create_device.) A CLAP device finds out itself, which is quick.
+// device takes a yes as it is (see vst3::create_device.) A CLAP device finds out itself, which is quick.
 auto device_create(ez::main_t, sbox::app* app, plugin_type type, id::device dev_id, const std::filesystem::path& plugfile_path, std::string_view plugin_id, std::optional<bool> has_gui = std::nullopt) -> sbox::device {
 	if (type == plugin_type::clap || type == plugin_type::vst3) {
 		if (type == plugin_type::clap) { clap::create_device(ez::main, app, dev_id, plugfile_path, plugin_id); }

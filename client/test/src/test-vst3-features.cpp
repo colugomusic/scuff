@@ -2,7 +2,10 @@
 // The VST3 test plugins report both in read-only parameters (see test-vst3-plugin.cpp.)
 
 #include "test-utils.hpp"
+#include <chrono>
+#include <cmath>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -218,4 +221,43 @@ TEST_CASE("vst3 features: the transport carries on when the plugin's buses chang
 	CHECK(r.tempo() == doctest::Approx(120.0));
 	CHECK(r.transport() == 1);
 	CHECK(r.value(PARAM_VIOLATIONS) == 0.0);
+}
+
+// The transport moves on while a device is inactive (while it's reloaded, say), as it does for the other devices: when
+// it's processed again, it's where the others are, not where it was when it stopped.
+TEST_CASE("vst3 features: a device which was reloaded isn't behind the transport") {
+	using namespace scuff::events;
+	static constexpr auto PARAM_RELOAD  = scuff::idx::param{19};
+	static constexpr auto PARAM_CREATED = scuff::idx::param{20};
+	// The reload takes a while, during which the sandbox processes the other device.
+	test::set_env("SCUFF_TEST_PLUGIN_SLOW_INIT_MS", "500");
+	test::rig rig;
+	const auto sbox  = rig.add_sandbox();
+	const auto dev   = scuff::managed_device{make_vst3_device(sbox, test::VST3_GAIN_PLUGIN)};
+	const auto other = scuff::managed_device{make_vst3_device(sbox, test::VST3_GAIN_PLUGIN)};
+	test::set_env("SCUFF_TEST_PLUGIN_SLOW_INIT_MS", nullptr);
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	host.add(other.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	REQUIRE(host.process_until([&] { return scuff::is_running(sbox) && !host.output(dev.id()).empty(); }));
+	const auto beats = [](scuff::id::device d) { return scuff::get_value(d, PARAM_BEATS) * MAX_BEATS; };
+	const auto transport = make_transport(transport_flags_has_tempo | transport_flags_has_beats_timeline | transport_flags_is_playing, 120.0, 4.0);
+	host.events.push_back({dev.id(), transport});
+	host.events.push_back({other.id(), transport});
+	REQUIRE(host.process_until([&] { return beats(dev.id()) > 4.0 && beats(other.id()) > 4.0; }));
+	const auto created = scuff::get_value(dev.id(), PARAM_CREATED);
+	host.events.push_back(test::make_param_event(dev.id(), PARAM_RELOAD.value, 1.0));
+	// Cycles go on being processed while it's reloaded. (Nothing is asked of the sandbox meanwhile: it would only answer
+	// once the reload was done.)
+	const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+	while (std::chrono::steady_clock::now() < until) {
+		host.process();
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	REQUIRE(scuff::get_value(dev.id(), PARAM_CREATED) > created);
+	// Half a second at 120 BPM is a beat. (A cycle is about a hundredth of one, and the two values are read at slightly
+	// different times.)
+	CHECK(host.process_until([&] { return beats(dev.id()) > 4.0 && std::abs(beats(dev.id()) - beats(other.id())) < 0.1; }, std::chrono::seconds(2)));
+	CHECK(scuff::get_value(dev.id(), PARAM_VIOLATIONS) == 0.0);
 }

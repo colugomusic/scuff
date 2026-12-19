@@ -108,6 +108,28 @@ TEST_CASE("vst3 gui: a device has a GUI if its plugin has an editor") {
 	CHECK(scuff::get_value(synth.id(), PARAM_VIOLATIONS) == 0.0);
 }
 
+// The sandbox takes the scanner's word for it that a plugin has a GUI, but not that it hasn't: the scanner makes the
+// editor in different circumstances, and the plugin may have gained one since.
+TEST_CASE("vst3 gui: a device has a GUI even if the scanner didn't find one") {
+	test::ensure_vst3_scanned();
+	test::set_env("SCUFF_TEST_PLUGIN_NO_EDITOR", "1");
+	test::scan_vst3();
+	test::set_env("SCUFF_TEST_PLUGIN_NO_EDITOR", nullptr);
+	const auto plugin = scuff::find(scuff::ext::id::plugin{test::VST3_SYNTH_PLUGIN});
+	REQUIRE(bool(plugin));
+	CHECK_FALSE(scuff::has_gui(plugin));
+	{
+		test::rig rig;
+		const auto sbox  = rig.add_sandbox();
+		const auto synth = scuff::managed_device{make_vst3_device(sbox, test::VST3_SYNTH_PLUGIN)};
+		CHECK(scuff::has_gui(synth.id()));
+		CHECK(scuff::get_value(synth.id(), PARAM_VIOLATIONS) == 0.0);
+	}
+	// The other tests expect the scanner to have found it.
+	test::scan_vst3();
+	CHECK(scuff::has_gui(scuff::find(scuff::ext::id::plugin{test::VST3_SYNTH_PLUGIN})));
+}
+
 TEST_CASE("vst3 gui: the editor opens in a window, and closes") {
 	editor_rig r;
 	r.show();

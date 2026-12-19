@@ -15,11 +15,19 @@
 #include <cstring>
 #include <format>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <variant>
+#include <vector>
 
 namespace scuff::sbox {
+
+[[nodiscard]] static
+// For device_service::client_state_hash.
+auto hash_state(const std::vector<std::byte>& state) -> size_t {
+	return std::hash<std::string_view>{}(std::string_view{reinterpret_cast<const char*>(state.data()), state.size()});
+}
 
 // Flags ////////////////////////////////////////////////////////////////////////////////////////////////////////////
 

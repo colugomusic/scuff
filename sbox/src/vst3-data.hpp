@@ -26,6 +26,7 @@
 #include <atomic>
 #include <bit>
 #include <optional>
+#include <set>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -255,6 +256,35 @@ static constexpr size_t MAX_ACTIVE_NOTES = 1024;
 // way of the ones clients usually use, which makes the plugin's output, and a plugin's log, easier to follow. It isn't
 // needed to keep them apart: the plugin never sees the client's IDs, see active_note.)
 static constexpr int32_t FIRST_HOST_NOTE_ID = 0x40000000;
+// The notes which ended most recently: the last MAX_ACTIVE_NOTES of them, the oldest forgotten first. What the plugin
+// outputs about a note after it has ended (its note off, if it passes notes through, or anything a note effect such as
+// a MIDI delay or an arpeggiator outputs later) still has to be given back to the client with the client's ID. The
+// host's IDs only go up (until they wrap, after about 2^30 notes), so an old note here can't be taken for a new one.
+class ended_notes {
+public:
+	auto clear() -> void { size_ = 0; next_ = 0; }
+	auto push(const active_note& note) -> void {
+		notes_[next_] = note;
+		next_ = (next_ + 1) % notes_.size();
+		size_ = std::min(size_ + 1, notes_.size());
+	}
+	[[nodiscard]] auto size() const -> size_t { return size_; }
+	// The note with this host ID, newest first, or null.
+	[[nodiscard]] auto find(int32_t note_id) const -> const active_note* {
+		for (size_t i = 0; i < size_; i++) {
+			const auto& note = notes_[(next_ + notes_.size() - 1 - i) % notes_.size()];
+			if (note.note_id == note_id) {
+				return &note;
+			}
+		}
+		return nullptr;
+	}
+private:
+	std::array<active_note, MAX_ACTIVE_NOTES> notes_{};
+	size_t size_ = 0;
+	size_t next_ = 0;
+};
+
 // The most VST3 events which the plugin is given in a cycle. (One of the host's events can become many: a note off with
 // wildcards is one for each note it's about.)
 static constexpr size_t CONVERTED_EVENTS = EVENT_PORT_SIZE * 2;
@@ -300,15 +330,15 @@ struct device_service_audio {
 	// The input events of this cycle, made into VST3 events, before they're sorted.
 	boost::container::static_vector<Steinberg::Vst::Event, CONVERTED_EVENTS> converted_events;
 	boost::container::static_vector<active_note, MAX_ACTIVE_NOTES> active_notes;
-	// The notes which ended this cycle. What the plugin outputs about them in the same cycle (its note offs, if it passes
-	// notes through) still has to be given back to the client with the client's IDs.
-	boost::container::static_vector<active_note, MAX_ACTIVE_NOTES> ended_notes;
+	// The notes which ended most recently (see ended_notes.)
+	ended_notes ended;
 	// The next note ID for the host to give a note (see make_host_note_id.)
 	int32_t next_note_id = FIRST_HOST_NOTE_ID;
-	// The last transport event the client sent, and how many samples have been processed since the start of the cycle
-	// it came in (see make_process_context.)
+	// The last transport event the client sent, and the sandbox's audio cycle counter (app::audio_cycle) in the cycle it
+	// came in. The transport moves on by every cycle the sandbox has processed since then, whether or not this device
+	// was active for them (see make_process_context.)
 	std::optional<scuff::events::transport> transport;
-	int64_t transport_age = 0;
+	uint64_t transport_cycle = 0;
 	// The samples processed since the device was activated (ProcessContext::continousTimeSamples.)
 	int64_t continuous_time = 0;
 };
@@ -361,6 +391,9 @@ struct device_service_data {
 	// The latest value of each parameter which was changed while the device was inactive. The processor is given them
 	// when the device is activated (an inactive VST3 processor can't be processed.) Main thread only.
 	std::map<Steinberg::Vst::ParamID, Steinberg::Vst::ParamValue> pending_for_processor;
+	// While a state is being loaded (see vst3::load): the parameters the controller edited (performEdit) meanwhile. If
+	// the load fails, the changes it took away are put back, but not over these, which are later. Main thread only.
+	std::optional<std::set<Steinberg::Vst::ParamID>> edited_during_load;
 	// The render mode it was last set up with.
 	scuff::render_mode render_mode = scuff::render_mode::realtime;
 	// The plugin asked to be reloaded (kReloadComponent.) Main thread only.

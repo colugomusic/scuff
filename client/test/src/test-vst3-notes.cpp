@@ -442,3 +442,36 @@ TEST_CASE("vst3 notes: a note ID of the client's which the host has also given a
 	}
 	CHECK(r.violations() == 0.0);
 }
+
+// A note effect (a MIDI delay, an arpeggiator) can output something about a note after the note has ended. The plugin
+// only knows the note by the host's ID, but the client still gets its own ID back (or none, if it didn't give one.)
+TEST_CASE("vst3 notes: what a plugin outputs about a note after it has ended still has the client's ID") {
+	test::set_env("SCUFF_TEST_PLUGIN_NOTE_DELAY", "20");
+	synth_rig r;
+	test::set_env("SCUFF_TEST_PLUGIN_NOTE_DELAY", nullptr);
+	const auto notes_out = [&r] {
+		std::vector<scuff::events::note> out;
+		for (const auto& e : r.host.output_events) {
+			if (const auto n = std::get_if<scuff::events::note>(&e.event); n && e.device_id == r.dev.id()) { out.push_back(*n); }
+		}
+		return out;
+	};
+	r.send(note_on(60, 0.5, 7));
+	r.send(note_on(62, 0.25));
+	CHECK(r.settles_at(0.75f));
+	r.send(note_off(60, 7));
+	r.send(note_off(62));
+	CHECK(r.settles_at(0.0f));
+	// The note offs come out 20 cycles after the notes ended.
+	REQUIRE(r.host.process_until([&] { return notes_out().size() >= 4; }));
+	const auto out = notes_out();
+	REQUIRE(out.size() == 4);
+	for (const auto& n : out) {
+		CAPTURE(n.key);
+		CAPTURE(int(n.header.event_type));
+		if (n.key == 60) { CHECK(n.note_id == 7); }
+		else             { CHECK(n.key == 62); CHECK(n.note_id == -1); }
+	}
+	CHECK(std::ranges::count_if(out, [](const auto& n) { return n.header.event_type == scuff::events::type::note_off; }) == 2);
+	CHECK(r.violations() == 0.0);
+}

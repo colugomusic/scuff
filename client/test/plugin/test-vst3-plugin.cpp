@@ -114,6 +114,11 @@
 // SCUFF_TEST_PLUGIN_REJECT_STATE:    every state load fails.
 // SCUFF_TEST_PLUGIN_REJECT_SAVE:     the processor can't save its state (getState fails.)
 // SCUFF_TEST_PLUGIN_MONO:            the processor's buses start out mono (1 channel), not stereo.
+// SCUFF_TEST_PLUGIN_SLOW_INIT_MS:    the processor takes this many milliseconds to initialize.
+// SCUFF_TEST_PLUGIN_NO_EDITOR:       the synth's controller makes no editor (createView returns null.)
+// SCUFF_TEST_PLUGIN_NOTE_DELAY:      a number of process() calls, N. Every note on and note off which goes in comes back
+//                                    out as it is, N process() calls later (like a MIDI delay), at the start of the
+//                                    vector.
 //
 // Bus arrangements: the processor takes any arrangement the host proposes (setBusArrangements) in which every bus has
 // the same arrangement, of 1 to 64 channels (mono, stereo, or for more, that many speakers from the first.) Its buses
@@ -136,8 +141,8 @@
 #include "public.sdk/source/vst/utility/stringconvert.h"
 #include "public.sdk/source/vst/vstaudioeffect.h"
 #include "public.sdk/source/vst/vsteditcontroller.h"
-#include <array>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -390,6 +395,7 @@ public:
 		created_instances++;
 		setControllerClass(k == kind::gain ? GAIN_CONTROLLER_UID : k == kind::stall ? STALL_CONTROLLER_UID : SYNTH_CONTROLLER_UID);
 		if (std::getenv("SCUFF_TEST_PLUGIN_MONO")) { wanted_.channels = 1; }
+		if (const auto delay = std::getenv("SCUFF_TEST_PLUGIN_NOTE_DELAY")) { note_delay_ = std::atoi(delay); }
 		for (uint32 i = 0; i < MAX_EXTRA_PARAMS; i++) { extra_values_[i] = double(i); }
 	}
 	~test_processor() override {
@@ -399,6 +405,9 @@ public:
 
 	tresult PLUGIN_API initialize(FUnknown* context) override {
 		check_main_thread();
+		if (const auto ms = std::getenv("SCUFF_TEST_PLUGIN_SLOW_INIT_MS")) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(ms)));
+		}
 		const auto result = AudioEffect::initialize(context);
 		if (result != kResultOk) { return result; }
 		rebuild_buses();
@@ -488,6 +497,7 @@ public:
 		// The bytes of the last sysex event which went out only had to last until now.
 		std::memset(sysex_out_, 0xEE, sizeof(sysex_out_));
 		handle_param_changes(data);
+		send_delayed_notes(data);
 		handle_events(data);
 		handle_context(data);
 		if (kind_ == kind::stall && stall_ms_ > 0.0) {
@@ -647,10 +657,12 @@ private:
 			switch (e.type) {
 				case Event::kNoteOnEvent: {
 					if (kind_ == kind::synth) { start_note(e.noteOn.noteId, e.noteOn.channel, e.noteOn.pitch, e.noteOn.velocity); }
+					delay_note(e);
 					break;
 				}
 				case Event::kNoteOffEvent: {
 					if (kind_ == kind::synth) { stop_notes(e.noteOff.noteId, e.noteOff.channel, e.noteOff.pitch); }
+					delay_note(e);
 					break;
 				}
 				case Event::kNoteExpressionValueEvent: {
@@ -696,6 +708,24 @@ private:
 		}
 		v->pressure = e.pressure;
 	}
+	// See SCUFF_TEST_PLUGIN_NOTE_DELAY.
+	auto delay_note(const Event& e) -> void {
+		if (note_delay_ <= 0 || delayed_count_ >= delayed_.size()) { return; }
+		delayed_[delayed_count_++] = {e, note_delay_};
+	}
+	auto send_delayed_notes(ProcessData& data) -> void {
+		for (size_t i = 0; i < delayed_count_;) {
+			if (--delayed_[i].cycles_left > 0) {
+				i++;
+				continue;
+			}
+			auto out = delayed_[i].event;
+			out.sampleOffset = 0;
+			if (data.outputEvents) { data.outputEvents->addEvent(out); }
+			std::move(delayed_.begin() + i + 1, delayed_.begin() + delayed_count_, delayed_.begin() + i);
+			delayed_count_--;
+		}
+	}
 	auto echo(ProcessData& data, const Event& in) -> void {
 		auto out = in;
 		if (data.outputEvents) { data.outputEvents->addEvent(out); }
@@ -728,6 +758,10 @@ private:
 	std::vector<std::byte> blob_;
 	voice voices_[MAX_VOICES];
 	uint32 voice_count_ = 0;
+	struct delayed_note { Event event; int cycles_left; };
+	int note_delay_ = 0;
+	std::array<delayed_note, 256> delayed_{};
+	size_t delayed_count_ = 0;
 	uint8 sysex_out_[1024];
 };
 
@@ -1015,6 +1049,7 @@ public:
 	IPlugView* PLUGIN_API createView(FIDString name) override {
 		check_main_thread();
 		if (kind_ != kind::synth || !name || std::strcmp(name, ViewType::kEditor) != 0) { return nullptr; }
+		if (std::getenv("SCUFF_TEST_PLUGIN_NO_EDITOR")) { return nullptr; }
 		// The host may make an editor just to find out whether there is one, so each one is new.
 		view_ = new test_editor(this, &editor_, [this] { violation(); });
 		return view_;

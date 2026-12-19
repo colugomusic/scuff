@@ -127,6 +127,10 @@ auto msg_from_client(ez::main_t, sbox::app* app, const scuff::msg::in::device_re
 		app->msgs_out.lock()->push_back(scuff::msg::out::return_requested_state_fail{msg.callback});
 		return;
 	}
+	// The client keeps what it's given as the device's saved state.
+	if (const auto dev = app->model.read(ez::main).devices.find(id::device{msg.dev_id})) {
+		dev->service->client_state_hash = hash_state(*state);
+	}
 	fu::debug_log("msg out -> return_requested_state");
 	app->msgs_out.lock()->push_back(scuff::msg::out::return_requested_state{std::move(*state), msg.callback});
 }

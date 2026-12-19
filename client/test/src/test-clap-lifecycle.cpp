@@ -263,6 +263,35 @@ TEST_CASE("autosave") {
 	CHECK(callback_thread == std::this_thread::get_id());
 }
 
+// A device is autosaved when something might have changed its state, but if its state is the same as the one the client
+// was last sent, it isn't sent again. (Some plugins say they've changed when they haven't.)
+TEST_CASE("an autosave which would be the same as the last one isn't sent") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	std::atomic<int> saves = 0;
+	REQUIRE_NOTHROW(scuff::set_autosave_callback(dev.id(), [&](const scuff::bytes&) { saves++; }));
+	REQUIRE_NOTHROW(scuff::set_autosave_interval(dev.id(), std::chrono::milliseconds(50)));
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	const auto ui = test::make_group_ui();
+	const auto run_for_a_while = [&] {
+		for (int i = 0; i < 30; i++) { host.process(); scuff::ui_update(rig.group.id(), ui); std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+	};
+	set_gain(&host, dev.id(), 0.5);
+	REQUIRE(host.process_until([&] { scuff::ui_update(rig.group.id(), ui); return saves > 0; }));
+	run_for_a_while();
+	saves = 0;
+	// The same value again marks the device dirty, but its state hasn't changed.
+	set_gain(&host, dev.id(), 0.5);
+	run_for_a_while();
+	CHECK(saves == 0);
+	// A real change is sent.
+	set_gain(&host, dev.id(), 0.25);
+	CHECK(host.process_until([&] { scuff::ui_update(rig.group.id(), ui); return saves > 0; }));
+}
+
 TEST_CASE("duplicate a device") {
 	rig rig;
 	const auto sbox1 = rig.add_sandbox();
