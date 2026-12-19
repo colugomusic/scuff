@@ -45,6 +45,10 @@
 // latency while it's being activated, so a change waits for that: if the plugin is active it asks the host to restart
 // it. When it's activated with a new latency it tells the host (latency.changed.)
 //
+// Every plugin has read-only 'tempo', 'beats' and 'playing' parameters, which are what the host gave it in
+// clap_process::transport in its last process() call: the tempo, the position in beats, and 1 if it's playing (0 if not.)
+// All three are -1 until the host has given it a transport (a null clap_process::transport is none.)
+//
 // Every plugin has a read-only 'instances' parameter whose value is the number of plugin instances which are alive in
 // the process (created and not yet destroyed.) This is how the tests find out whether the host leaked one.
 //
@@ -93,7 +97,8 @@ constexpr uint32_t STATE_MAGIC = 0x50544353; // 'SCTP'
 enum param_id : clap_id {
 	param_gain = 0, param_stall_ms = 1, param_violations = 2, param_track = 3, param_ports = 4, param_channels = 5, param_extra_params = 6,
 	param_instances = 7, param_note_dialects = 8, param_voices = 9, param_last_dialect = 10, param_latency = 11,
-	param_count = 12,
+	param_tempo = 12, param_beats = 13, param_playing = 14,
+	param_count = 15,
 };
 constexpr clap_id EXTRA_PARAM_ID = 100;
 constexpr uint32_t MAX_EXTRA_PARAMS = 64;
@@ -166,6 +171,10 @@ struct test_plugin {
 	std::atomic_bool processing = false;
 	std::atomic_int violations  = 0;
 	bool requested_callback_during_init = false;
+	// What clap_process::transport said in the last process() call (see 'tempo', 'beats' and 'playing'.)
+	std::atomic<double> seen_tempo   = -1.0;
+	std::atomic<double> seen_beats   = -1.0;
+	std::atomic<double> seen_playing = -1.0;
 };
 
 auto self(const clap_plugin_t* p) -> test_plugin* { return static_cast<test_plugin*>(p->plugin_data); }
@@ -451,6 +460,9 @@ auto params_get_info(const clap_plugin_t* p, uint32_t index, clap_param_info_t* 
 	if (index == param_note_dialects) { std::strcpy(info->name, "note_dialects"); info->min_value = 0.0; info->max_value = ALL_NOTE_DIALECTS; info->default_value = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI; }
 	if (index == param_voices)        { std::strcpy(info->name, "voices");        info->flags = CLAP_PARAM_IS_READONLY; info->min_value = 0.0; info->max_value = MAX_VOICES; info->default_value = 0.0; }
 	if (index == param_latency)       { std::strcpy(info->name, "latency"); info->flags |= CLAP_PARAM_IS_STEPPED; info->min_value = 0.0; info->max_value = 100000.0; info->default_value = 0.0; }
+	if (index == param_tempo)         { std::strcpy(info->name, "tempo");   info->flags = CLAP_PARAM_IS_READONLY; info->min_value = -1.0; info->max_value = 1000.0; info->default_value = -1.0; }
+	if (index == param_beats)         { std::strcpy(info->name, "beats");   info->flags = CLAP_PARAM_IS_READONLY; info->min_value = -1.0; info->max_value = 1e9;    info->default_value = -1.0; }
+	if (index == param_playing)       { std::strcpy(info->name, "playing"); info->flags = CLAP_PARAM_IS_READONLY; info->min_value = -1.0; info->max_value = 1.0;    info->default_value = -1.0; }
 	if (index == param_last_dialect)  { std::strcpy(info->name, "last_dialect");  info->flags = CLAP_PARAM_IS_READONLY; info->min_value = 0.0; info->max_value = ALL_NOTE_DIALECTS; info->default_value = 0.0; }
 	return true;
 }
@@ -467,6 +479,9 @@ auto params_get_value(const clap_plugin_t* p, clap_id id, double* out) -> bool {
 	if (id == param_voices)        { *out = self(p)->voices_held;   return true; }
 	if (id == param_last_dialect)  { *out = self(p)->last_dialect;  return true; }
 	if (id == param_latency)       { *out = self(p)->latency;       return true; }
+	if (id == param_tempo)         { *out = self(p)->seen_tempo;    return true; }
+	if (id == param_beats)         { *out = self(p)->seen_beats;    return true; }
+	if (id == param_playing)       { *out = self(p)->seen_playing;  return true; }
 	if (id >= EXTRA_PARAM_ID && id < EXTRA_PARAM_ID + self(p)->extra_params) { *out = self(p)->extra_values[id - EXTRA_PARAM_ID]; return true; }
 	return false;
 }
@@ -673,6 +688,12 @@ auto reset(const clap_plugin_t* p) -> void {
 auto process(const clap_plugin_t* p, const clap_process_t* proc) -> clap_process_status {
 	const auto t = self(p);
 	if (on_main_thread(t) || !t->processing) { violation(t); }
+	if (const auto tr = proc->transport) {
+		if (tr->header.type != CLAP_EVENT_TRANSPORT || tr->header.size < sizeof(clap_event_transport_t)) { violation(t); }
+		t->seen_tempo   = (tr->flags & CLAP_TRANSPORT_HAS_TEMPO) ? tr->tempo : -1.0;
+		t->seen_beats   = (tr->flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) ? double(tr->song_pos_beats) / double(CLAP_BEATTIME_FACTOR) : -1.0;
+		t->seen_playing = (tr->flags & CLAP_TRANSPORT_IS_PLAYING) ? 1.0 : 0.0;
+	}
 	handle_events(t, proc->in_events, proc->out_events, true);
 	if (t->can_stall && t->stall_ms > 0.0) {
 		std::this_thread::sleep_for(std::chrono::microseconds(int64_t(t->stall_ms * 1000.0)));

@@ -416,3 +416,107 @@ TEST_CASE("the callback of an async function can be null") {
 	CHECK(errors.empty());
 	CHECK(scuff::is_running(sbox));
 }
+
+namespace {
+
+static constexpr auto PARAM_TEMPO   = scuff::idx::param{12};
+static constexpr auto PARAM_BEATS   = scuff::idx::param{13};
+static constexpr auto PARAM_PLAYING = scuff::idx::param{14};
+
+[[nodiscard]]
+auto make_playing_transport(double tempo, double beats) -> scuff::events::transport {
+	using namespace scuff::events;
+	scuff::events::transport t{};
+	t.header.event_type = type::transport;
+	t.flags             = transport_flags_has_tempo | transport_flags_has_beats_timeline | transport_flags_is_playing;
+	t.tempo             = tempo;
+	t.song_pos_beats    = beattime(beats * double(BEATTIME_FACTOR));
+	return t;
+}
+
+} // namespace
+
+// CLAP says that a null clap_process::transport means that the host has no transport, and plenty of plugins only look
+// there. The client only has to send a transport once: the plugin is given it in every cycle, moved on.
+TEST_CASE("a CLAP plugin is given the transport in clap_process::transport, every cycle") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto dev  = scuff::managed_device{make_device(sbox)};
+	test::host host{rig.group.id()};
+	host.add(dev.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	REQUIRE(host.process_until([&] { return scuff::is_running(sbox) && !host.output(dev.id()).empty(); }));
+	// Before the client has sent one, there is none.
+	CHECK(scuff::get_value(dev.id(), PARAM_PLAYING) == -1.0);
+	host.events.push_back({dev.id(), make_playing_transport(120.0, 4.0)});
+	REQUIRE(host.process_until([&] { return scuff::get_value(dev.id(), PARAM_PLAYING) == 1.0; }));
+	CHECK(scuff::get_value(dev.id(), PARAM_TEMPO) == doctest::Approx(120.0));
+	// It moves on without being sent again.
+	const auto first = scuff::get_value(dev.id(), PARAM_BEATS);
+	CHECK(first >= 4.0);
+	CHECK(host.process_until([&] { return scuff::get_value(dev.id(), PARAM_BEATS) > first + 0.1; }));
+	// A plugin which has been asleep still has it when it wakes up, moved on. (The sleepy plugin asks to sleep after every
+	// cycle. With quiet input, only an event wakes it.)
+	const auto sleepy = scuff::managed_device{make_device(sbox, "scuff.test.sleepy")};
+	host.add(sleepy.id(), 0.0f);
+	host.events.push_back({sleepy.id(), make_playing_transport(90.0, 0.0)});
+	REQUIRE(host.process_until([&] { return scuff::get_value(sleepy.id(), PARAM_TEMPO) == doctest::Approx(90.0); }));
+	const auto asleep_at = scuff::get_value(sleepy.id(), PARAM_BEATS);
+	for (int i = 0; i < 100; i++) {
+		host.process();
+	}
+	// Still asleep: it hasn't seen the transport move.
+	CHECK(scuff::get_value(sleepy.id(), PARAM_BEATS) == asleep_at);
+	// 100 cycles at 90 BPM is about 0.9 beats.
+	host.set_input(sleepy.id(), 1.0f);
+	CHECK(host.process_until([&] { return scuff::get_value(sleepy.id(), PARAM_BEATS) > asleep_at + 0.8; }));
+	CHECK(scuff::get_value(dev.id(), PARAM_VIOLATIONS) == 0.0);
+	CHECK(scuff::get_value(sleepy.id(), PARAM_VIOLATIONS) == 0.0);
+}
+
+// The transport moves on by the client's cycles, not by the ones the sandbox processed: a sandbox which is late isn't
+// given the next cycle, but the time still passes, and the plugin's transport mustn't fall behind the client's.
+TEST_CASE("the transport doesn't fall behind when a sandbox misses cycles") {
+	static constexpr auto VST3_PARAM_BEATS = scuff::idx::param{17};
+	static constexpr auto VST3_MAX_BEATS   = 1e6;
+	rig rig;
+	const auto sbox  = rig.add_sandbox();
+	const auto clap  = scuff::managed_device{make_device(sbox)};
+	const auto vst3  = scuff::managed_device{test::make_vst3_device(sbox, test::VST3_GAIN_PLUGIN)};
+	const auto stall = scuff::managed_device{make_device(sbox, test::STALL_PLUGIN)};
+	test::host host{rig.group.id()};
+	host.add(clap.id(), 1.0f);
+	host.add(vst3.id(), 1.0f);
+	host.add(stall.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	REQUIRE(host.process_until([&] { return scuff::is_running(sbox) && !host.output(clap.id()).empty() && !host.output(vst3.id()).empty(); }));
+	const auto clap_beats = [&] { return scuff::get_value(clap.id(), PARAM_BEATS); };
+	const auto vst3_beats = [&] { return scuff::get_value(vst3.id(), VST3_PARAM_BEATS) * VST3_MAX_BEATS; };
+	const auto transport  = make_playing_transport(120.0, 4.0);
+	host.events.push_back({clap.id(), transport});
+	host.events.push_back({vst3.id(), transport});
+	REQUIRE(host.process_until([&] { return clap_beats() >= 4.0 && vst3_beats() >= 4.0; }));
+	// From here, every cycle of the client's is a vector of samples: at 120 BPM, that many beats.
+	const auto beats_per_cycle = double(scuff::audio_config{}.vector_size) / test::SAMPLE_RATE * 2.0;
+	const auto clap_start      = clap_beats();
+	const auto vst3_start      = vst3_beats();
+	size_t cycles = 0;
+	// The sandbox takes far longer than the client waits for it (see get_cycle_timeout), so it misses most cycles.
+	host.events.push_back(test::make_param_event(stall.id(), PARAM_STALL_MS.value, 150.0));
+	const auto until = test::clock::now() + std::chrono::seconds(1);
+	while (test::clock::now() < until) {
+		host.process();
+		cycles++;
+	}
+	host.events.push_back(test::make_param_event(stall.id(), PARAM_STALL_MS.value, 0.0));
+	// Caught up: a cycle is finished in time again. (The output of a cycle which wasn't finished is silent. Otherwise it's
+	// the input, 1, times the gain, 1.)
+	const auto finished = [&] { return host.first_output(clap.id()) == 1.0f && host.first_output(vst3.id()) == 1.0f; };
+	REQUIRE(host.process_until([&] { cycles++; return finished(); }));
+	const auto expected = double(cycles) * beats_per_cycle;
+	// The values are read a cycle or two after they were made.
+	INFO("cycles: ", cycles, ", expected: ", expected, ", clap: ", clap_beats() - clap_start, ", vst3: ", vst3_beats() - vst3_start);
+	CHECK(std::abs((clap_beats() - clap_start) - expected) < 5 * beats_per_cycle);
+	CHECK(std::abs((vst3_beats() - vst3_start) - expected) < 5 * beats_per_cycle);
+	CHECK(scuff::get_value(clap.id(), PARAM_VIOLATIONS) == 0.0);
+}

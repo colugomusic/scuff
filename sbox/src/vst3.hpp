@@ -37,6 +37,7 @@
 #include "os.hpp"
 #include "vst3-data.hpp"
 #include "vst3-module.hpp"
+#include "transport.hpp"
 #include <fulog.hpp>
 #include <pluginterfaces/base/funknownimpl.h>
 #include <pluginterfaces/base/ibstream.h>
@@ -569,8 +570,7 @@ static
 // are made again (the buses changed, or the plugin was reloaded.) Only while the device is inactive, when the audio
 // thread doesn't touch either of them.
 auto keep_state_of_audio(ez::main_t, const device_service_audio& from, device_service_audio* to) -> void {
-	to->transport       = from.transport;
-	to->transport_cycle = from.transport_cycle;
+	to->transport        = from.transport;
 	to->next_note_id     = from.next_note_id;
 	to->note_ids_wrapped = from.note_ids_wrapped;
 }
@@ -685,6 +685,9 @@ auto matches(const active_note& note, int32_t note_id, int16_t port, int16_t cha
 [[nodiscard]] static
 // (Including the notes which ended recently: what the plugin outputs about them still has to be told apart.)
 auto is_note_id_in_use(const device_service_audio& audio, int32_t note_id) -> bool {
+	if (audio.notes_by_id.complete()) {
+		return audio.notes_by_id.find(note_id) != nullptr;
+	}
 	const auto has_it = [note_id](const active_note& note) { return note.note_id == note_id; };
 	return std::ranges::any_of(audio.active_notes, has_it) || audio.ended.find(note_id);
 }
@@ -745,6 +748,7 @@ auto note_on(device_service_audio* audio, Steinberg::int32 offset, const scuff::
 	// A note which there's no room for this cycle never reaches the plugin, so the host doesn't hold it either.
 	if (add_event(audio, ev) && tracked) {
 		audio->active_notes.push_back({e.port_index, e.channel, e.key, note_id, e.note_id});
+		audio->notes_by_id.add(audio->active_notes.back());
 	}
 }
 
@@ -771,7 +775,9 @@ auto note_off(device_service_audio* audio, Steinberg::int32 offset, int32_t note
 		if (!add_event(audio, ev)) {
 			return false;
 		}
-		audio->ended.push(notes[i]);
+		if (const auto forgotten = audio->ended.push(notes[i])) {
+			audio->notes_by_id.remove(forgotten->note_id);
+		}
 		notes.erase(notes.begin() + std::ptrdiff_t(i));
 	}
 	// A note the host didn't start (or has forgotten), which says exactly which it is, still gets its note off.
@@ -1003,8 +1009,8 @@ static
 // The host's events for this cycle: the parameter changes go into the processor's input parameter changes, along with the
 // ones which came from the main thread (the controller's edits, and those made while the device was inactive), and the
 // notes and MIDI become VST3 events. The controller is told about the parameter changes from the shared memory.
-// `cycle` is the sandbox's audio cycle counter (app::audio_cycle) in this cycle.
-auto prepare_inputs(ez::audio_t, const sbox::device& dev, const vst3::device& vst3_dev, device_service_audio* audio, uint64_t cycle) -> void {
+// `epoch` is the client's cycle (see app::audio_epoch.)
+auto prepare_inputs(ez::audio_t, const sbox::device& dev, const vst3::device& vst3_dev, device_service_audio* audio, uint64_t epoch) -> void {
 	auto& data = *vst3_dev.service.data;
 	audio->input_params.clear();
 	audio->input_events.clear();
@@ -1050,8 +1056,7 @@ auto prepare_inputs(ez::audio_t, const sbox::device& dev, const vst3::device& vs
 		if (const auto t = std::get_if<scuff::events::transport>(&event)) {
 			// A VST3 plugin is told about the transport once a cycle (ProcessContext), not at a time within it, so the
 			// last one of the cycle is the one it gets.
-			audio->transport       = *t;
-			audio->transport_cycle = cycle;
+			audio->transport = sbox::transport::last_event{*t, epoch, uint32_t(offset)};
 			continue;
 		}
 		if (!note_routing::is_note_event(event)) {
@@ -1100,9 +1105,16 @@ auto from_vst3_expression(sv::NoteExpressionTypeID type, double value) -> std::o
 // The note which the host gave this ID to (see active_note), if it did. It may have ended (see ended_notes.)
 auto find_note(const device_service_audio& audio, int32_t note_id) -> const active_note* {
 	// The host's IDs are never below FIRST_HOST_NOTE_ID, so the IDs a plugin gives its own notes (usually small ones)
-	// don't have to be looked for.
-	if (note_id < FIRST_HOST_NOTE_ID) {
+	// don't have to be looked for. Nor do the ones the host hasn't given out yet.
+	if (note_id < FIRST_HOST_NOTE_ID || (!audio.note_ids_wrapped && note_id >= audio.next_note_id)) {
 		return nullptr;
+	}
+	if (audio.notes_by_id.complete()) {
+		return audio.notes_by_id.find(note_id);
+	}
+	// (Rarely: see note_index.)
+	if (const auto note = audio.notes_by_id.find(note_id)) {
+		return note;
 	}
 	const auto is_it = [note_id](const active_note& note) { return note.note_id == note_id; };
 	if (const auto it = std::ranges::find_if(audio.active_notes, is_it); it != audio.active_notes.end()) {
@@ -1226,29 +1238,11 @@ auto from_vst3(const device_service_audio& audio, const sv::Event& e) -> std::op
 
 // Transport /////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-// Where a position which has moved on from `start` to `pos` is, if the loop it's in goes from `loop_start` to
-// `loop_end`: when it passes the end it goes back to the start (as many times as it has to.) A position which started
-// at or after the end of the loop isn't in it, and doesn't wrap. Nor does anything if the loop makes no sense.
-[[nodiscard]] static
-auto wrap_into_loop(double start, double pos, double loop_start, double loop_end) -> double {
-	const auto length = loop_end - loop_start;
-	if (!(length > 0.0) || !std::isfinite(length) || start >= loop_end || pos < loop_end) {
-		return pos;
-	}
-	return loop_start + std::fmod(pos - loop_start, length);
-}
-
 static
 // The ProcessContext for this cycle, which is how a VST3 plugin is told about the transport: what the last transport
-// event the client sent said. While it's playing, the positions move on by the samples processed since that event, so
-// that a plugin's tempo-synced things keep going even if the client doesn't send one every cycle. They go back to the
-// start of the loop when they pass its end (if it's looping), and the bar position moves on with them, by whole bars of
-// the time signature. (A client which changes the tempo or time signature while playing has to say so; tempo_inc is
-// ignored.) Before the client has sent one, the transport is stopped at the start. `cycle` is the sandbox's audio cycle
-// counter (app::audio_cycle) in this cycle: the samples processed since the transport event are counted from the
-// sandbox's cycles, not the device's own, so that the transport doesn't fall behind while the device is inactive (while
-// its buses are read again, say, or it's reloaded.) Every cycle is a vector of samples, and puts the counter up by 2.
-auto make_process_context(ez::audio_t, device_service_audio* audio, uint64_t cycle) -> void {
+// event the client sent said, moved on by the time which has passed since (see transport.hpp.) Before the client has
+// sent one, the transport is stopped at the start. `epoch` is the client's cycle (see app::audio_epoch.)
+auto make_process_context(ez::audio_t, device_service_audio* audio, uint64_t epoch) -> void {
 	auto& c  = audio->context;
 	const auto sr = c.sampleRate;
 	c.state                = sv::ProcessContext::kContTimeValid;
@@ -1258,17 +1252,15 @@ auto make_process_context(ez::audio_t, device_service_audio* audio, uint64_t cyc
 		return;
 	}
 	using namespace scuff::events;
-	const auto& t        = *audio->transport;
+	const auto samples   = sbox::transport::samples_since(*audio->transport, epoch, uint32_t(std::max(0, audio->process.numSamples)));
+	const auto moved     = sbox::transport::move_on(audio->transport->event, samples, sr);
+	const auto& t        = moved.event;
 	const auto playing   = (t.flags & transport_flags_is_playing) != 0;
 	const auto looping   = (t.flags & transport_flags_is_loop_active) != 0;
 	const auto has_tempo = (t.flags & transport_flags_has_tempo) != 0 && std::isfinite(t.tempo) && t.tempo > 0.0;
 	const auto has_beats = (t.flags & transport_flags_has_beats_timeline) != 0;
-	const auto has_secs  = (t.flags & transport_flags_has_seconds_timeline) != 0;
 	const auto has_tsig  = (t.flags & transport_flags_has_time_signature) != 0 && t.tsig_num > 0 && t.tsig_denom > 0;
-	const auto age       = double((cycle - audio->transport_cycle) / 2) * double(audio->process.numSamples); // Samples.
-	const auto elapsed   = playing && sr > 0.0 ? age / sr : 0.0; // Seconds.
 	const auto beats     = [](beattime b) { return double(b) / double(BEATTIME_FACTOR); };
-	const auto secs      = [](sectime s) { return double(s) / double(SECTIME_FACTOR); };
 	if (playing)                                { c.state |= sv::ProcessContext::kPlaying; }
 	if (t.flags & transport_flags_is_recording) { c.state |= sv::ProcessContext::kRecording; }
 	if (looping)                                { c.state |= sv::ProcessContext::kCycleActive; }
@@ -1281,54 +1273,19 @@ auto make_process_context(ez::audio_t, device_service_audio* audio, uint64_t cyc
 		c.timeSigNumerator   = t.tsig_num;
 		c.timeSigDenominator = t.tsig_denom;
 	}
-	// The position in beats (quarter notes), moved on, and wrapped around the loop.
-	const auto beats_start = beats(t.song_pos_beats);
-	auto beats_now         = beats_start + (has_tempo ? elapsed * t.tempo / 60.0 : 0.0);
-	if (looping) {
-		beats_now = wrap_into_loop(beats_start, beats_now, beats(t.loop_start_beats), beats(t.loop_end_beats));
-	}
 	if (has_beats) {
 		c.state            |= sv::ProcessContext::kProjectTimeMusicValid | sv::ProcessContext::kBarPositionValid;
-		c.projectTimeMusic  = beats_now;
-		// The start of the bar the position is in now: bars are numerator x (4 / denominator) quarter notes long, from
-		// the start of the bar the client said. Without a time signature, it's just what the client said.
+		c.projectTimeMusic  = beats(t.song_pos_beats);
 		c.barPositionMusic  = beats(t.bar_start);
-		if (has_tsig) {
-			const auto bar_length = double(t.tsig_num) * 4.0 / double(t.tsig_denom);
-			const auto bars       = std::floor((beats_now - c.barPositionMusic) / bar_length);
-			if (std::isfinite(bars)) {
-				c.barPositionMusic += bars * bar_length;
-			}
-		}
 		if (looping) {
 			c.state          |= sv::ProcessContext::kCycleValid;
 			c.cycleStartMusic = beats(t.loop_start_beats);
 			c.cycleEndMusic   = beats(t.loop_end_beats);
 		}
 	}
-	// The position in samples is always given (VST3 has no flag for it), from the seconds timeline (wrapped around the
-	// seconds of the loop, or else following the beats), or else from the beats timeline and the tempo, or else it's
-	// where the transport started playing from.
-	auto seconds = elapsed;
-	if (has_secs) {
-		const auto secs_start = secs(t.song_pos_seconds);
-		seconds = secs_start + elapsed;
-		if (looping) {
-			const auto loop_start = secs(t.loop_start_seconds);
-			const auto loop_end   = secs(t.loop_end_seconds);
-			if (loop_end > loop_start) {
-				seconds = wrap_into_loop(secs_start, seconds, loop_start, loop_end);
-			}
-			else if (has_beats && has_tempo) {
-				seconds = secs_start + (beats_now - beats_start) * 60.0 / t.tempo;
-			}
-		}
-	}
-	else if (has_beats && has_tempo) {
-		seconds = beats_now * 60.0 / t.tempo;
-	}
-	if (std::isfinite(seconds)) {
-		c.projectTimeSamples = Steinberg::Vst::TSamples(std::llround(seconds * sr));
+	// The position in samples is always given (VST3 has no flag for it.)
+	if (std::isfinite(moved.seconds) && std::abs(moved.seconds * sr) < 9.0e18) {
+		c.projectTimeSamples = Steinberg::Vst::TSamples(std::llround(moved.seconds * sr));
 	}
 }
 
@@ -1406,9 +1363,9 @@ auto process(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void
 	}
 	const auto audio  = vst3_dev.service.audio.get();
 	const auto config = shm::get_config(dev.service->shm);
-	const auto cycle  = app.audio_cycle.load(std::memory_order_relaxed);
-	prepare_inputs(ez::audio, dev, vst3_dev, audio, cycle);
-	make_process_context(ez::audio, audio, cycle);
+	const auto epoch  = app.audio_epoch.load(std::memory_order_relaxed);
+	prepare_inputs(ez::audio, dev, vst3_dev, audio, epoch);
+	make_process_context(ez::audio, audio, epoch);
 	audio->output_events.clear();
 	copy_wide_inputs(ez::audio, config, audio->input_channels);
 	const auto result = data.processor->process(audio->process);
@@ -1484,6 +1441,7 @@ auto activate(ez::main_t, sbox::app* app, id::device dev_id, double sr, scuff::r
 	// A plugin which is activated again starts with no notes.
 	audio.active_notes.clear();
 	audio.ended.clear();
+	audio.notes_by_id.clear();
 	if (data.component->setActive(true) != Steinberg::kResultOk) {
 		return false;
 	}
@@ -1604,16 +1562,35 @@ auto save(ez::main_t, sbox::app* app, id::device dev_id) -> std::optional<std::v
 	return std::vector<std::byte>(bytes, bytes + size);
 }
 
+enum class load_result {
+	loaded,
+	rejected, // Nothing was loaded: the plugin is as it was.
+	partly,   // The processor (the component) took the state, but the controller didn't: they now disagree.
+};
+
 [[nodiscard]] static
-// Loads a state (a .vstpreset) into the plugin. Returns false if it couldn't be.
-auto load_state(ez::main_t, const device_service_data& data, const std::vector<std::byte>& state) -> bool {
+// Loads a state (a .vstpreset) into the plugin. The same as the SDK's PresetFile::loadPreset, except that it says how far
+// it got: the component's state is loaded first, then the controller is given it (and its own state, if there is one.)
+auto load_state(ez::main_t, const device_service_data& data, const std::vector<std::byte>& state) -> load_result {
 	if (state.empty()) {
-		return false;
+		return load_result::rejected;
 	}
 	// The stream reads the bytes where they are.
 	auto stream = Steinberg::owned(new Steinberg::MemoryStream(const_cast<std::byte*>(state.data()), Steinberg::TSize(state.size())));
-	const auto cid = Steinberg::FUID::fromTUID(data.class_id.data());
-	return sv::PresetFile::loadPreset(stream, cid, data.component, data.controller);
+	auto file   = sv::PresetFile{stream};
+	if (!file.readChunkList() || file.getClassID() != Steinberg::FUID::fromTUID(data.class_id.data())) {
+		return load_result::rejected;
+	}
+	if (!file.restoreComponentState(data.component)) {
+		return load_result::rejected;
+	}
+	if (!file.restoreComponentState(data.controller)) {
+		return load_result::partly;
+	}
+	if (file.contains(sv::kControllerState) && !file.restoreControllerState(data.controller)) {
+		return load_result::partly;
+	}
+	return load_result::loaded;
 }
 
 [[nodiscard]] static
@@ -1631,7 +1608,8 @@ auto load(ez::main_t, sbox::app* app, id::device dev_id, const std::vector<std::
 	// the changes taken away above.
 	data.edited_during_load.emplace();
 	struct load_guard { device_service_data* data; ~load_guard() { data->edited_during_load.reset(); } } load_guard{&data};
-	if (!load_state(ez::main, data, state)) {
+	const auto result = load_state(ez::main, data, state);
+	if (result == load_result::rejected) {
 		// The plugin is as it was, so the changes which haven't reached the processor still have to, unless the controller
 		// has edited the same parameters since. (Those which were in the audio thread's queue are lost. It's emptied every
 		// cycle, so there are rarely any.)
@@ -1644,6 +1622,14 @@ auto load(ez::main_t, sbox::app* app, id::device dev_id, const std::vector<std::
 				send_to_processor(ez::main, &data, id, value);
 			}
 		}
+		return false;
+	}
+	if (result == load_result::partly) {
+		// The processor has the new state and the controller has the old one. The old changes would undo part of the new
+		// state in the processor, so they stay dropped. Whatever the controller tells the client from now on is what it
+		// has, and the plugin's whole state is autosaved (see op::load), so the client has what the plugin really has.
+		discard_changes_for_controller(ez::main, &data);
+		app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("Device {} only partly took the state it was given: its processor did, but its controller didn't.", dev_id.value)});
 		return false;
 	}
 	// The same goes for the controller. (The host's changes which the audio thread passed on while the state was being
@@ -2134,7 +2120,7 @@ auto reload(ez::main_t, sbox::app* app, id::device dev_id) -> void {
 	}
 	auto inst = make_instance(ez::main, app, dev_id, dev.service, old.service.data->module_path, old.service.data->class_id.toString());
 	struct instance_guard { sbox::app* app; device_service_data* data; bool armed = true; ~instance_guard() { if (armed) { teardown_instance(ez::main, app, data); } } } instance_guard{app, inst.data.get()};
-	if (!load_state(ez::main, *inst.data, *state)) {
+	if (load_state(ez::main, *inst.data, *state) != load_result::loaded) {
 		app->msgs_out.lock()->push_back(scuff::msg::out::report_warning{std::format("Device '{}' was reloaded, but it wouldn't take back the state it had.", *dev.name)});
 	}
 	inst.data->render_mode = old.service.data->render_mode;

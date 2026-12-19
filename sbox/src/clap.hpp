@@ -264,6 +264,11 @@ auto convert_input_events(ez::safe_t, const sbox::device& dev, const clap::devic
 		}
 		// An event which is timed to happen after the end of the vector would never be seen by a plugin.
 		std::visit([frames](auto& e) { e.header.time = std::min(e.header.time, frames > 0 ? frames - 1 : 0u); }, event);
+		// The plugin is also given the transport at the start of every cycle, moved on (see make_process_transport.)
+		if (const auto t = std::get_if<scuff::events::transport>(&event)) {
+			const auto epoch = clap_dev.service.data->host_data.app->audio_epoch.load(std::memory_order_relaxed);
+			clap_dev.service.data->transport = sbox::transport::last_event{*t, epoch, t->header.time};
+		}
 		// A note or MIDI event goes to one of the plugin's note ports, in a dialect the port supports.
 		if (note_routing::is_note_event(event)) {
 			const auto& dialects = clap_dev.service.note_port_info->input_dialects;
@@ -471,12 +476,49 @@ auto handle_event_process_result(ez::audio_t, const clap::device& dev, clap_proc
 	}
 }
 
+[[nodiscard]] static
+// What clap_process::transport points to in this cycle: the last transport the client sent, moved on to the start of the
+// cycle (see transport.hpp.) Null until the client has sent one. A transport which the client sends in this cycle is also
+// given to the plugin as an event, at its time.
+auto make_process_transport(ez::audio_t, const sbox::app& app, const sbox::device& dev, const clap::device& clap_dev, uint32_t frames) -> const clap_event_transport_t* {
+	auto& data = *clap_dev.service.data;
+	if (!data.transport) {
+		return nullptr;
+	}
+	const auto epoch   = app.audio_epoch.load(std::memory_order_relaxed);
+	const auto samples = sbox::transport::samples_since(*data.transport, epoch, frames);
+	const auto& t      = sbox::transport::move_on(data.transport->event, samples, dev.sample_rate).event;
+	auto& out = data.process_transport;
+	out = {};
+	out.header.size         = sizeof(clap_event_transport_t);
+	out.header.time         = 0;
+	out.header.space_id     = CLAP_CORE_EVENT_SPACE_ID;
+	out.header.type         = CLAP_EVENT_TRANSPORT;
+	out.header.flags        = 0;
+	out.flags               = scuff::events::clap::transport_flags_from_scuff(t.flags);
+	out.song_pos_beats      = t.song_pos_beats;
+	out.song_pos_seconds    = t.song_pos_seconds;
+	out.tempo               = t.tempo;
+	out.tempo_inc           = t.tempo_inc;
+	out.loop_start_beats    = t.loop_start_beats;
+	out.loop_end_beats      = t.loop_end_beats;
+	out.loop_start_seconds  = t.loop_start_seconds;
+	out.loop_end_seconds    = t.loop_end_seconds;
+	out.bar_start           = t.bar_start;
+	out.bar_number          = t.bar_number;
+	out.tsig_num            = t.tsig_num;
+	out.tsig_denom          = t.tsig_denom;
+	return &out;
+}
+
 static
-auto process_audio_device(ez::audio_t, const sbox::device& dev, const clap::device& clap_dev) -> void {
+auto process_audio_device(ez::audio_t, const sbox::app& app, const sbox::device& dev, const clap::device& clap_dev) -> void {
 	const auto& iface   = clap_dev.iface->plugin;
-	const auto& process = clap_dev.service.audio->process;
 	auto& audio_buffers = clap_dev.service.audio->buffers;
 	convert_shm_input_events(ez::audio, dev, clap_dev);
+	// A copy, so that this cycle's transport can be put in it.
+	auto process      = clap_dev.service.audio->process;
+	process.transport = make_process_transport(ez::audio, app, dev, clap_dev, process.frames_count);
 	copy_wide_inputs(ez::audio, shm::get_config(dev.service->shm), audio_buffers.inputs.channels);
 	const auto status = iface.plugin->process(iface.plugin, &process);
 	copy_wide_outputs(ez::audio, shm::get_config(dev.service->shm), audio_buffers.outputs.channels);
@@ -485,11 +527,13 @@ auto process_audio_device(ez::audio_t, const sbox::device& dev, const clap::devi
 }
 
 static
-auto process_event_device(ez::audio_t, const sbox::device& dev, const clap::device& clap_dev) -> void {
+auto process_event_device(ez::audio_t, const sbox::app& app, const sbox::device& dev, const clap::device& clap_dev) -> void {
 	const auto& iface   = clap_dev.iface->plugin;
-	const auto& process = clap_dev.service.audio->process;
 	convert_shm_input_events(ez::audio, dev, clap_dev);
-	const auto status   = iface.plugin->process(iface.plugin, &process);
+	// A copy, so that this cycle's transport can be put in it.
+	auto process      = clap_dev.service.audio->process;
+	process.transport = make_process_transport(ez::audio, app, dev, clap_dev, process.frames_count);
+	const auto status = iface.plugin->process(iface.plugin, &process);
 	handle_event_process_result(ez::audio, clap_dev, status);
 	convert_output_events(ez::audio, dev, clap_dev);
 }
@@ -529,7 +573,7 @@ auto process(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void
 	}
 	if (iface.audio_ports) {
 		if (can_render_audio(ez::audio, clap_dev.service.audio->buffers)) {
-			process_audio_device(ez::audio, dev, clap_dev);
+			process_audio_device(ez::audio, app, dev, clap_dev);
 			return;
 		}
 		else {
@@ -538,7 +582,7 @@ auto process(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void
 			return;
 		}
 	}
-	process_event_device(ez::audio, dev, clap_dev);
+	process_event_device(ez::audio, app, dev, clap_dev);
 }
 
 static

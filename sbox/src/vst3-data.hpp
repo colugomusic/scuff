@@ -7,6 +7,7 @@
 #include "common-render-mode.hpp"
 #include "common-types.hpp"
 #include "device-data.hpp"
+#include "transport.hpp"
 #include <pluginterfaces/base/funknown.h>
 #include <pluginterfaces/gui/iplugview.h>
 #include <pluginterfaces/vst/ivstaudioprocessor.h>
@@ -263,10 +264,16 @@ static constexpr int32_t FIRST_HOST_NOTE_ID = 0x40000000;
 class ended_notes {
 public:
 	auto clear() -> void { size_ = 0; next_ = 0; }
-	auto push(const active_note& note) -> void {
+	// Returns the note which was forgotten to make room, if one was.
+	auto push(const active_note& note) -> std::optional<active_note> {
+		std::optional<active_note> forgotten;
+		if (size_ == notes_.size()) {
+			forgotten = notes_[next_];
+		}
 		notes_[next_] = note;
 		next_ = (next_ + 1) % notes_.size();
 		size_ = std::min(size_ + 1, notes_.size());
+		return forgotten;
 	}
 	[[nodiscard]] auto size() const -> size_t { return size_; }
 	// The note with this host ID, newest first, or null.
@@ -283,6 +290,48 @@ private:
 	std::array<active_note, MAX_ACTIVE_NOTES> notes_{};
 	size_t size_ = 0;
 	size_t next_ = 0;
+};
+
+// The notes the host knows of (the active ones and the ones which ended recently), by their host IDs, so that the
+// plugin's output can be matched to them quickly (see find_note): the audio thread does it for every event the plugin
+// outputs, and going through every note the host knows of (up to about two thousand) would take too long. A note's slot
+// is its ID modulo the number of slots. The host gives IDs out in order, and knows of fewer notes than there are slots,
+// so two notes it knows of only want the same slot if one of them was started thousands of notes after the other, and
+// the other is still held. Then the newer one takes the slot, and the table can't be relied on to find every note any
+// more, until it's cleared (when the device is activated again): `complete` says so, and the notes have to be searched.
+class note_index {
+public:
+	static constexpr size_t SLOTS = 4096;
+	static_assert(SLOTS > 2 * MAX_ACTIVE_NOTES);
+	auto clear() -> void {
+		slots_.fill(active_note{});
+		complete_ = true;
+	}
+	auto add(const active_note& note) -> void {
+		auto& slot = slots_[slot_of(note.note_id)];
+		if (slot.note_id != 0) {
+			complete_ = false; // The note in the slot is still known of.
+		}
+		slot = note;
+	}
+	auto remove(int32_t note_id) -> void {
+		auto& slot = slots_[slot_of(note_id)];
+		if (slot.note_id == note_id) {
+			slot = active_note{};
+		}
+	}
+	// The note with this host ID, or null if the host doesn't know of one (but see complete.)
+	[[nodiscard]] auto find(int32_t note_id) const -> const active_note* {
+		const auto& slot = slots_[slot_of(note_id)];
+		return note_id != 0 && slot.note_id == note_id ? &slot : nullptr;
+	}
+	// Whether find can be relied on to find every note the host knows of.
+	[[nodiscard]] auto complete() const -> bool { return complete_; }
+private:
+	[[nodiscard]] static auto slot_of(int32_t note_id) -> size_t { return size_t(uint32_t(note_id)) % SLOTS; }
+	// An empty slot has a note ID of 0, which the host never gives (see FIRST_HOST_NOTE_ID.)
+	std::array<active_note, SLOTS> slots_{};
+	bool complete_ = true;
 };
 
 // The most VST3 events which the plugin is given in a cycle. (One of the host's events can become many: a note off with
@@ -332,16 +381,15 @@ struct device_service_audio {
 	boost::container::static_vector<active_note, MAX_ACTIVE_NOTES> active_notes;
 	// The notes which ended most recently (see ended_notes.)
 	ended_notes ended;
+	// The notes in active_notes and ended, by ID (see note_index.)
+	note_index notes_by_id;
 	// The next note ID for the host to give a note (see make_host_note_id.)
 	int32_t next_note_id = FIRST_HOST_NOTE_ID;
 	// Whether next_note_id has gone back to FIRST_HOST_NOTE_ID. Until it has, every ID it gives is one it hasn't given
 	// before, so it doesn't have to look for the ID among the notes it knows of (see make_host_note_id.)
 	bool note_ids_wrapped = false;
-	// The last transport event the client sent, and the sandbox's audio cycle counter (app::audio_cycle) in the cycle it
-	// came in. The transport moves on by every cycle the sandbox has processed since then, whether or not this device
-	// was active for them (see make_process_context.)
-	std::optional<scuff::events::transport> transport;
-	uint64_t transport_cycle = 0;
+	// The last transport event the client sent, and when (see transport.hpp.)
+	std::optional<sbox::transport::last_event> transport;
 	// The samples processed since the device was activated (ProcessContext::continousTimeSamples.)
 	int64_t continuous_time = 0;
 };

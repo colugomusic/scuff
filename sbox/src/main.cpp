@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fulog.hpp>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <tga.h>
@@ -580,6 +581,34 @@ TEST_CASE("is_valid_utf8") {
 	CHECK(!is_valid_utf8("\xE0\x80\xAF"));             // Overlong.
 	CHECK(!is_valid_utf8("\xED\xA0\x80"));             // A surrogate.
 	CHECK(!is_valid_utf8("\xF4\x90\x80\x80"));         // Past U+10FFFF.
+}
+
+TEST_CASE("vst3 notes: the index of the notes the host knows of, by ID") {
+	using vst3::note_index;
+	using vst3::active_note;
+	using vst3::FIRST_HOST_NOTE_ID;
+	auto index = std::make_unique<note_index>();
+	const auto note = [](int32_t id) { return active_note{0, 0, 60, id, -1}; };
+	index->add(note(FIRST_HOST_NOTE_ID));
+	index->add(note(FIRST_HOST_NOTE_ID + 1));
+	REQUIRE(index->find(FIRST_HOST_NOTE_ID));
+	CHECK(index->find(FIRST_HOST_NOTE_ID)->note_id == FIRST_HOST_NOTE_ID);
+	CHECK(!index->find(FIRST_HOST_NOTE_ID + 2));
+	CHECK(!index->find(0)); // An empty slot isn't a note.
+	CHECK(index->complete());
+	// A note which is forgotten is taken out.
+	index->remove(FIRST_HOST_NOTE_ID);
+	CHECK(!index->find(FIRST_HOST_NOTE_ID));
+	// Its slot is free for a note thousands of IDs later.
+	index->add(note(FIRST_HOST_NOTE_ID + int32_t(note_index::SLOTS)));
+	CHECK(index->complete());
+	// But a note which wants the slot of one which is still known of takes it, and the index can't be relied on any more.
+	index->add(note(FIRST_HOST_NOTE_ID + 1 + int32_t(note_index::SLOTS)));
+	CHECK(!index->complete());
+	CHECK(!index->find(FIRST_HOST_NOTE_ID + 1));
+	index->clear();
+	CHECK(index->complete());
+	CHECK(!index->find(FIRST_HOST_NOTE_ID + 1 + int32_t(note_index::SLOTS)));
 }
 
 TEST_CASE("vst3 parameters: a stepped parameter's normalized value is the step VST3 makes of it") {

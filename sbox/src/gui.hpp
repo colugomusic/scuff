@@ -45,7 +45,9 @@ enum class close_reason {
 static
 // Closes the editor of the device, if it has one open: the plugin's GUI is destroyed, then its window.
 // A device has a window exactly when the plugin's GUI has been created, so this is everything there is to undo.
-auto close_editor(ez::main_t, sbox::app* app, id::device dev_id, close_reason reason) -> void {
+// The client is told that the editor is no longer visible, unless `tell_client` is false (an editor which it was never
+// told was visible.)
+auto close_editor(ez::main_t, sbox::app* app, id::device dev_id, close_reason reason, bool tell_client = true) -> void {
 	const auto m   = app->model.read(ez::main);
 	const auto dev = m.devices.find(dev_id);
 	if (!dev || !dev->ui.window) {
@@ -71,6 +73,9 @@ auto close_editor(ez::main_t, sbox::app* app, id::device dev_id, close_reason re
 		if (!os::edwin_destroys_windows_closed_by_user()) {
 			app->windows_to_destroy.push_back(window);
 		}
+	}
+	if (!tell_client) {
+		return;
 	}
 	fu::debug_log("msg out -> device_editor_visible_changed");
 	app->msgs_out.lock()->push_back(scuff::msg::out::device_editor_visible_changed{dev_id.value, false, native_handle});
@@ -191,7 +196,8 @@ auto show(ez::main_t, sbox::app* app, scuff::id::device dev_id, edwin::fn::on_wi
 	});
 	if (!setup_editor_window(ez::main, app, device)) {
 		fail(std::format("Failed to set up the editor window of device '{}'", dev_id.value));
-		close_editor(ez::main, app, dev_id, close_reason::host);
+		// (The client was never told that it was visible.)
+		close_editor(ez::main, app, dev_id, close_reason::host, false);
 		return;
 	}
 	edwin::set(wnd, edwin::show);

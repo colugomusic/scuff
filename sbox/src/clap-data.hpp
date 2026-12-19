@@ -4,11 +4,13 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "common-event-buffer.hpp"
 #include "device-data.hpp"
 #include "common-events-clap.hpp"
+#include "transport.hpp"
 #include "window-size.hpp"
 #include <boost/container/static_vector.hpp>
 #include <boost/static_string.hpp>
@@ -173,6 +175,12 @@ struct device_service_data {
 	// until try_push returns, so they are copied here. (One sysex event per slot of the buffer, at most.)
 	std::array<uint8_t, EVENT_PORT_SIZE * scuff::events::MAX_SYSEX_SIZE> output_sysex_bytes;
 	size_t output_sysex_bytes_used = 0;
+	// The last transport event the client sent (see transport.hpp), and the transport which the plugin is given at the
+	// start of the cycle (clap_process::transport), which is that one moved on. The event is kept even while the plugin
+	// sleeps, so that it has a transport when it wakes up. Whichever thread processes the plugin (see
+	// flush_device_events.)
+	std::optional<sbox::transport::last_event> transport;
+	clap_event_transport_t process_transport{};
 	event_queue_context input_events_context;
 	event_queue_context output_events_context;
 	// Hashes of the plugin's mistakes which have been reported (the extensions it asked for which we don't support, and

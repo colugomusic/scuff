@@ -287,6 +287,7 @@ static auto init(local_event_impl* impl, local_event_open open) -> void     { im
 #include <format>
 #include <fstream>
 #include <mutex>
+#include <random>
 #include <semaphore.h>
 #include <string>
 #include <sys/stat.h>
@@ -301,9 +302,13 @@ struct shared_event {
 static
 auto init(shared_event_create create) -> void {
 	// POSIX semaphore names are limited to PSEMNAMLEN (31) characters on macOS, which a shared memory ID can easily
-	// be longer than. So the name is made from a hash of the ID instead, which is always short enough.
-	const auto name = std::format("/scuff{:016x}", std::hash<std::string_view>{}(create.name));
-	static_assert(sizeof(shared_event::name) > 24);
+	// be longer than. So the name is made from a hash of the ID instead, which is always short enough, and a random part,
+	// so that two IDs with the same hash can't give two live events the same name. (The creator removes whatever has
+	// the name before it makes its own, see posix_local_event, which would take another client's away.) The name is
+	// only ever read from the shared memory, never worked out again. "/scuff" + 16 + 8 characters is 30.
+	auto rd = std::random_device{};
+	const auto name = std::format("/scuff{:016x}{:08x}", std::hash<std::string_view>{}(create.name), uint32_t(rd()));
+	static_assert(sizeof(shared_event::name) > 31);
 	std::snprintf(create.shared->name, sizeof(create.shared->name), "%s", name.c_str());
 }
 

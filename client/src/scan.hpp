@@ -534,6 +534,10 @@ auto read_plugin(scan_::scanner* scanner, const nlohmann::json& j) -> void {
 				continue;
 			}
 			// The same plugin in a different file. Only one of them is used (see better_than.)
+			// Known corner case, deliberately not handled: if this file's copy was broken in an earlier scan and works now,
+			// but loses to the other copy, its old broken entry is left as it is, with its old error. It's still listed by
+			// get_broken_plugins, although the file now loads. Nothing else is affected (find() prefers the working
+			// copy), and it only happens to a plugin which is installed twice and was broken in one place.
 			if (!better_than(*scanner, m, plugin, path, existing)) {
 				duplicate    = true;
 				duplicate_of = existing.id;

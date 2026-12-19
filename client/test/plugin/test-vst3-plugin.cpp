@@ -112,6 +112,8 @@
 // SCUFF_TEST_PLUGIN_LINGERING_CHILD: the module starts a child process (POSIX only) which keeps the process's stdout
 //                                    and stderr open for a while after the process which loaded it has gone.
 // SCUFF_TEST_PLUGIN_REJECT_STATE:    every state load fails.
+// SCUFF_TEST_PLUGIN_REJECT_CONTROLLER_STATE: the controller won't load its own state (IEditController::setState
+//                                    fails), so a .vstpreset with one is only partly loaded: the processor's state is.
 // SCUFF_TEST_PLUGIN_REJECT_SAVE:     the processor can't save its state (getState fails.)
 // SCUFF_TEST_PLUGIN_MONO:            the processor's buses start out mono (1 channel), not stereo.
 // SCUFF_TEST_PLUGIN_SLOW_INIT_MS:    the processor takes this many milliseconds to initialize.
@@ -960,7 +962,7 @@ public:
 	}
 	tresult PLUGIN_API setState(IBStream* stream) override {
 		check_main_thread();
-		if (!stream) { return kResultFalse; }
+		if (!stream || std::getenv("SCUFF_TEST_PLUGIN_REJECT_CONTROLLER_STATE")) { return kResultFalse; }
 		std::vector<std::byte> bytes;
 		if (!read_all(stream, &bytes)) { return kResultFalse; }
 		uint32 magic = 0;

@@ -237,7 +237,7 @@ TEST_CASE("parameter values") {
 	rig rig;
 	const auto sbox = rig.add_sandbox();
 	const auto dev  = scuff::managed_device{make_device(sbox)};
-	CHECK(scuff::get_param_count(dev.id()) == 12);
+	CHECK(scuff::get_param_count(dev.id()) == 15);
 	CHECK(scuff::get_value(dev.id(), {0}) == doctest::Approx(1.0));
 	CHECK(scuff::find(dev.id(), scuff::ext::id::param{0}).value == 0);
 }

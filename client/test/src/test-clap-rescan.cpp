@@ -17,7 +17,7 @@ static constexpr auto PARAM_PORTS        = scuff::idx::param{4};
 static constexpr auto PARAM_CHANNELS     = scuff::idx::param{5};
 static constexpr auto PARAM_EXTRA_PARAMS = scuff::idx::param{6};
 // How many parameters the test plugin has before any extra ones.
-static constexpr auto FIXED_PARAMS = size_t{12};
+static constexpr auto FIXED_PARAMS = size_t{15};
 // The first extra parameter's ID.
 static constexpr auto EXTRA_PARAM_ID = uint32_t{100};
 

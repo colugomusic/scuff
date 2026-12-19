@@ -111,6 +111,7 @@ auto do_processing(ez::audio_t, sbox::app* app, uint64_t epoch) -> void {
 	};
 	{
 		const auto guard = cycle_guard{app};
+		app->audio_epoch.store(epoch, std::memory_order_relaxed);
 		app->audio_model = app->model.read(ez::audio);
 		for (const auto dev_id : app->audio_model->device_processing_order) {
 			// (A pointer into the model is fine: app->audio_model keeps this version alive until the cycle ends.)

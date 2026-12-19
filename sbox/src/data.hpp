@@ -170,6 +170,10 @@ struct app {
 	uint64_t                          last_heartbeat_value = 0;
 	// Incremented when the audio thread starts a cycle, and again when it finishes it. So it's odd while a cycle is in progress.
 	std::atomic<uint64_t>             audio_cycle = 0;
+	// The client's epoch (see common-signaling.hpp) of the cycle the audio thread is processing, or last processed. It
+	// counts the client's cycles, including the ones this sandbox wasn't given (see transport.hpp.) Written by the audio
+	// thread at the start of each cycle.
+	std::atomic<uint64_t>             audio_epoch = 0;
 	std::atomic<std::thread::id>      audio_thread_id;
 	// The main thread asks the audio thread to call stop_processing on devices which have been deactivated, because
 	// that has to happen on the audio thread, and the client might not be running processing cycles at the time.

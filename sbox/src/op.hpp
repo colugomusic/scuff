@@ -239,15 +239,15 @@ auto load(ez::main_t, sbox::app* app, id::device dev_id, const std::vector<std::
 			default:                { return false; }
 		}
 	}();
-	if (loaded) {
-		// Most plugins don't say that their state has changed when it's the host which changed it. The client has to be
-		// sent what the plugin made of the state (which isn't always the same bytes), for when the sandbox is restarted.
-		if (const auto dev = app->model.read(ez::main).devices.find(dev_id)) {
-			dev->service->dirty_marker++;
-			// The client keeps the bytes it loaded as the device's saved state until the next autosave, which has to be
-			// sent even if it's the same as the last one.
-			dev->service->client_state_hash.reset();
-		}
+	// Most plugins don't say that their state has changed when it's the host which changed it. The client has to be sent
+	// what the plugin made of the state (which isn't always the same bytes), for when the sandbox is restarted. That goes
+	// for a load which failed too: a plugin can fail part of the way through, and then nobody knows what state it's in
+	// until it's saved. (If the plugin is as it was after all, that's only an autosave more than was needed.)
+	if (const auto dev = app->model.read(ez::main).devices.find(dev_id)) {
+		dev->service->dirty_marker++;
+		// The next autosave has to be sent even if it's the same as the last one: the client keeps the bytes it loaded
+		// as the device's saved state until then.
+		dev->service->client_state_hash.reset();
 	}
 	return loaded;
 }

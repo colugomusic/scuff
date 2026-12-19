@@ -24,7 +24,8 @@
 namespace scuff::sbox {
 
 [[nodiscard]] static
-// For device_service::client_state_hash.
+// For device_service::client_state_hash. If two different states had the same hash, the second wouldn't be sent: with
+// 64 bits that's accepted (a plugin which wanted to lose its own state has easier ways.)
 auto hash_state(const std::vector<std::byte>& state) -> size_t {
 	return std::hash<std::string_view>{}(std::string_view{reinterpret_cast<const char*>(state.data()), state.size()});
 }

@@ -3,6 +3,7 @@
 // VST3 test plugin (client/test/plugin/test-vst3-plugin.cpp), whose comments say what it does.
 
 #include "test-utils.hpp"
+#include <mutex>
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -225,6 +226,52 @@ TEST_CASE("vst3: a parameter change which hasn't reached the processor yet doesn
 	// The processor and the controller agree, on what was loaded.
 	CHECK(settles_at(&host, b.id(), 0.75f));
 	CHECK(value_becomes(b.id(), PARAM_GAIN, gain_value(0.75)));
+	scuff::deactivate(rig.group.id());
+	CHECK(violations(b.id()) == 0.0);
+}
+
+// PresetFile::loadPreset gives the processor its state first, then the controller. If the controller fails, the processor
+// has the new state, and the changes which were on their way to it from before the load mustn't undo part of it. The
+// client is sent what the plugin has now (an autosave), because its saved state is no longer what the plugin has.
+TEST_CASE("vst3: a state which only the processor takes is still what the plugin has afterwards") {
+	rig rig;
+	const auto sbox = rig.add_sandbox();
+	const auto a    = scuff::managed_device{make_vst3_device(sbox)};
+	set_param(a.id(), PARAM_GAIN, gain_value(0.75));
+	set_param(a.id(), PARAM_UI_VALUE, 0.3);
+	REQUIRE(value_becomes(a.id(), PARAM_GAIN, gain_value(0.75)));
+	REQUIRE(value_becomes(a.id(), PARAM_UI_VALUE, 0.3));
+	test::host host{rig.group.id()};
+	host.add(a.id(), 1.0f);
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	REQUIRE(settles_at(&host, a.id(), 0.75f));
+	const auto state = scuff::save(a.id());
+	scuff::deactivate(rig.group.id());
+	// The sandbox has to be started with the variable set.
+	test::set_env("SCUFF_TEST_PLUGIN_REJECT_CONTROLLER_STATE", "1");
+	const auto other_sbox = rig.add_sandbox();
+	const auto b          = scuff::managed_device{make_vst3_device(other_sbox)};
+	test::set_env("SCUFF_TEST_PLUGIN_REJECT_CONTROLLER_STATE", nullptr);
+	host.add(b.id(), 1.0f);
+	std::mutex autosaves_mutex;
+	auto autosaves = std::vector<scuff::bytes>{};
+	scuff::set_autosave_interval(b.id(), std::chrono::milliseconds{0});
+	scuff::set_autosave_callback(b.id(), [&](const scuff::bytes& bytes) { const auto lock = std::lock_guard{autosaves_mutex}; autosaves.push_back(bytes); });
+	// The processor can't be given this until it's activated, so it's still on its way when the state is loaded.
+	set_param(b.id(), PARAM_GAIN, gain_value(0.25));
+	REQUIRE(value_becomes(b.id(), PARAM_GAIN, gain_value(0.25)));
+	CHECK_FALSE(scuff::load(b.id(), state).has_value());
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	// The processor and the controller agree, on the state's gain. (The controller had the processor's state.)
+	CHECK(settles_at(&host, b.id(), 0.75f));
+	CHECK(value_becomes(b.id(), PARAM_GAIN, gain_value(0.75)));
+	// The client was sent what the plugin has: a state with that gain in it, which loads into another device.
+	const auto ui = test::make_group_ui();
+	REQUIRE(test::wait_until([&] { scuff::ui_update(rig.group.id(), ui); const auto lock = std::lock_guard{autosaves_mutex}; return !autosaves.empty(); }));
+	const auto saved = [&] { const auto lock = std::lock_guard{autosaves_mutex}; return autosaves.back(); }();
+	const auto c = scuff::managed_device{make_vst3_device(sbox)};
+	REQUIRE(scuff::load(c.id(), saved).has_value());
+	CHECK(value_becomes(c.id(), PARAM_GAIN, gain_value(0.75)));
 	scuff::deactivate(rig.group.id());
 	CHECK(violations(b.id()) == 0.0);
 }
