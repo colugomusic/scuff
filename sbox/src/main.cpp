@@ -291,9 +291,15 @@ auto gui_test(sbox::app* app, int pid) -> int {
 
 static
 auto run_tests(sbox::app* app, int pid) -> int {
+#if defined(DOCTEST_CONFIG_DISABLE)
+	// Doctest would report success without having run anything.
+	std::cerr << "This build of scuff-sbox doesn't have the tests in it.\n";
+	return EXIT_FAILURE;
+#else
 	use_own_shm_ids(app, pid, "test");
 	doctest::Context ctx;
 	return ctx.run();
+#endif
 }
 
 auto make_window_icon() -> sbox::icon {
@@ -742,11 +748,16 @@ TEST_CASE("vst3 parameters: a stepped parameter's normalized value is the step V
 	CHECK(vst3::from_normalized(continuous, 0.3) == doctest::Approx(0.3));
 }
 
-// This needs a specific commercial plugin to be installed in a specific place. It's skipped if it isn't there.
-static const auto SATURN_PATH = std::filesystem::path{"C:\\Program Files\\Common Files\\CLAP\\FabFilter Saturn 2.clap"};
-
-TEST_CASE("com.FabFilter.preset-discovery.Saturn.2" * doctest::skip(!std::filesystem::exists(SATURN_PATH))) {
-	const auto plugfile_path = SATURN_PATH;
+// This needs a specific commercial plugin to be installed in a specific place. It does nothing if it isn't there.
+// (Don't look for the plugin in a doctest::skip decorator. Those are evaluated before main, whenever the sandbox starts,
+// not just when the tests are run, and nothing could catch an exception.)
+TEST_CASE("com.FabFilter.preset-discovery.Saturn.2") {
+	const auto plugfile_path = std::filesystem::path{"C:\\Program Files\\Common Files\\CLAP\\FabFilter Saturn 2.clap"};
+	std::error_code ec;
+	if (!std::filesystem::exists(plugfile_path, ec)) {
+		MESSAGE("The plugin isn't installed, so this wasn't tested.");
+		return;
+	}
 	op::device_create(ez::main, app_, plugin_type::clap, id::device{1}, plugfile_path, "com.FabFilter.preset-discovery.Saturn.2");
 }
 

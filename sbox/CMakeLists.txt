@@ -65,18 +65,24 @@ set_target_properties(scuff-sbox PROPERTIES CXX_STANDARD 23 EXPORT_NAME sbox)
 target_compile_definitions(scuff-sbox PRIVATE
 	SMTG_DISABLE_DEFAULT_DIAGNOSTICS # (See the note in scan/CMakeLists.txt.)
 	BOOST_INTERPROCESS_SHARED_DIR_FUNC 
+	# The tests are left out of the builds which are shipped.
+	$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:DOCTEST_CONFIG_DISABLE>
 )
 source_group(common REGULAR_EXPRESSION [[scuff/common/]])
-# The sandbox's own tests are built into it, and are run by passing it --test.
+# The sandbox's own tests are built into it (except in release builds), and are run by passing it --test.
 option(SCUFF_BUILD_SBOX_TESTS "Add the sandbox's tests to CTest" ON)
-if (SCUFF_BUILD_SBOX_TESTS)
+get_property(scuff-is-multi-config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if (SCUFF_BUILD_SBOX_TESTS AND (scuff-is-multi-config OR NOT CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$"))
 	enable_testing()
 	# The sandbox may need a display to start. On a headless Linux machine that means a virtual one (xvfb-run.)
 	find_program(SCUFF_XVFB_RUN xvfb-run)
 	if (SCUFF_XVFB_RUN AND UNIX AND NOT APPLE)
 		set(scuff-sbox-test-launcher ${SCUFF_XVFB_RUN} -a)
 	endif()
-	add_test(NAME scuff-sbox-test COMMAND ${scuff-sbox-test-launcher} $<TARGET_FILE:scuff-sbox> --test)
+	if (scuff-is-multi-config)
+		set(scuff-sbox-test-configs CONFIGURATIONS Debug)
+	endif()
+	add_test(NAME scuff-sbox-test ${scuff-sbox-test-configs} COMMAND ${scuff-sbox-test-launcher} $<TARGET_FILE:scuff-sbox> --test)
 endif()
 include(CMakePackageConfigHelpers)
 install(TARGETS scuff-sbox EXPORT scuff-sbox-targets DESTINATION bin)
