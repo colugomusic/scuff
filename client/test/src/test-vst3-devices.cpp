@@ -358,6 +358,10 @@ TEST_CASE("vst3: a plugin whose buses start out mono is asked for the group's ch
 	const auto& out = host.output(dev.id());
 	REQUIRE(out.size() == size_t(host.config.vector_size) * 2);
 	CHECK(out[host.config.vector_size] == doctest::Approx(0.5f));
+	// If it insists on mono (this is channels = 1) then it gets a mix, and both channels get its output.
+	set_param(&host, dev.id(), PARAM_CHANNELS, 0.0);
+	host.set_right_input(dev.id(), 3.0f);
+	CHECK(settles_at(&host, dev.id(), 1.0f));
 	scuff::deactivate(rig.group.id());
 	CHECK(violations(dev.id()) == 0.0);
 }

@@ -95,10 +95,11 @@ struct device_fd {
 };
 
 // The channel pointers which a plugin is given for its audio ports, in one direction. Each port's channels point into
-// its shared memory buffer, or into a private buffer if the port has more channels than the shared memory buffer.
+// its shared memory buffer, or into a private buffer if the port can't use that directly (see
+// needs_private_buffer.)
 struct channel_buffers {
 	std::vector<std::vector<float*>> arrays;   // The channel pointers of each port.
-	std::vector<std::vector<float>> scratch;   // Private buffers, for ports that are wider than the shared memory buffers. Empty for all other ports.
+	std::vector<std::vector<float>> scratch;   // Private buffers, for ports which need one. Empty for all other ports.
 	std::vector<std::span<float>> shm_buffers; // The shared memory buffer of each port.
 };
 

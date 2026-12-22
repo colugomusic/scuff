@@ -461,7 +461,7 @@ auto speaker_arrangement_for(uint32_t channels) -> std::optional<sv::SpeakerArra
 
 static
 // The host proposes the arrangement it wants before the plugin is first activated (setBusArrangements), so that, say, a
-// plugin whose buses are mono until it's told otherwise doesn't play on the left channel only. Every audio bus is
+// plugin whose buses are mono until it's told otherwise can work in stereo. Every audio bus is
 // proposed the group's channel count, if that's mono or stereo (there's no one arrangement for more channels than that,
 // so the plugin is left as it is then.) A plugin which won't have that for every bus is asked about its main buses only
 // (the first each way), and one which won't have that either keeps what it has (or what it chose instead.) Only while the
@@ -1350,9 +1350,9 @@ auto process(ez::audio_t, const sbox::app& app, const sbox::device& dev) -> void
 	prepare_inputs(ez::audio, dev, vst3_dev, audio, epoch);
 	make_process_context(ez::audio, audio, epoch);
 	audio->output_events.clear();
-	copy_wide_inputs(ez::audio, config, audio->input_channels);
+	copy_private_inputs(ez::audio, config, audio->input_channels);
 	const auto result = data.processor->process(audio->process);
-	copy_wide_outputs(ez::audio, config, audio->output_channels);
+	copy_private_outputs(ez::audio, config, audio->output_channels);
 	if (result != Steinberg::kResultOk) {
 		// Whatever is in the output buffers isn't audio.
 		zero_outputs(ez::audio, dev.service->shm);

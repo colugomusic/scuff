@@ -58,7 +58,7 @@ An instance of a CLAP or VST3 plugin. A device can be connected to other devices
 A process consisting of one or more **devices**. The hairy problem of communicating with the sandbox processes is encapsulated by the client library. A sandbox is always part of a **sandbox group**.
 
 ### Sandbox Group
-A collection of sandboxes which can be processed as a group. Audio and event data can flow between sandboxes within the same group.
+A collection of sandboxes which can be processed as a group. Audio and event data can flow between sandboxes within the same group. Groups are independent of each other, and any number of them can be processed at the same time with one call to `audio_process`.
 
 ## Basic concept
 

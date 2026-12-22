@@ -92,7 +92,7 @@ struct cycle_result {
 
 [[nodiscard]] static
 // The sandbox of a device, if the device is in the group. The audio thread of a group only touches its own devices.
-// (Another group's sandboxes are signaled by another thread, and their epochs are counted separately, so neither
+// (Another group's sandboxes may be signaled by another thread, and their epochs are counted separately, so neither
 // can_write_to_sandbox nor took_part would mean anything for them.)
 auto find_sandbox_in_group(const scuff::model& m, const scuff::group& group, const scuff::device& dev) -> const scuff::sandbox* {
 	const auto sbox = m.sandboxes.find(dev.sbox);
@@ -399,10 +399,9 @@ auto get_cycle_timeout(const scuff::group& group) -> std::chrono::milliseconds {
 	return std::max(MIN_CYCLE_TIMEOUT_MS * 1ms, std::chrono::milliseconds{static_cast<int64_t>(vector_ms * CYCLE_TIMEOUT_VECTORS)});
 }
 
-[[nodiscard]] static
-// If any sandbox did not finish processing its vector in time, the cycle isn't complete and the audio output of the
-// group must not be used.
-auto do_sandbox_processing(ez::audio_t, const ez::immutable<model>& audio, const scuff::group& group) -> cycle_result {
+static
+// Gets the group's sandboxes started on a cycle, without waiting for them. (See finish_sandbox_processing.)
+auto begin_sandbox_processing(ez::audio_t, const ez::immutable<model>& audio, const scuff::group& group) -> void {
 	const auto epoch = signaling::begin_cycle(group.service->signaler);
 	group.service->last_epoch.store(epoch, std::memory_order_relaxed);
 	auto all_signaled = true;
@@ -431,11 +430,20 @@ auto do_sandbox_processing(ez::audio_t, const ez::immutable<model>& audio, const
 		signaling::work_begin(sbox_signaler, epoch);
 		any_signaled = true;
 	}
+	group.service->pending_cycle = {epoch, all_signaled, any_signaled, std::chrono::steady_clock::now() + get_cycle_timeout(group)};
+}
+
+[[nodiscard]] static
+// Waits for the sandboxes to finish the cycle which begin_sandbox_processing started.
+// If any sandbox did not finish processing its vector in time, the cycle isn't complete and the audio output of the
+// group must not be used.
+auto finish_sandbox_processing(ez::audio_t, const ez::immutable<model>& audio, const scuff::group& group) -> cycle_result {
+	const auto [epoch, all_signaled, any_signaled, deadline] = group.service->pending_cycle;
 	if (!any_signaled) {
 		return {0, all_signaled};
 	}
 	// A sandbox is part of this cycle if we gave it this epoch. It stops being part of the cycle if its process dies.
-	auto all_done = [&audio, &group, epoch] {
+	auto all_done = [&audio, &group, epoch = epoch] {
 		for (const auto sandbox_id : group.sandboxes) {
 			const auto sandbox = audio->sandboxes.find(sandbox_id);
 			if (!sandbox || !launched(*sandbox)) {
@@ -451,7 +459,7 @@ auto do_sandbox_processing(ez::audio_t, const ez::immutable<model>& audio, const
 		}
 		return true;
 	};
-	const auto result = signaling::wait_for_cycle_done(group.service->signaler, get_cycle_timeout(group), all_done);
+	const auto result = signaling::wait_for_cycle_done(group.service->signaler, deadline, all_done);
 	if (result != signaling::client_wait_result::done) {
 		return {epoch, false};
 	}
@@ -2961,6 +2969,10 @@ auto or_noop(Fn fn) -> Fn {
 } // namespace
 
 auto audio_process(const group_process& process) -> void {
+	audio_process(std::span{&process, 1});
+}
+
+auto audio_process(std::span<const group_process> processes) -> void {
 	// The audio thread may keep going for a moment after shutdown has started. shutdown() waits for any call which
 	// is already in here to leave before it tears anything down, and any call which arrives after that has started
 	// sees that the library isn't initialized and leaves straight away.
@@ -2970,19 +2982,27 @@ auto audio_process(const group_process& process) -> void {
 		return;
 	}
 	const auto audio = scuff::DATA_->model.read(ez::audio);
-	if (const auto group = audio->groups.find({process.group})) {
-		impl::process_inputs(ez::audio, *audio, *group, process.audio_inputs, process.input_events);
-		const auto cycle = impl::do_sandbox_processing(ez::audio, audio, *group);
-		impl::process_outputs(ez::audio, *audio, *group, process.audio_outputs, process.output_events, cycle);
-		return;
+	// Every group is started before any of them is waited for, so they all run at the same time.
+	for (const auto& process : processes) {
+		if (const auto group = audio->groups.find({process.group})) {
+			impl::process_inputs(ez::audio, *audio, *group, process.audio_inputs, process.input_events);
+			impl::begin_sandbox_processing(ez::audio, audio, *group);
+		}
 	}
-	// The group doesn't exist (any more.) The host still gets silence rather than whatever was in its buffers. The size
-	// of its buffers isn't known, so this is as big as a buffer can be. (It's in zero-initialized static storage, so it
-	// doesn't cost anything until it's read.)
-	static const std::array<float, size_t(MAX_VECTOR_SIZE) * MAX_CHANNEL_COUNT> SILENCE{};
-	for (const auto& output : process.audio_outputs) {
-		if (output.read_from) {
-			output.read_from(SILENCE.data());
+	for (const auto& process : processes) {
+		if (const auto group = audio->groups.find({process.group})) {
+			const auto cycle = impl::finish_sandbox_processing(ez::audio, audio, *group);
+			impl::process_outputs(ez::audio, *audio, *group, process.audio_outputs, process.output_events, cycle);
+			continue;
+		}
+		// The group doesn't exist (any more.) The host still gets silence rather than whatever was in its buffers. The
+		// size of its buffers isn't known, so this is as big as a buffer can be. (It's in zero-initialized static
+		// storage, so it doesn't cost anything until it's read.)
+		static const std::array<float, size_t(MAX_VECTOR_SIZE) * MAX_CHANNEL_COUNT> SILENCE{};
+		for (const auto& output : process.audio_outputs) {
+			if (output.read_from) {
+				output.read_from(SILENCE.data());
+			}
 		}
 	}
 }

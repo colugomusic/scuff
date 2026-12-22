@@ -189,8 +189,10 @@ TEST_CASE("a plugin can change how many channels its ports have") {
 		// (Waiting for on_device_ports_changed isn't enough: the host is told about the ports on deactivation too.)
 		REQUIRE(test::wait_until([&] { return scuff::get_value(dev.id(), PARAM_CHANNELS) == 1.0; }));
 		scuff::activate(rig.group.id(), test::SAMPLE_RATE);
-		// The channel the plugin no longer has is silent, rather than whatever was in it before.
-		CHECK(host.process_until([&] { return all_equal(channel(host, dev.id(), 0), 0.5f) && all_equal(channel(host, dev.id(), 1), 0.0f); }));
+		// The plugin is mono now. Its input is a mix of the host's channels, and its output goes to both of them.
+		CHECK(host.process_until([&] { return all_equal(channel(host, dev.id(), 0), 0.5f) && all_equal(channel(host, dev.id(), 1), 0.5f); }));
+		host.set_right_input(dev.id(), 3.0f);
+		CHECK(host.process_until([&] { return all_equal(channel(host, dev.id(), 0), 1.0f) && all_equal(channel(host, dev.id(), 1), 1.0f); }));
 	}
 	SUBCASE("more than the host's buffers have") {
 		scuff::deactivate(rig.group.id());
@@ -206,6 +208,34 @@ TEST_CASE("a plugin can change how many channels its ports have") {
 	}
 	CHECK(has_ports(dev.id(), 1));
 	check_no_violations(dev.id());
+}
+
+TEST_CASE("a mono plugin can be connected to a stereo one, either way around") {
+	rig rig;
+	const auto sbox1 = rig.add_sandbox();
+	auto sbox2 = sbox1;
+	SUBCASE("in the same sandbox")      {}
+	SUBCASE("in different sandboxes") { sbox2 = rig.add_sandbox(); }
+	const auto mono   = scuff::managed_device{make_device(sbox1)};
+	const auto stereo = scuff::managed_device{make_device(sbox2)};
+	const auto after  = scuff::managed_device{make_device(sbox1)};
+	for (const auto dev : {mono.id(), after.id()}) {
+		set_param(dev, PARAM_CHANNELS, 1);
+		REQUIRE(test::wait_until([&] { return scuff::get_value(dev, PARAM_CHANNELS) == 1.0; }));
+	}
+	REQUIRE_NOTHROW(scuff::connect(mono.id(), 0, stereo.id(), 0));
+	REQUIRE_NOTHROW(scuff::connect(stereo.id(), 0, after.id(), 0));
+	test::host host{rig.group.id()};
+	host.add(mono.id(), 1.0f);
+	host.set_right_input(mono.id(), 0.0f);
+	host.add_output_only(stereo.id());
+	host.add_output_only(after.id());
+	scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	for (const auto dev : {mono.id(), stereo.id(), after.id()}) {
+		CHECK(host.process_until([&] { return all_equal(channel(host, dev, 0), 0.5f) && all_equal(channel(host, dev, 1), 0.5f); }));
+	}
+	check_no_violations(mono.id());
+	check_no_violations(stereo.id());
 }
 
 TEST_CASE("an audio connection from a port which goes away goes silent") {

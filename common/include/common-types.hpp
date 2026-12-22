@@ -19,8 +19,10 @@ struct audio_config {
 	// The number of frames in every audio buffer. This is also the maximum number of frames that the
 	// host can ask a plugin to process at once.
 	uint32_t vector_size   = DEFAULT_VECTOR_SIZE;
-	// The number of channels in every audio buffer. Ports of plugins with more channels than this
-	// only get the first `channel_count` channels. The rest is silent.
+	// The number of channels in every audio buffer. A plugin's port can have a different number:
+	// - A mono input port gets a mix (the average) of the channels, and a mono output port is copied to every channel.
+	//   If the buffers are mono, and the port isn't, then it's the other way around.
+	// - Otherwise the port only gets the channels which both have. Any others are silent.
 	uint32_t channel_count = DEFAULT_CHANNEL_COUNT;
 	auto operator<=>(const audio_config& rhs) const = default;
 };

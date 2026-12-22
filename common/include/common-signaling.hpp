@@ -137,9 +137,8 @@ auto work_begin(signaling::clientside_sandbox sandbox, uint64_t epoch) -> void {
 
 [[nodiscard]] static
 // Wait for the sandboxes (any callable `all_done() -> bool`) to finish the cycle.
-// Returns not_responding if the timeout expires first.
-auto wait_for_cycle_done(signaling::clientside_group group, std::chrono::milliseconds timeout, auto all_done) -> client_wait_result {
-	const auto deadline = std::chrono::steady_clock::now() + timeout;
+// Returns not_responding if the deadline passes first. (If the cycle is already done then it doesn't matter if it has.)
+auto wait_for_cycle_done(signaling::clientside_group group, std::chrono::steady_clock::time_point deadline, auto all_done) -> client_wait_result {
 	for (;;) {
 		if (all_done()) {
 			return client_wait_result::done;
@@ -151,6 +150,11 @@ auto wait_for_cycle_done(signaling::clientside_group group, std::chrono::millise
 		const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now) + std::chrono::milliseconds{1};
 		group.local->all_sandboxes_done.wait_for(remaining);
 	}
+}
+
+[[nodiscard]] static
+auto wait_for_cycle_done(signaling::clientside_group group, std::chrono::milliseconds timeout, auto all_done) -> client_wait_result {
+	return wait_for_cycle_done(group, std::chrono::steady_clock::now() + timeout, all_done);
 }
 
 [[nodiscard]] static

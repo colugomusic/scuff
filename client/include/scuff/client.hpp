@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -262,11 +263,20 @@ struct group_ui {
 //
 // This may not be "strictly" realtime-safe depending on the OS (see README.md)
 //
-// Different groups can be processed at the same time, on different threads, but a single group can't.
+// Different groups can be processed at the same time, on different threads (or on one, see below), but a single group can't.
 //
 // The buffers it reads and writes are floats_per_buffer(audio_config) floats, which is vector_size frames
 // of channel_count channels laid out one channel after another. (See create_group.)
 auto audio_process(const group_process& process) -> void;
+
+// Process several groups at the same time, on one thread. Every group is started before any of them is waited for, so
+// this takes about as long as the slowest group, rather than as long as all of them added together (if there are enough
+// CPU cores.) Otherwise it's the same as processing each of them by itself. In particular:
+// - If one of the groups doesn't finish in time then only that group is silent.
+// - The time which a group is allowed starts when the group does, so several slow groups don't add up either.
+// All of the inputs are asked for before any of the outputs are given, so the output of one group can't be the input of
+// another in the same call. The same group can't be in it twice.
+auto audio_process(std::span<const group_process> processes) -> void;
 
 /////////////////////////////////////////////////////////////////////////////////////////
 // The rest of these functions are thread-safe, but NOT necessarily realtime-safe.

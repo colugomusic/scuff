@@ -7,9 +7,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <scuff/client.hpp>
 #include <scuff/device-state.hpp>
 #include <scuff/managed.hpp>
+#include <span>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -136,7 +138,7 @@ struct host {
 	scuff::id::group group;
 	scuff::audio_config config;
 	// What to write to the input of each device, and what comes out of the output of each device (after the last process() call.)
-	struct port { scuff::id::device dev; float input = 0.0f; std::vector<float> output; bool has_input = true; size_t index = 0; };
+	struct port { scuff::id::device dev; float input = 0.0f; std::vector<float> output; bool has_input = true; size_t index = 0; std::optional<float> right = {}; };
 	std::vector<port> ports;
 	std::vector<scuff::input_event> events;
 	size_t popped_events = 0;
@@ -146,11 +148,13 @@ struct host {
 	auto add(scuff::id::device dev, float input, size_t index = 0) -> void { ports.push_back({dev, input, {}, true, index}); }
 	// A device whose input is not written by the host (because something else, like another device, feeds it.)
 	auto add_output_only(scuff::id::device dev, size_t index = 0) -> void { ports.push_back({dev, 0.0f, {}, false, index}); }
+	// A different input for every channel after the first.
+	auto set_right_input(scuff::id::device dev, float value) -> void { for (auto& p : ports) { if (p.dev == dev) { p.right = value; } } }
 	auto set_input(scuff::id::device dev, float value) -> void { for (auto& p : ports) { if (p.dev == dev) { p.input = value; } } }
 	[[nodiscard]] auto output(scuff::id::device dev, size_t index = 0) const -> const std::vector<float>& { for (const auto& p : ports) { if (p.dev == dev && p.index == index) { return p.output; } } throw std::runtime_error("no such port"); }
 	[[nodiscard]] auto first_output(scuff::id::device dev, size_t index = 0) const -> float { const auto& o = output(dev, index); return o.empty() ? 0.0f : o[0]; }
-	// Runs one audio cycle. Returns how long it took.
-	auto process() -> std::chrono::microseconds {
+	[[nodiscard]]
+	auto make_process() -> scuff::group_process {
 		scuff::group_process gp;
 		gp.group = group;
 		for (auto& p : ports) {
@@ -158,7 +162,10 @@ struct host {
 				scuff::audio_input in;
 				in.dev_id     = p.dev;
 				in.port_index = p.index;
-				in.write_to   = [&p, floats = scuff::floats_per_buffer(config)](float* data) { std::fill(data, data + floats, p.input); };
+				in.write_to   = [&p, frames = config.vector_size, floats = scuff::floats_per_buffer(config)](float* data) {
+					std::fill(data, data + frames, p.input);
+					std::fill(data + frames, data + floats, p.right.value_or(p.input));
+				};
 				gp.audio_inputs.push_back(in);
 			}
 			scuff::audio_output out;
@@ -175,6 +182,11 @@ struct host {
 			return count;
 		};
 		gp.output_events.push = [this](const scuff::output_event& event) { output_events.push_back(event); };
+		return gp;
+	}
+	// Runs one audio cycle. Returns how long it took.
+	auto process() -> std::chrono::microseconds {
+		const auto gp    = make_process();
 		const auto start = clock::now();
 		scuff::audio_process(gp);
 		return std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - start);
@@ -193,6 +205,16 @@ struct host {
 		return false;
 	}
 };
+
+// Runs one audio cycle of every host's group, all at the same time. Returns how long it took.
+inline
+auto process_together(std::span<test::host> hosts) -> std::chrono::microseconds {
+	std::vector<scuff::group_process> processes;
+	for (auto& host : hosts) { processes.push_back(host.make_process()); }
+	const auto start = clock::now();
+	scuff::audio_process(processes);
+	return std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - start);
+}
 
 [[nodiscard]] inline
 auto make_param_event(scuff::id::device dev, size_t param, double value) -> scuff::input_event {

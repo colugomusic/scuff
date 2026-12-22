@@ -552,9 +552,9 @@ auto process_audio_device(ez::audio_t, const sbox::app& app, const sbox::device&
 	// A copy, so that this cycle's transport can be put in it.
 	auto process      = clap_dev.service.audio->process;
 	process.transport = make_process_transport(ez::audio, app, dev, clap_dev, process.frames_count);
-	copy_wide_inputs(ez::audio, shm::get_config(dev.service->shm), audio_buffers.inputs.channels);
+	copy_private_inputs(ez::audio, shm::get_config(dev.service->shm), audio_buffers.inputs.channels);
 	const auto status = iface.plugin->process(iface.plugin, &process);
-	copy_wide_outputs(ez::audio, shm::get_config(dev.service->shm), audio_buffers.outputs.channels);
+	copy_private_outputs(ez::audio, shm::get_config(dev.service->shm), audio_buffers.outputs.channels);
 	handle_audio_process_result(ez::audio, dev.service->shm, clap_dev, status);
 	convert_output_events(ez::audio, dev, clap_dev);
 }

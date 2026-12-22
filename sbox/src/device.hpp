@@ -433,24 +433,58 @@ auto zero_outputs_if_scheduled(ez::audio_t, const sbox::device& dev) -> void {
 	}
 }
 
-// Ports with more channels than the shared memory buffers have private buffers (see make_channel_buffers.)
-// These copy between the private buffer and the shared one. The channels which don't fit are not copied.
 static
-auto copy_wide_inputs(ez::audio_t, const audio_config& config, const channel_buffers& buffers) -> void {
+// Copies audio between a port and a shared memory buffer which have different numbers of channels.
+// - From mono, every channel gets a copy.
+// - To mono, the channels are mixed. It's the average of them, so that something which was mono to begin with stays as
+//   loud as it was.
+// - Otherwise the channels which both of them have are copied, and the rest are left alone.
+auto copy_channels(ez::audio_t, size_t vector_size, const float* src, size_t src_channels, float* dst, size_t dst_channels) -> void {
+	if (src_channels == 1) {
+		for (size_t c = 0; c < dst_channels; c++) {
+			std::copy_n(src, vector_size, dst + (vector_size * c));
+		}
+		return;
+	}
+	if (dst_channels == 1) {
+		const auto scale = 1.0f / float(src_channels);
+		for (size_t i = 0; i < vector_size; i++) {
+			auto sum = 0.0f;
+			for (size_t c = 0; c < src_channels; c++) {
+				sum += src[(vector_size * c) + i];
+			}
+			dst[i] = sum * scale;
+		}
+		return;
+	}
+	std::copy_n(src, vector_size * std::min(src_channels, dst_channels), dst);
+}
+
+// Some ports have private buffers (see make_channel_buffers.) These copy between the private buffer and the shared one.
+static
+auto copy_private_inputs(ez::audio_t, const audio_config& config, const channel_buffers& buffers) -> void {
 	for (size_t port = 0; port < buffers.scratch.size(); port++) {
-		const auto& scratch = buffers.scratch[port];
-		if (scratch.empty()) { continue; }
-		std::copy_n(buffers.shm_buffers[port].begin(), scuff::floats_per_buffer(config), const_cast<float*>(scratch.data()));
+		if (buffers.scratch[port].empty()) { continue; }
+		// (The first channel pointer is the start of the private buffer.)
+		const auto& channels = buffers.arrays[port];
+		copy_channels(ez::audio, config.vector_size, buffers.shm_buffers[port].data(), config.channel_count, channels.front(), channels.size());
 	}
 }
 
 static
-auto copy_wide_outputs(ez::audio_t, const audio_config& config, const channel_buffers& buffers) -> void {
+auto copy_private_outputs(ez::audio_t, const audio_config& config, const channel_buffers& buffers) -> void {
 	for (size_t port = 0; port < buffers.scratch.size(); port++) {
 		const auto& scratch = buffers.scratch[port];
 		if (scratch.empty()) { continue; }
-		std::copy_n(scratch.begin(), scuff::floats_per_buffer(config), buffers.shm_buffers[port].begin());
+		copy_channels(ez::audio, config.vector_size, scratch.data(), buffers.arrays[port].size(), buffers.shm_buffers[port].data(), config.channel_count);
 	}
+}
+
+[[nodiscard]] static
+// A port can use its shared memory buffer directly if its channels are the first channels of the buffer. That's not so
+// if it has more of them, or if one is mono and the other isn't (see copy_channels.)
+auto needs_private_buffer(uint32_t port_channels, uint32_t shm_channels) -> bool {
+	return port_channels > shm_channels || (port_channels == 1 && shm_channels > 1);
 }
 
 static
@@ -467,16 +501,15 @@ auto make_channel_buffers(ez::main_t, const shm::audio_buffers_view& shm_buffers
 		const auto shm_span      = shm_buffers[port_index];
 		arr.resize(channel_count);
 		out->shm_buffers[port_index] = shm_span;
-		if (channel_count <= config.channel_count) {
-			// The port fits in the shared memory buffer so the plugin can use it directly.
+		if (!needs_private_buffer(channel_count, config.channel_count)) {
 			for (uint32_t c = 0; c < channel_count; c++) {
 				arr[c] = shm_span.data() + (size_t(config.vector_size) * c);
 			}
 			// (The channels the plugin doesn't have are silenced by the audio thread, see zero_outputs_if_scheduled.)
 		}
 		else {
-			// The port has more channels than the shared memory buffer, so the plugin gets a private buffer
-			// instead. The channels which don't fit are silent, and whatever the plugin writes to them is lost.
+			// If the port has more channels than the shared memory buffer (and that isn't mono) then the channels which
+			// don't fit are silent, and whatever the plugin writes to them is lost.
 			auto& scratch = out->scratch[port_index];
 			scratch.assign(size_t(config.vector_size) * channel_count, 0.0f);
 			for (uint32_t c = 0; c < channel_count; c++) {

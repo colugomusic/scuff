@@ -8,6 +8,7 @@
 #include "jthread.hpp"
 #include "ui-types.hpp"
 #include <atomic>
+#include <chrono>
 #include <exception>
 #include <filesystem>
 #include <functional>
@@ -302,7 +303,16 @@ struct sent_transport {
 	uint32_t time  = 0;
 };
 
+// A cycle which the audio thread has started and has to wait for.
+struct pending_cycle {
+	uint64_t epoch    = 0;
+	bool all_signaled = true;  // False if a sandbox which should have taken part couldn't be signaled.
+	bool any_signaled = false;
+	std::chrono::steady_clock::time_point deadline;
+};
+
 struct group_service {
+	scuff::pending_cycle pending_cycle; // Audio thread only.
 	ui::group_q ui;
 	shm::group shm;
 	signaling::clientside_group signaler;

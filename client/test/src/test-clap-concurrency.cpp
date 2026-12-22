@@ -140,6 +140,62 @@ TEST_CASE("a plugin which takes too long can't hang the audio thread") {
 	REQUIRE(settles_at(&host, stall.id(), 1.0f));
 }
 
+TEST_CASE("several groups can be processed at the same time") {
+	static constexpr auto COUNT = 3;
+	std::vector<rig> rigs(COUNT);
+	std::vector<scuff::managed_device> devices;
+	std::vector<test::host> hosts;
+	for (auto& rig : rigs) {
+		devices.emplace_back(make_device(rig.add_sandbox(), test::STALL_PLUGIN));
+		hosts.emplace_back(rig.group.id()).add(devices.back().id(), float(devices.size()));
+		scuff::activate(rig.group.id(), test::SAMPLE_RATE);
+	}
+	const auto is_ok = [&](size_t i) { return hosts[i].first_output(devices[i].id()) == float(i + 1); };
+	const auto wait_for_all = [&] {
+		return test::wait_until([&] {
+			test::process_together(hosts);
+			return is_ok(0) && is_ok(1) && is_ok(2);
+		}, std::chrono::seconds(20));
+	};
+	REQUIRE(wait_for_all());
+	SUBCASE("it takes as long as the slowest one, not as long as all of them") {
+		for (size_t i = 0; i < COUNT; i++) {
+			// So that the slow cycles aren't given up on.
+			scuff::set_render_mode(rigs[i].group.id(), scuff::render_mode::offline);
+			hosts[i].events.push_back(test::make_param_event(devices[i].id(), 1, 200.0));
+		}
+		REQUIRE(wait_for_all());
+		for (int i = 0; i < 3; i++) {
+			const auto took = test::process_together(hosts);
+			CHECK(took >= std::chrono::milliseconds(190));
+			CHECK(took < std::chrono::milliseconds(400));
+			CHECK((is_ok(0) && is_ok(1) && is_ok(2)));
+		}
+	}
+	SUBCASE("one which is late doesn't silence the others, and slow ones don't add up") {
+		hosts[0].events.push_back(test::make_param_event(devices[0].id(), 1, 1500.0));
+		bool silenced = false;
+		for (int i = 0; i < 30; i++) {
+			CHECK(test::process_together(hosts) < AUDIO_DEADLINE);
+			silenced = silenced || !is_ok(0);
+			CHECK((is_ok(1) && is_ok(2)));
+		}
+		CHECK(silenced);
+		hosts[0].events.push_back(test::make_param_event(devices[0].id(), 1, 0.0));
+		CHECK(wait_for_all());
+	}
+	SUBCASE("one which doesn't exist is silent") {
+		hosts[1].group = {};
+		test::process_together(hosts);
+		CHECK(is_ok(0));
+		CHECK(hosts[1].first_output(devices[1].id()) == 0.0f);
+		CHECK(is_ok(2));
+	}
+	SUBCASE("there can be none") {
+		CHECK_NOTHROW(scuff::audio_process(std::span<const scuff::group_process>{}));
+	}
+}
+
 TEST_CASE("audio carries on while a group is deactivated") {
 	rig rig;
 	const auto sbox1 = rig.add_sandbox();
