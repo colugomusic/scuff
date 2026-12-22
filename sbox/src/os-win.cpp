@@ -31,8 +31,8 @@ auto get_editor_scale(const edwin::window& wnd) -> std::optional<double> {
 	return edwin::get_scale(wnd).value;
 }
 
-auto edwin_destroys_windows_closed_by_user() -> bool {
-	return true;
+auto hide_from_dock() -> void {
+	// There isn't one.
 }
 
 // Windows has no POSIX file descriptors to offer.

@@ -3,6 +3,7 @@
 #include "common-os-dso.hpp"
 #include "common-os-posix.hpp"
 #include "common-util.hpp"
+#include <AppKit/AppKit.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <flux.hpp>
 #include <Foundation/Foundation.h>
@@ -66,6 +67,18 @@ auto get_shared_memory_names() -> std::vector<std::string> {
 
 auto get_clap_window_api() -> const char* {
 	return CLAP_WINDOW_API_COCOA;
+}
+
+// (No AppKit class is named here, only messages sent, so that programs which don't use AppKit don't have to link to it.)
+auto get_window_id(void* native_handle) -> window_id {
+	if (!native_handle) {
+		return {};
+	}
+	const id object       = (__bridge id)(native_handle);
+	const id window       = [object respondsToSelector: @selector(windowNumber)] ? object : [(NSView*)(object) window];
+	const auto number     = [(NSWindow*)(window) windowNumber];
+	// (A window which hasn't been given a number yet has one which isn't positive. The process is enough then.)
+	return {number > 0 ? uint64_t(number) : 0, uint64_t(getpid())};
 }
 
 auto get_vst3_platform_type() -> const char* {

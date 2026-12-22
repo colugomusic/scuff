@@ -211,9 +211,9 @@ auto make_param_event(scuff::id::device dev, size_t param, double value) -> scuf
 struct rig {
 	scuff::managed_group group;
 	std::vector<scuff::managed_sandbox> sboxes;
-	explicit rig(scuff::audio_config config = {}) {
+	explicit rig(scuff::audio_config config = {}, void* parent_window = nullptr) {
 		ensure_scanned();
-		group = scuff::managed_group{scuff::create_group(nullptr, config)};
+		group = scuff::managed_group{scuff::create_group(parent_window, config)};
 	}
 	auto add_sandbox() -> scuff::id::sandbox {
 		sboxes.emplace_back(scuff::create_sandbox(group.id(), sbox_exe_path()));

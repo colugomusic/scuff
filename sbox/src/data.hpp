@@ -189,9 +189,6 @@ struct app {
 	std::map<const clap_plugin_entry_t*, int> clap_entry_refs;
 	// The VST3 modules which are loaded, by path, and how many devices are using each (see vst3-module.hpp.) Main thread only.
 	std::map<std::filesystem::path, vst3_module_ref> vst3_modules;
-	// Windows which were closed by the user, which edwin doesn't destroy itself on every platform. They are
-	// destroyed on the next frame, not in the middle of the platform's handling of the close.
-	std::vector<edwin::window*>       windows_to_destroy;
 	// See defer_until_audio_cycle. Main thread only.
 	std::vector<deferred_work>        deferred;
 	msg::out::buf                     reusable_msg_out_buf;

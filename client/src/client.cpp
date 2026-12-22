@@ -31,7 +31,7 @@ using poll_t = ez::nort_t;
 static constexpr auto poll = poll_t{};
 
 [[nodiscard]] static
-auto make_sbox_exe_args(std::string_view pid, std::string_view group_id, std::string_view sandbox_id, uint64_t parent_window) -> std::vector<std::string> {
+auto make_sbox_exe_args(std::string_view pid, std::string_view group_id, std::string_view sandbox_id, const os::window_id& parent_window) -> std::vector<std::string> {
 	std::vector<std::string> args;
 	args.push_back("--pid");
 	args.push_back(std::string{pid});
@@ -39,8 +39,10 @@ auto make_sbox_exe_args(std::string_view pid, std::string_view group_id, std::st
 	args.push_back(std::string{group_id});
 	args.push_back("--sandbox");
 	args.push_back(std::string{sandbox_id});
-	args.push_back("--parent-window");
-	args.push_back(std::to_string(parent_window));
+	args.push_back("--owner-window");
+	args.push_back(std::to_string(parent_window.window));
+	args.push_back("--owner-process");
+	args.push_back(std::to_string(parent_window.process));
 	return args;
 }
 
@@ -2032,7 +2034,7 @@ auto create_group(ez::nort_t, void* parent_window_handle, const audio_config& co
 	// The shared memory is created before the model is touched, so a failure here leaves the model alone.
 	scuff::group group;
 	group.id                   = group_id;
-	group.parent_window_handle = parent_window_handle;
+	group.parent_window        = os::get_window_id(parent_window_handle);
 	group.config               = config;
 	group.service              = std::make_shared<group_service>();
 	group.service->zeros.assign(scuff::floats_per_buffer(config), 0.0f);
@@ -2323,7 +2325,7 @@ auto panic(ez::nort_t) -> void {
 auto launch_sandbox(const scuff::group& group, id::sandbox sbox_id, int generation, const std::filesystem::path& sbox_exe_path) -> std::shared_ptr<sandbox_service> {
 	const auto group_shmid   = group.service->shm.seg.id;
 	const auto sandbox_shmid = shm::make_sandbox_id(DATA_->instance_id, sbox_id, generation);
-	const auto exe_args      = make_sbox_exe_args(std::to_string(os::get_process_id()), group_shmid, sandbox_shmid, reinterpret_cast<uint64_t>(group.parent_window_handle));
+	const auto exe_args      = make_sbox_exe_args(std::to_string(os::get_process_id()), group_shmid, sandbox_shmid, group.parent_window);
 	auto service             = std::make_shared<sandbox_service>(shm::create_sandbox(sandbox_shmid, true));
 	// The same way as the scanner is started (so on Windows there's no console window.) The sandbox has no use for the
 	// host's input. Its output is left alone, because that's where its log goes. (File descriptors which the client

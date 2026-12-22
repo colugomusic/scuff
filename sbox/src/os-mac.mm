@@ -25,8 +25,10 @@ auto get_editor_scale(const edwin::window&) -> std::optional<double> {
 	return std::nullopt;
 }
 
-auto edwin_destroys_windows_closed_by_user() -> bool {
-	return false;
+// (Edwin makes the process a regular application, with a Dock icon, only if it has no activation policy which allows
+// windows yet.)
+auto hide_from_dock() -> void {
+	[[NSApplication sharedApplication] setActivationPolicy: NSApplicationActivationPolicyAccessory];
 }
 
 auto has_posix_fd_support() -> bool {

@@ -363,6 +363,13 @@ auto create_device_async(id::sandbox sbox, plugin_type type, ext::id::plugin plu
 // Create a new group.
 // - Every sandbox has to belong to a group.
 // - This is what allows data to travel between sandboxes.
+// - The windows of the group's plugin editors belong to the parent window, which is one of your top-level windows: they
+//   stay above it, they're hidden while it's minimised, and they have no taskbar buttons of their own. It can be null,
+//   and then they're independent windows.
+//     Windows: HWND
+//     Linux:   X11 window ID (cast to a pointer)
+//     macOS:   NSWindow*, or an NSView* which is in the window. Call this from the main thread, after the window has been
+//              shown. (If it hasn't been, the editors only follow your application, not the window.)
 [[nodiscard]]
 auto create_group(void* parent_window_handle) -> id::group;
 // Create a group with the given audio configuration. The vector size is the number of frames, and the

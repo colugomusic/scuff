@@ -14,7 +14,7 @@ struct options {
 	std::string gui_id;
 	std::string client_pid;
 	bool test = false;
-	edwin::native_handle parent_window;
+	edwin::owner owner_window; // The host's window, which the editors' windows belong to. None if the host didn't give one.
 };
 
 } // scuff::sbox

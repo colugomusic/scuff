@@ -2,6 +2,7 @@
 // did with it in its parameters (see test-vst3-plugin.cpp.) The other test plugins have none.
 
 #include "test-utils.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <optional>
@@ -32,8 +33,9 @@ struct editor_rig {
 	scuff::group_ui ui = test::make_group_ui();
 	std::optional<bool> visible;
 	int64_t native_handle = 0;
-	editor_rig()
-		: sbox{rig.add_sandbox()}
+	explicit editor_rig(void* parent_window = nullptr)
+		: rig{{}, parent_window}
+		, sbox{rig.add_sandbox()}
 		, dev{make_vst3_device(sbox, test::VST3_SYNTH_PLUGIN)}
 	{
 		ui.on_device_editor_visible_changed = [this](scuff::id::device id, bool v, int64_t handle) {
@@ -90,6 +92,48 @@ private:
 	static auto connection() -> Display* {
 		static const auto display = XOpenDisplay(nullptr);
 		return display;
+	}
+};
+
+// A connection to the X server, for playing the part of the host's window and of the window manager.
+struct x_connection {
+	Display* display = XOpenDisplay(nullptr);
+	x_connection() { REQUIRE(display); }
+	x_connection(const x_connection&) = delete;
+	x_connection& operator=(const x_connection&) = delete;
+	~x_connection() { if (display) { XCloseDisplay(display); } }
+	[[nodiscard]] auto make_window() const -> Window {
+		const auto window = XCreateSimpleWindow(display, DefaultRootWindow(display), 0, 0, 100, 100, 0, 0, 0);
+		XMapWindow(display, window);
+		XSync(display, False);
+		return window;
+	}
+	// (Only for top-level windows. There's no window manager to put them in frames. Asking about a window which doesn't
+	// exist would be an X error, which ends the process.)
+	[[nodiscard]] auto window_exists(Window window) const -> bool {
+		Window root, parent;
+		Window* children = nullptr;
+		unsigned count = 0;
+		REQUIRE(XQueryTree(display, DefaultRootWindow(display), &root, &parent, &children, &count));
+		const auto found = std::find(children, children + count, window) != children + count;
+		if (children) { XFree(children); }
+		return found;
+	}
+	// The window which this one belongs to, or zero.
+	[[nodiscard]] auto owner_of(Window window) const -> Window {
+		Window owner = 0;
+		return XGetTransientForHint(display, window, &owner) ? owner : 0;
+	}
+	// What the window manager does when the user clicks the close button.
+	auto close(Window window) const -> void {
+		XEvent event = {};
+		event.xclient.type         = ClientMessage;
+		event.xclient.window       = window;
+		event.xclient.message_type = XInternAtom(display, "WM_PROTOCOLS", False);
+		event.xclient.format       = 32;
+		event.xclient.data.l[0]    = long(XInternAtom(display, "WM_DELETE_WINDOW", False));
+		XSendEvent(display, window, False, NoEventMask, &event);
+		XSync(display, False);
 	}
 };
 #endif
@@ -155,6 +199,45 @@ TEST_CASE("vst3 gui: the editor opens in a window, and closes") {
 	}
 	CHECK(r.value(PARAM_VIOLATIONS) == 0.0);
 }
+
+#if defined(__linux__)
+TEST_CASE("vst3 gui: the user can close the editor's window, and it can be opened again") {
+	const x_connection x;
+	editor_rig r;
+	for (auto i = 0; i < 2; i++) {
+		r.show();
+		const auto window = Window(r.native_handle);
+		REQUIRE(x.window_exists(window));
+		x.close(window);
+		CHECK(r.visible_is(false));
+		CHECK(test::wait_until([&] { return !r.attached(); }));
+		// It's not just hidden.
+		CHECK(test::wait_until([&] { return !x.window_exists(window); }));
+	}
+	CHECK(r.value(PARAM_VIOLATIONS) == 0.0);
+}
+
+TEST_CASE("vst3 gui: the editor's window belongs to the group's parent window") {
+	const x_connection x;
+	SUBCASE("if it has one") {
+		const auto parent = x.make_window();
+		editor_rig r{reinterpret_cast<void*>(parent)};
+		r.show();
+		CHECK(x.owner_of(Window(r.native_handle)) == parent);
+		// The editor survives its owner.
+		XDestroyWindow(x.display, parent);
+		XSync(x.display, False);
+		CHECK(test::wait_until([&] { return x.owner_of(Window(r.native_handle)) == 0; }));
+		CHECK(r.attached());
+		CHECK(x.window_exists(Window(r.native_handle)));
+	}
+	SUBCASE("and to nothing if it hasn't") {
+		editor_rig r;
+		r.show();
+		CHECK(x.owner_of(Window(r.native_handle)) == 0);
+	}
+}
+#endif
 
 TEST_CASE("vst3 gui: the editor can ask for a new size") {
 	editor_rig r;

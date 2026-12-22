@@ -35,19 +35,12 @@ auto destroy_plugin_gui(ez::main_t, sbox::app* app, const sbox::device& dev) -> 
 	}
 }
 
-enum class close_reason {
-	// The host asked for it, or the device is going away. The window is destroyed here.
-	host,
-	// The user closed the window. Edwin destroys the window itself, after telling us about it, on some platforms.
-	user,
-};
-
 static
 // Closes the editor of the device, if it has one open: the plugin's GUI is destroyed, then its window.
 // A device has a window exactly when the plugin's GUI has been created, so this is everything there is to undo.
 // The client is told that the editor is no longer visible, unless `tell_client` is false (an editor which it was never
 // told was visible.)
-auto close_editor(ez::main_t, sbox::app* app, id::device dev_id, close_reason reason, bool tell_client = true) -> void {
+auto close_editor(ez::main_t, sbox::app* app, id::device dev_id, bool tell_client = true) -> void {
 	const auto m   = app->model.read(ez::main);
 	const auto dev = m.devices.find(dev_id);
 	if (!dev || !dev->ui.window) {
@@ -64,16 +57,9 @@ auto close_editor(ez::main_t, sbox::app* app, id::device dev_id, close_reason re
 		});
 		return m;
 	});
-	if (reason == close_reason::host) {
-		edwin::destroy(window);
-	}
-	else {
-		// Where edwin destroys the window itself (as soon as we return), there's nothing to do. Where it doesn't, the
-		// window is destroyed on the next frame, not in the middle of the platform's handling of the close.
-		if (!os::edwin_destroys_windows_closed_by_user()) {
-			app->windows_to_destroy.push_back(window);
-		}
-	}
+	// (Edwin only hides a window which the user closes, so it has to be destroyed then, too. That can be done from its
+	// on_closed callback.)
+	edwin::destroy(window);
 	if (!tell_client) {
 		return;
 	}
@@ -83,21 +69,14 @@ auto close_editor(ez::main_t, sbox::app* app, id::device dev_id, close_reason re
 
 static
 auto hide(ez::main_t, sbox::app* app, id::device dev_id) -> void {
-	close_editor(ez::main, app, dev_id, close_reason::host);
+	close_editor(ez::main, app, dev_id);
 }
 
 static
 auto close_all_editors(ez::main_t, sbox::app* app) -> void {
 	const auto devices = app->model.read(ez::main).devices;
 	for (const auto& dev : devices) {
-		close_editor(ez::main, app, dev.id, close_reason::host);
-	}
-}
-
-static
-auto destroy_closed_windows(ez::main_t, sbox::app* app) -> void {
-	for (const auto window : std::exchange(app->windows_to_destroy, {})) {
-		edwin::destroy(window);
+		close_editor(ez::main, app, dev.id);
 	}
 }
 
@@ -143,7 +122,7 @@ auto show(ez::main_t, sbox::app* app, scuff::id::device dev_id, edwin::fn::on_wi
 	}
 	edwin::window_config cfg;
 	cfg.on_closed.fn = [app, dev_id, on_closed]{
-		close_editor(ez::main, app, dev_id, close_reason::user);
+		close_editor(ez::main, app, dev_id);
 		on_closed.fn();
 	};
 	auto on_resize = [app, dev_id](edwin::size size) {
@@ -162,7 +141,7 @@ auto show(ez::main_t, sbox::app* app, scuff::id::device dev_id, edwin::fn::on_wi
 			on_scale_changed_impl(app, *device, *scale);
 		}
 	};
-	cfg.parent      = app->options.parent_window;
+	cfg.owner       = app->options.owner_window;
 	cfg.icon.size   = app->window_icon.size;
 	cfg.icon.pixels = app->window_icon.pixels;
 	cfg.title       = {device.name->c_str()};
@@ -197,7 +176,7 @@ auto show(ez::main_t, sbox::app* app, scuff::id::device dev_id, edwin::fn::on_wi
 	if (!setup_editor_window(ez::main, app, device)) {
 		fail(std::format("Failed to set up the editor window of device '{}'", dev_id.value));
 		// (The client was never told that it was visible.)
-		close_editor(ez::main, app, dev_id, close_reason::host, false);
+		close_editor(ez::main, app, dev_id, false);
 		return;
 	}
 	edwin::set(wnd, edwin::show);

@@ -89,6 +89,13 @@ private:
 	auto release() -> void;
 };
 
+// Identifies a window in a way which means something to other processes. (The same as edwin::owner, which the sandbox
+// turns it into.) Both are zero if there's no window.
+struct window_id {
+	uint64_t window  = 0; // Windows: HWND. Linux: X11 window ID. macOS: window number, or zero if it hasn't got one yet.
+	uint64_t process = 0; // Only used on macOS: the ID of the process which the window belongs to.
+};
+
 // Starts watching the process with this ID, which is expected to be the process which started this one.
 [[nodiscard]] auto watch_parent_process(int pid) -> parent_process;
 [[nodiscard]] auto is_alive(const parent_process& process) -> bool;
@@ -99,6 +106,10 @@ private:
 // it (which the Windows debug CRT does when abort() is called, or an assertion fails.)
 auto disable_crash_dialogs() -> void;
 [[nodiscard]] auto get_clap_window_api() -> const char*;
+// The ID of one of this process's top-level windows, given its native handle: an HWND, an X11 window ID, or on macOS an
+// NSWindow* or an NSView* which is in the window. (Those are only pointers, so they can't be given to another process.)
+// On macOS it has to be called from the main thread.
+[[nodiscard]] auto get_window_id(void* native_handle) -> window_id;
 // The type of window which scuff gives a VST3 editor view on this platform (the VST3 SDK's kPlatformTypeHWND,
 // kPlatformTypeNSView or kPlatformTypeX11EmbedWindowID, which are these strings.)
 [[nodiscard]] auto get_vst3_platform_type() -> const char*;

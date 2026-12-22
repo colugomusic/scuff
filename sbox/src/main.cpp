@@ -29,7 +29,6 @@ static
 // Everything is taken down in the right order: the editors, then the audio thread, then the plugins.
 auto shut_down(sbox::app* app) -> void {
 	gui::close_all_editors(ez::main, app);
-	gui::destroy_closed_windows(ez::main, app);
 	stop_audio(ez::main, app);
 	run_deferred_work(ez::main, app, true);
 	op::destroy_all_devices(ez::main, app);
@@ -223,7 +222,6 @@ auto sandbox(sbox::app* app) -> int {
 		// The client can see that this loop is still going round (see SANDBOX_HEARTBEAT_TIMEOUT_MS.)
 		signal_main_thread_alive(ez::main, app);
 		frame_step(app, "Processing client messages", [app] { process_client_messages(ez::main, app); });
-		frame_step(app, "Destroying closed windows",  [app] { gui::destroy_closed_windows(ez::main, app); });
 		frame_step(app, "Resizing windows",           [app] { do_scheduled_window_resizes(app); });
 		frame_step(app, "Processing window messages", [] { edwin::process_messages(); });
 		frame_step(app, "Checking the heartbeat",     [app] { check_heartbeat(app); });
@@ -236,6 +234,7 @@ auto sandbox(sbox::app* app) -> int {
 			edwin::app_end();
 		}
 	};
+	os::hide_from_dock();
 	fu::debug_log("INFO: Entering message loop...");
 	edwin::app_beg({frame}, {std::chrono::milliseconds{SBOX_FRAME_INTERVAL_MS}});
 	fu::debug_log("INFO: Cleanly exiting...");
@@ -276,7 +275,6 @@ auto gui_test(sbox::app* app, int pid) -> int {
 	op::device_create(ez::main, app, type, id::device{1}, app->options.gui_file, app->options.gui_id);
 	gui::show(ez::main, app, id::device{1}, {on_window_closed});
 	auto frame = [app]{
-		frame_step(app, "Destroying closed windows",  [app] { gui::destroy_closed_windows(ez::main, app); });
 		frame_step(app, "Resizing windows",           [app] { do_scheduled_window_resizes(app); });
 		frame_step(app, "Processing window messages", [] { edwin::process_messages(); });
 		frame_step(app, "Updating devices",           [app] { op::update(ez::main, app); });

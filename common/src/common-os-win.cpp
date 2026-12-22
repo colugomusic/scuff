@@ -107,6 +107,10 @@ auto get_clap_window_api() -> const char* {
 	return CLAP_WINDOW_API_WIN32;
 }
 
+auto get_window_id(void* native_handle) -> window_id {
+	return {reinterpret_cast<uintptr_t>(native_handle), 0};
+}
+
 auto get_vst3_platform_type() -> const char* {
 	return "HWND";
 }

@@ -121,13 +121,13 @@ auto make_vst3_frame_ext(sbox::device_service* service, Steinberg::FUnknown* fra
 	return std::make_unique<vst3_run_loop_ext>(service, frame);
 }
 
-auto edwin_destroys_windows_closed_by_user() -> bool {
-	return true;
-}
-
 // X11 has no scale of its own: this is the desktop's (the Xft.dpi setting.) Sizes are in pixels.
 auto get_editor_scale(const edwin::window& wnd) -> std::optional<double> {
 	return edwin::get_scale(wnd).value;
+}
+
+auto hide_from_dock() -> void {
+	// There isn't one.
 }
 
 auto has_posix_fd_support() -> bool {

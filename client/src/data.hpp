@@ -2,6 +2,7 @@
 
 #include "client.hpp"
 #include "common-message-send-rcv.hpp"
+#include "common-os.hpp"
 #include "common-shm.hpp"
 #include "common-slot-buffer.hpp"
 #include "jthread.hpp"
@@ -457,7 +458,7 @@ struct group {
 	int ref_count = 0;
 	double sample_rate = 0.0;
 	scuff::audio_config config;
-	void* parent_window_handle = nullptr;
+	os::window_id parent_window; // The host's window, which the editors' windows belong to.
 	scuff::render_mode render_mode = scuff::render_mode::realtime;
 	immer::set<id::sandbox> sandboxes;
 	// Connections between devices which are in different sandboxes of the group. The client processes these.

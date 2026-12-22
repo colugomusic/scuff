@@ -29,9 +29,10 @@ public:
 // IPlugViewContentScaleSupport): the window's scale (edwin::get_scale.) Nothing where sizes are logical and the platform
 // scales the editor itself (macOS), which is where plugins aren't to be given a scale.
 [[nodiscard]] auto get_editor_scale(const edwin::window& wnd) -> std::optional<double>;
-// Whether edwin destroys a window itself when the user closes it. (It doesn't on macOS, where it leaves the window
-// object alone, so we have to destroy it.)
-[[nodiscard]] auto edwin_destroys_windows_closed_by_user() -> bool;
+// Stops this process from looking like an application of its own, separate from the host: on macOS it would otherwise have
+// a Dock icon and a menu bar. It can still show windows. Call it before edwin::app_beg. Does nothing on the other
+// platforms, where only windows show up (and a window with an owner has no taskbar button.)
+auto hide_from_dock() -> void;
 // Whether plugins are offered posix-fd-support (CLAP_EXT_POSIX_FD_SUPPORT, and VST3 IRunLoop event handlers on Linux.) Only where there are POSIX file descriptors.
 [[nodiscard]] auto has_posix_fd_support() -> bool;
 // The registered file descriptors which are ready, each with what it's ready for (only what it's registered for.)
