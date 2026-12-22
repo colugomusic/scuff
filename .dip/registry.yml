@@ -1,6 +1,7 @@
 -
   name: Boost
   url: https://github.com/boostorg/boost/releases/download/boost-1.86.0/boost-1.86.0-cmake.zip
+  md5: 86c12489083a48878f8976f9d3e29cb0
   cmake-options-mac: -DBOOST_CONTEXT_ABI=sysv -DBOOST_CONTEXT_ARCHITECTURE=combined
 -
   name: CsLibGuarded
